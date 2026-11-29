@@ -258,6 +258,7 @@ for actor in villagers.values():
 
     def test_typed_event_without_venue_updates_only_the_intended_villager(self):
         self.run_village("""
+import json
 set_value(beta, 'energy', 60)
 event = Event('Shelter drill', datetime.now(), 'weather', 5, -5,
               action_system=controller.action_system, participants=[beta])
@@ -265,6 +266,10 @@ controller.event_handler.add_event(event)
 with patch.object(controller, 'add_event_notification',
                   wraps=controller.add_event_notification) as notifications:
     controller.update_game_state(1)
+    controller.paused = True
+    controller.update_game_state(4)
+    controller.paused = False
+    controller.update_game_state(.25)
     notifications.assert_called_once_with('Beta completed: Take Shelter', 'normal')
 assert event.trigger_count == 1
 assert graph.G.edges[beta, event, 'character_event']['distance'] is None
@@ -281,6 +286,7 @@ assert row['plan']['actions'] == ('Take Shelter',)
 assert (row['plan']['revision'], row['plan']['cursor']) == (1, 0)
 assert row['returned_success'] is True and row['verification'] == 'passed'
 assert not row['sink_errors'] and row['attempt_id']
+assert {'attribute':'energy', 'operation':'add', 'change':10} in row['modeled_effects']
 for field, before, after in (('energy', 60, 70), ('safety', 75, 90)):
     for store in ('object', 'graph'):
         assert row['observed_fields'][field][store] == {
@@ -289,10 +295,9 @@ for field, before, after in (('energy', 60, 70), ('safety', 75, 90)):
         }
 assert action_memories(beta) == ['Performed action: Take Shelter']
 assert not action_memories(emma) and not action_memories(gamma)
-print({'event': event.name, 'actor': beta.name, 'actor_uuid': str(beta.uuid),
-       'source': controller.get_plan_execution_state(beta)['source'],
-       'action': history[0]['action_name'], 'graph_and_actor': observed(beta),
-       'memory': action_memories(beta), 'feedback': notifications.call_args.args})
+print(json.dumps({'attempt': row, 'action_memory': action_memories(beta),
+                  'feedback': notifications.call_args.args, 'success_count':stats['actions_executed'],
+                  'failure_count':stats['actions_failed']}, default=str))
 """)
 
     def test_payload_deduplicates_aliases_and_skips_bad_actor_without_replaying(self):
@@ -504,6 +509,13 @@ assert stats['actions_executed'] == stats['actions_failed'] == 1
 assert attempts == [beta, gamma]
 assert [(row['character_id'], row['success']) for row in history] == [
     (beta.uuid, False), (gamma.uuid, True)], history
+failed, succeeded = history
+assert failed['event_origin'] == succeeded['event_origin']
+assert failed['plan']['request_id'] != succeeded['plan']['request_id']
+assert failed['attempt_id'] != succeeded['attempt_id']
+assert failed['failure_kind'] == 'returned_false' and failed['verification'] == 'not_run'
+assert failed['character_energy_before'] == failed['character_energy_after'] == 60
+assert (succeeded['character_energy_before'], succeeded['character_energy_after']) == (60, 70)
 assert not action_memories(beta) and not action_memories(emma)
 assert action_memories(gamma) == ['Performed action: Take Shelter']
 assert [call.args for call in notifications.call_args_list] == [
