@@ -41,7 +41,6 @@ PANEL_SPACING = 8
 INSTRUCTIONS_BOTTOM_MARGIN = 150
 MINIMAP_SIZE = 120
 DEFAULT_COLOR = (100, 150, 200)
-DEFAULT_EVENT_TYPE = "general"
 
 # Notification priorities for the event system
 NOTIFICATION_PRIORITIES = {
@@ -73,7 +72,7 @@ EVENT_CONSEQUENCE_DISPATCH = {
 
 from typing import Dict, List, Any, Union, Optional
 from tiny_strategy_manager import StrategyManager, PlanRequest, PlanProposal
-from tiny_event_handler import EventHandler, Event, _EventAttributeView
+from tiny_event_handler import DEFAULT_EVENT_TYPE, EventHandler, Event, event_priority_key, normalize_event
 from tiny_types import GraphManager
 
 class UIPanel:
@@ -4393,13 +4392,13 @@ class GameplayController:
                 logger.warning("Some events failed processing: %s", failures)
                 update_errors.append(f"Event processing failures: {len(failures)}")
 
-            events = self._normalize_and_prioritize_events(successful, update_errors)
+            events = self._normalize_and_prioritize_events(successful, update_errors, prioritize=False)
             if successful:
                 self._apply_event_consequences(
                     events, event_results, update_errors, successful_only=True,
                 )
             self._stage_event_requests(events, update_errors)
-            self._handle_cascading_and_dynamic_events(events, update_errors)
+            self._generate_dynamic_events(update_errors)
             
         except Exception as e:
             logger.error(f"Critical error in event-driven strategy processing: {e}")
@@ -4431,56 +4430,18 @@ class GameplayController:
                 except (AttributeError, KeyError, TypeError, ValueError) as error:
                     reject_actor(request.actor_uuid, error)
 
-    def _normalize_and_prioritize_events(self, events, update_errors):
-        """Normalize events into a consistent shape and prioritize higher-impact items first."""
-        if not events:
-            return []
-
-        normalized_events = []
+    def _normalize_and_prioritize_events(self, events, update_errors, *, prioritize=True):
+        """Normalize events; live success receipts already have their effect order."""
+        normalized = []
         for event in events:
             try:
-                read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
-                event_type = read("type") or read("event_type") or DEFAULT_EVENT_TYPE
-                importance = read("importance", 5)
-                impact = read("impact", 0)
-
-                # Ensure normalized numeric values for stable sorting/dispatch.
-                normalized_event_type = str(event_type).strip().lower()
-                importance = max(0, int(5 if importance is None else importance))
-                impact = int(0 if impact is None else impact)
-
-                metadata = dict(
-                    _normalized_event_type=normalized_event_type,
-                    _normalized_importance=importance,
-                    _normalized_impact=impact,
-                )
-                normalized_event = (
-                    {**event, **metadata} if isinstance(event, dict)
-                    else _EventAttributeView(event, **metadata)
-                )
-
-                normalized_events.append(normalized_event)
-            except Exception as e:
-                logger.warning(f"Failed to normalize event {event}: {e}")
+                normalized.append(normalize_event(event))
+            except (AttributeError, TypeError, ValueError, OverflowError) as error:
+                logger.warning("Failed to normalize event %r: %s", event, error)
                 update_errors.append("Event normalization failed")
-
-        # Prioritize more important and impactful events first, then by type/name for deterministic order.
-        def get_sort_key(event):
-            if isinstance(event, dict):
-                importance = event.get("_normalized_importance", 0)
-                impact = event.get("_normalized_impact", 0)
-                event_type = str(event.get("_normalized_event_type", DEFAULT_EVENT_TYPE))
-                name = str(event.get("name", "event"))
-            else:
-                importance = getattr(event, "_normalized_importance", 0)
-                impact = getattr(event, "_normalized_impact", 0)
-                event_type = str(getattr(event, "_normalized_event_type", DEFAULT_EVENT_TYPE))
-                name = str(getattr(event, "name", "event"))
-
-            return (-importance, -abs(impact), event_type, name)
-
-        normalized_events.sort(key=get_sort_key)
-        return normalized_events
+        if prioritize:
+            normalized.sort(key=event_priority_key)
+        return normalized
 
     def _apply_event_consequences(self, events, event_results, update_errors, *, successful_only=False):
         """Apply lightweight event consequences and dispatch bookkeeping by event type."""
@@ -4577,36 +4538,21 @@ class GameplayController:
         logger.warning("_apply_strategic_decisions is deprecated. Use _apply_strategy_result instead.")
         self._apply_strategy_result(decisions, update_errors)
 
-    def _handle_cascading_and_dynamic_events(self, events, update_errors):
-        """Handle cascading events and generate new dynamic events based on current state."""
+    def _generate_dynamic_events(self, update_errors):
+        """Generate future events after the ordered event batch."""
+        generate = getattr(self.event_handler, "generate_dynamic_events", None)
+        if not callable(generate):
+            return
         try:
-            # Process any cascading events that were triggered
-            if self.event_handler:
-                try:
-                    cascading_processed = self.event_handler.process_cascading_queue()
-                    if cascading_processed:
-                        logger.info(f"Processed {len(cascading_processed)} cascading events")
-                except AttributeError:
-                    # Method doesn't exist, skip
-                    pass
-
-            # Generate dynamic events based on current world state
-            if self.event_handler:
-                try:
-                    world_state = self._get_current_world_state()
-                    dynamic_events = self.event_handler.generate_dynamic_events(
-                        world_state, 
-                        list(self.characters.values()) if self.characters else None
-                    )
-                    if dynamic_events:
-                        logger.info(f"Generated {len(dynamic_events)} dynamic events")
-                except AttributeError:
-                    # Method doesn't exist, skip
-                    pass
-                    
-        except Exception as e:
-            logger.warning(f"Error handling cascading/dynamic events: {e}")
-            update_errors.append("Cascading event processing failed")
+            generated = generate(
+                self._get_current_world_state(),
+                list(self.characters.values()) if self.characters else None,
+            )
+            if generated:
+                logger.info("Generated %d dynamic events", len(generated))
+        except Exception as error:
+            logger.warning("Error generating dynamic events: %s", error)
+            update_errors.append("Dynamic event generation failed")
 
     def _get_current_world_state(self):
         """Get current world state for dynamic event generation."""

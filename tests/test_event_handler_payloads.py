@@ -96,12 +96,15 @@ class TestEventHandlerPayloads(unittest.TestCase):
 
         process = getattr(self.event_handler, "process_events_with_receipts", None)
         self.assertTrue(callable(process), "the handler must expose successful event identities")
-        with patch.object(
-            self.event_handler, "check_events", wraps=self.event_handler.check_events
-        ) as check:
+        with (
+            patch.object(self.event_handler, "_ready_occurrences",
+                         wraps=self.event_handler._ready_occurrences) as check,
+            patch.object(self.event_handler, "_now", wraps=self.event_handler._now) as clock,
+        ):
             summary, successful = process()
 
         check.assert_called_once()
+        clock.assert_called_once_with()
         self.assertEqual(summary["processed_events"], ["shared name"])
         self.assertEqual(summary["failed_events"], ["shared name"])
         self.assertEqual(len(successful), 1)

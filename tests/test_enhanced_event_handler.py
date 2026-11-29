@@ -283,9 +283,11 @@ class TestEnhancedEventHandler(unittest.TestCase):
 
         self.event_handler.add_event(cascading_event)
 
-        # Trigger cascading events
-        triggered = self.event_handler._trigger_cascading_events(cascading_event)
-        self.assertEqual(len(triggered), 1)
+        # A due parent and its immediate child go through the same receipt path.
+        result, receipts = self.event_handler.process_events_with_receipts(cascading_event.date)
+        self.assertEqual(result["cascading_events"], ["Child Event"])
+        self.assertEqual([event.name for event in receipts], ["Parent Event", "Child Event"])
+        self.assertEqual(self.event_handler.process_events_with_receipts(cascading_event.date)[1], ())
 
     def test_event_templates(self):
         """Test event template system."""

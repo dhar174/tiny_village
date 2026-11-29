@@ -2,23 +2,92 @@
 """4. Event Handler (event_handler.py)
 This module will be responsible for detecting and handling game events, triggering strategic updates.
 """
+from calendar import monthrange
+from copy import copy
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from heapq import heappop, heappush
+from itertools import chain
 import importlib
 import logging
+import math
 import random
-from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Callable
 
 # from tiny_graph_manager import GraphManager as graph_manager
-from actions import Action, ActionSystem, _resolve_action_entity
+from actions import Action, ActionSystem, resolve_registered_actor
 from tiny_locations import Location
 import tiny_time_manager as time_manager
 from tiny_types import GraphManager
 
 # Import Effect Schema v2 components
 from effect_schema import EffectV2
-from effect_dispatcher import EffectDispatcher
+from effect_dispatcher import EffectDispatcher, resolve_event_venue
 from character_attribute_mapper import AttributeMapper
+
+
+DEFAULT_EVENT_TYPE = "general"
+EVENT_GRACE = timedelta(hours=1)
+MAX_EVENT_ATTEMPTS = 32
+MAX_CHILDREN_PER_EVENT = 8
+MAX_PENDING_CASCADE_CHILDREN = 64
+
+
+def _read_event(event, key, default=None):
+    return event.get(key, default) if isinstance(event, dict) else getattr(event, key, default)
+
+
+def _participant_list(value):
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, (tuple, set, frozenset)):
+        return list(value)
+    return [value]
+
+
+def _scalar(value, default):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        value = int(value)
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"Expected a finite event number, got {value!r}")
+    return value
+
+
+def normalize_event(event):
+    """Give timing, consequences and strategy the same canonical metadata."""
+    kind = _read_event(event, "type")
+    if kind is None or isinstance(kind, str) and not kind.strip():
+        kind = _read_event(event, "event_type")
+    if kind is not None and not isinstance(kind, str):
+        raise ValueError("Event type must be a string")
+    kind = (kind or "").strip().lower() or DEFAULT_EVENT_TYPE
+    importance = max(0, int(_scalar(_read_event(event, "importance"), 5)))
+    impact = _scalar(_read_event(event, "impact"), 0)
+    fields = dict(
+        importance=importance, impact=impact, _normalized_event_type=kind,
+        _normalized_importance=importance, _normalized_impact=int(impact),
+    )
+    return {**event, **fields} if isinstance(event, dict) else _EventAttributeView(event, **fields)
+
+
+def event_priority_key(event):
+    """Use #699's integer-normalized priorities, excluding enqueue ties."""
+    return (-_read_event(event, "_normalized_importance"),
+            -abs(_read_event(event, "_normalized_impact")),
+            _read_event(event, "_normalized_event_type"),
+            str(_read_event(event, "name", "event")))
+
+
+def _event_datetime(value):
+    if isinstance(value, str):
+        value = datetime.strptime(value, "%Y-%m-%d")
+    if not isinstance(value, datetime) or value.utcoffset() is not None:
+        raise ValueError("Event dates must use the local event clock")
+    return value
 
 
 class _EventAttributeView:
@@ -29,7 +98,27 @@ class _EventAttributeView:
         vars(self).update(fields)
 
     def __getattr__(self, name):
+        if isinstance(self._event, dict):
+            try:
+                return self._event[name]
+            except KeyError:
+                raise AttributeError(name) from None
         return getattr(self._event, name)
+
+
+@dataclass
+class _ReadyOccurrence:
+    event: Any
+    sequence: int
+    slot: Optional[datetime]
+    cascade: bool
+    context: Any = None
+    problem: Optional[str] = None
+
+    def sort_key(self):
+        if self.problem is not None:
+            return (math.inf, math.inf, "", "", self.sequence)
+        return (*event_priority_key(self.context), self.sequence)
 
 
 class Event:
@@ -75,15 +164,14 @@ class Event:
         self.cascading_events = (
             cascading_events if cascading_events else []
         )  # Events triggered by this event
-        self.participants = (
-            participants if participants else []
-        )  # Characters participating in event
+        self.participants = _participant_list(participants)
         self.max_participants = max_participants  # Maximum number of participants
 
         # Event state tracking
         self.is_active = False
         self.last_triggered = None
         self.trigger_count = 0
+        self._last_attempted_slot = None
         self.created_at = datetime.now()
 
     def is_recurring(self) -> bool:
@@ -91,80 +179,78 @@ class Event:
         return self.recurrence_pattern is not None
 
     def get_next_occurrence(self, from_date: datetime = None) -> Optional[datetime]:
-        """Calculate the next occurrence of this event."""
+        """Find the first recurring slot strictly after the supplied time."""
         if not self.is_recurring():
             return None
+        now = _event_datetime(datetime.now() if from_date is None else from_date)
+        anchor, kind, interval, end = self._recurrence()
+        index = self._slot_index(anchor, kind, interval, now)
+        slot = self._slot_at(anchor, kind, interval, index)
+        if slot <= now:
+            slot = self._slot_at(anchor, kind, interval, index + 1)
+        return slot if end is None or slot <= end else None
 
-        if from_date is None:
-            from_date = datetime.now()
-
+    def _recurrence(self):
         pattern = self.recurrence_pattern
-        interval = pattern.get("interval", 1)
-        recurrence_type = pattern.get("type", "daily")
+        if not isinstance(pattern, dict):
+            raise ValueError("Recurrence must be a mapping")
+        kind, interval = pattern.get("type", "daily"), pattern.get("interval", 1)
+        if kind not in ("daily", "weekly", "monthly", "yearly"):
+            raise ValueError(f"Unsupported recurrence type {kind!r}")
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Recurrence interval must be a positive integer")
+        end = pattern.get("end_date")
+        return _event_datetime(self.date), kind, interval, _event_datetime(end) if end is not None else None
 
-        base_date = (
-            datetime.strptime(self.date, "%Y-%m-%d")
-            if isinstance(self.date, str)
-            else self.date
-        )
-
-        if recurrence_type == "daily":
-            next_date = base_date
-            while next_date <= from_date:
-                next_date += timedelta(days=interval)
-
-        elif recurrence_type == "weekly":
-            next_date = base_date
-            while next_date <= from_date:
-                next_date += timedelta(weeks=interval)
-
-        elif recurrence_type == "monthly":
-            next_date = base_date
-            while next_date <= from_date:
-                if next_date.month == 12:
-                    next_date = next_date.replace(year=next_date.year + 1, month=1)
-                else:
-                    next_date = next_date.replace(month=next_date.month + interval)
-
-        elif recurrence_type == "yearly":
-            next_date = base_date
-            while next_date <= from_date:
-                next_date = next_date.replace(year=next_date.year + interval)
+    @staticmethod
+    def _slot_at(anchor, kind, interval, index):
+        step = index * interval
+        if kind in ("daily", "weekly"):
+            return anchor + timedelta(days=step * (7 if kind == "weekly" else 1))
+        if kind == "monthly":
+            year, month = divmod(anchor.year * 12 + anchor.month - 1 + step, 12)
+            month += 1
         else:
-            return None
+            year, month = anchor.year + step, anchor.month
+        return anchor.replace(year=year, month=month, day=min(anchor.day, monthrange(year, month)[1]))
 
-        # Check if we've passed the end date
-        end_date = pattern.get("end_date")
-        if end_date and next_date > end_date:
-            return None
+    @classmethod
+    def _slot_index(cls, anchor, kind, interval, now):
+        """Index near now, adjusted at most one slot for calendar boundaries."""
+        if kind in ("daily", "weekly"):
+            period = interval * (7 if kind == "weekly" else 1)
+            return max(0, (now - anchor).days // period)
+        units = now.year - anchor.year
+        if kind == "monthly":
+            units = units * 12 + now.month - anchor.month
+        index = max(0, units // interval)
+        if index and cls._slot_at(anchor, kind, interval, index) > now:
+            index -= 1
+        return index
 
-        return next_date
+    def _due_slot(self, now, scheduled_for=None):
+        """Return the current unattempted slot, never an early or stale one."""
+        if scheduled_for is not None or not self.is_recurring():
+            slot = _event_datetime(self.date if scheduled_for is None else scheduled_for)
+            if self._last_attempted_slot is not None:
+                return None
+        else:
+            anchor, kind, interval, end = self._recurrence()
+            limit = min(now, end) if end is not None else now
+            if limit < anchor:
+                return None
+            slot = self._slot_at(anchor, kind, interval, self._slot_index(anchor, kind, interval, limit))
+            if self._last_attempted_slot is not None and slot <= self._last_attempted_slot:
+                return None
+        return slot if timedelta(0) <= now - slot < EVENT_GRACE else None
 
     def should_trigger(self, current_time: datetime) -> bool:
-        """Check if event should trigger at the given time."""
-        # Check preconditions first
-        if not self.check_preconditions():
-            return False
+        """Read eligibility without advancing the schedule."""
+        return self._due_slot(_event_datetime(current_time)) is not None and self.check_preconditions(
+            current_time=current_time,
+        )
 
-        if self.is_recurring():
-            next_occurrence = self.get_next_occurrence(current_time - timedelta(days=1))
-            if (
-                next_occurrence
-                and abs((next_occurrence - current_time).total_seconds()) < 3600
-            ):  # Within 1 hour
-                return True
-        else:
-            event_date = (
-                datetime.strptime(self.date, "%Y-%m-%d")
-                if isinstance(self.date, str)
-                else self.date
-            )
-            if abs((event_date - current_time).total_seconds()) < 3600:  # Within 1 hour
-                return True
-
-        return False
-
-    def check_preconditions(self) -> bool:
+    def check_preconditions(self, *, current_time=None, participants=None, location=None) -> bool:
         """Check if all preconditions for the event are met."""
         for condition in self.preconditions:
             condition_type = condition.get("type")
@@ -177,14 +263,14 @@ class Event:
 
                 # Check participant attributes
                 if target == "participants":
-                    for participant in self.participants:
+                    for participant in self.participants if participants is None else participants:
                         if hasattr(participant, attribute):
                             value = getattr(participant, attribute)
                             if not self._evaluate_condition(value, operator, threshold):
                                 return False
 
             elif condition_type == "time_check":
-                current_time = datetime.now()
+                current_time = datetime.now() if current_time is None else current_time
                 start_time = condition.get("start_time")
                 end_time = condition.get("end_time")
 
@@ -201,7 +287,8 @@ class Event:
 
             elif condition_type == "location_check":
                 required_location = condition.get("location")
-                if self.location and self.location.name != required_location:
+                venue = self.location if location is None else location
+                if venue is not None and venue.name != required_location:
                     return False
 
         return True
@@ -328,6 +415,8 @@ class EventHandler:
             self.graph_manager = graph_manager
 
         self.events = []
+        self._enqueue_order = {}
+        self._next_sequence = 0
         self.active_events = []
         self.processed_events = []
         self.time_manager = time_manager
@@ -339,12 +428,14 @@ class EventHandler:
 
     def add_event(self, event):
         """Add an event or event-like payload to the handler and register it in the graph."""
-        self.events.append(event)
+        if any(queued is event for queued in self.events):
+            return
 
         event_name = self._event_name(event)
         if self.graph_manager and isinstance(event, Event):
             self.graph_manager.add_event_node(event)
-
+        self.events.append(event)
+        self._sequence_for(event)
         logging.info(f"Added event: {event_name}")
 
     def remove_event(self, event_name: str) -> bool:
@@ -353,6 +444,7 @@ class EventHandler:
             if self._event_name(event) == event_name:
                 self._discard_event_reference(self.events, event)
                 self._discard_event_reference(self.active_events, event)
+                self._enqueue_order.pop(id(event), None)
                 logging.info(f"Removed event: {event_name}")
                 return True
         return False
@@ -379,31 +471,58 @@ class EventHandler:
         return None
 
     def check_events(self, current_time: datetime = None) -> List[Any]:
-        """Check for and return any relevant game events that should trigger."""
-        if current_time is None:
-            current_time = datetime.now()
+        """Inspect due roots without consuming them."""
+        now = _event_datetime(self._now() if current_time is None else current_time)
+        return [ready.event for ready in self._ready_occurrences(now, self.events)
+                if ready.problem is None]
 
-        triggered_events = []
+    @staticmethod
+    def _now():
+        return datetime.now()
 
-        for event in self.events:
+    def _sequence_for(self, event):
+        key = id(event)
+        if key not in self._enqueue_order:
+            self._enqueue_order[key] = self._next_sequence
+            self._next_sequence += 1
+        return self._enqueue_order[key]
+
+    def _prepare_occurrence(self, event, now, sequence, *, scheduled_for=None):
+        slot = None
+        cascade = scheduled_for is not None
+        try:
             if isinstance(event, Event):
-                if event.should_trigger(current_time):
-                    triggered_events.append(event)
+                slot = event._due_slot(now, scheduled_for)
+                if slot is None:
+                    return None
+            elif not (isinstance(event, dict) or hasattr(event, "type") or hasattr(event, "event_type")):
+                raise ValueError("Unsupported event payload")
+            context = self._event_context(normalize_event(event))
+            participants = self._resolve_participants(context)
+            venue = resolve_event_venue(self.graph_manager, context.location)
+            context = _EventAttributeView(context, participants=participants, location=venue)
+            if isinstance(event, Event):
+                if not event.check_preconditions(
+                    current_time=now, participants=participants, location=venue,
+                ) or not self._check_event_requirements(context):
+                    return None
+            return _ReadyOccurrence(event, sequence, slot, cascade, context=context)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+            return _ReadyOccurrence(event, sequence, slot, cascade, problem=str(error))
+
+    def _ready_occurrences(self, now, roots, cascades=()):
+        seen = set()
+        for scheduled_for, event in chain(((None, e) for e in roots), cascades):
+            identity = id(event)
+            if identity in seen:
                 continue
-
-            # Event-like payloads (dicts or custom objects) are treated as immediate triggers
-            # so the gameplay loop can dispatch consequences in the same update tick.
-            if (
-                isinstance(event, dict)
-                or hasattr(event, "type")
-                or hasattr(event, "event_type")
-            ):
-                triggered_events.append(event)
-                continue
-
-            pass # Validation should be handled in add_event to avoid per-tick log spam
-
-        return triggered_events
+            seen.add(identity)
+            ready = self._prepare_occurrence(
+                event, now, self._enqueue_order.get(identity, self._next_sequence + len(seen)),
+                scheduled_for=scheduled_for,
+            )
+            if ready is not None:
+                yield ready
 
     def process_events(self, current_time: datetime = None) -> Dict[str, Any]:
         """Process all triggered events and their effects."""
@@ -413,11 +532,11 @@ class EventHandler:
     def process_events_with_receipts(
         self, current_time: Optional[datetime] = None
     ) -> tuple[Dict[str, Any], tuple[Any, ...]]:
-        """Return the usual summary and the exact successful events from one poll."""
-        if current_time is None:
-            current_time = datetime.now()
+        """Return the legacy summary and original successful events in effect order."""
+        now = _event_datetime(self._now() if current_time is None else current_time)
+        return self._dispatch_due(now, include_roots=True)
 
-        triggered_events = self.check_events(current_time)
+    def _dispatch_due(self, now, *, include_roots):
         results = {
             "processed_events": [],
             "failed_events": [],
@@ -425,41 +544,109 @@ class EventHandler:
             "state_changes": {},
         }
         successful_events = []
-
-        for event in triggered_events:
-            event_name = self._event_name(event)
-            is_payload = not isinstance(event, Event)
+        pending = []
+        for due, event in self.cascading_event_queue:
             try:
+                if now - _event_datetime(due) >= EVENT_GRACE:
+                    continue
+            except ValueError:
+                pass  # The ordinary occurrence validator will reject it.
+            pending.append((due, event))
+        self.cascading_event_queue = pending
+        queue = []
+        roots = self.events if include_roots else ()
+        for event in chain(roots, (event for _, event in pending)):
+            self._sequence_for(event)
+        for ready in self._ready_occurrences(now, roots, self.cascading_event_queue):
+            heappush(queue, (ready.sort_key(), ready))
+
+        for _ in range(MAX_EVENT_ATTEMPTS):
+            if not queue:
+                break
+            _, ready = heappop(queue)
+            event = ready.event
+            event_name = self._event_name(event)
+            try:
+                if ready.problem is not None:
+                    self._consume(ready, invalid=True)
+                    raise ValueError(ready.problem)
+                self._consume(ready)
+                effects = self._prepare_effects(ready.context)
+                if ready.cascade:
+                    self.add_event(event)
+                for effect in effects:
+                    if not self.effect_dispatcher.apply_effect(effect, ready.context, require_complete=True):
+                        raise ValueError(f"Effect {effect.attribute!r} did not apply")
                 if isinstance(event, Event):
-                    processed = self._process_single_event(event, current_time)
-                else:
-                    processed = self._process_event_payload(event)
-
-                if processed:
-                    if isinstance(event, Event):
-                        self.processed_events.append(event)
-                        cascading = self._trigger_cascading_events(event)
-                        results["cascading_events"].extend(cascading)
-                    results["processed_events"].append(event_name)
-                    successful_events.append(event)
-                else:
-                    results["failed_events"].append(event_name)
-
-            except Exception as e:
-                logging.error(f"Error processing event {event_name}: {e}")
+                    self._update_event_relationships(event, ready.context)
+                    event.is_active = True
+                    event.last_triggered = now
+                    event.trigger_count += 1
+                    if not any(active is event for active in self.active_events):
+                        self.active_events.append(event)
+                    self.processed_events.append(event)
+            except Exception as error:
+                logging.warning("Event %s failed: %s", event_name, error)
                 results["failed_events"].append(event_name)
-            finally:
-                if is_payload:
-                    self._discard_event_reference(self.events, event)
+                continue
 
+            results["processed_events"].append(event_name)
+            successful_events.append(event)
+            if ready.cascade:
+                results["cascading_events"].append(event_name)
+            elif isinstance(event, Event):
+                for child in self._queue_cascades(event, ready.context, now):
+                    heappush(queue, (child.sort_key(), child))
+
+        live_ids = {id(event) for event in self.events}
+        live_ids.update(id(event) for _, event in self.cascading_event_queue)
+        self._enqueue_order = {key: seq for key, seq in self._enqueue_order.items() if key in live_ids}
         return results, tuple(successful_events)
+
+    def _consume(self, ready, *, invalid=False):
+        event = ready.event
+        if invalid or not isinstance(event, Event):
+            self.events[:] = [queued for queued in self.events if queued is not event]
+        else:
+            event._last_attempted_slot = ready.slot
+        if ready.cascade:
+            self.cascading_event_queue[:] = [
+                entry for entry in self.cascading_event_queue if entry[1] is not event
+            ]
+
+    @staticmethod
+    def _prepare_effects(event):
+        raw_effects = _read_event(event, "effects")
+        if raw_effects is None:
+            return ()
+        if not isinstance(raw_effects, (list, tuple)):
+            raise ValueError("Event effects must be a sequence")
+        effects = []
+        for raw in raw_effects:
+            if isinstance(raw, dict):
+                effect = EffectV2.from_dict(raw)
+            elif isinstance(raw, EffectV2):
+                effect = copy(raw)
+                effect.validate()
+            else:
+                raise ValueError("Unsupported event effect descriptor")
+            if not isinstance(effect.chain, list):
+                raise ValueError("Event effect chain must be a list of attribute names")
+            names = chain((effect.attribute,), effect.targets, effect.chain,
+                          (condition.attribute for condition in effect.conditions))
+            if any(not isinstance(name, str) or not name.strip() for name in names):
+                raise ValueError("Event effect attributes and targets must be nonempty strings")
+            if type(effect.change_value) in (int, float) and not math.isfinite(effect.change_value):
+                raise ValueError("Event effect change_value must be finite")
+            effects.append(effect)
+        return tuple(effects)
 
     def _event_name(self, event: Any) -> str:
         """Resolve a human-readable event name from Event or event-like payloads."""
         if isinstance(event, Event):
             return event.name
 
-        event_type = self._event_type(event)
+        event_type = _read_event(event, "_normalized_event_type", self._event_type(event))
         if isinstance(event, dict):
             return str(event.get("name") or event_type or "unnamed_event")
         return str(getattr(event, "name", None) or event_type or "unnamed_event")
@@ -477,13 +664,7 @@ class EventHandler:
         if isinstance(event, Event):
             return event
         read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
-        participants = read("participants")
-        if participants is None:
-            participants = []
-        elif isinstance(participants, (list, tuple, set, frozenset)):
-            participants = list(participants)
-        else:
-            participants = [participants]
+        participants = list(_participant_list(read("participants")))
         event_type = self._event_type(event)
         fields = dict(
             name=self._event_name(event),
@@ -494,9 +675,21 @@ class EventHandler:
             participants=participants,
             location=read("location"),
         )
-        if isinstance(event, dict):
-            return SimpleNamespace(**fields)
         return _EventAttributeView(event, **fields)
+
+    def _resolve_participants(self, event):
+        participants, seen = [], set()
+        for ref in event.participants:
+            try:
+                actor = resolve_registered_actor(self.graph_manager, ref)
+            except (KeyError, TypeError, ValueError) as error:
+                logging.warning("Event %s ignored participant %r: %s", event.name, ref, error)
+                continue
+            key = getattr(actor, "uuid", id(actor))
+            if key not in seen:
+                seen.add(key)
+                participants.append(actor)
+        return participants
 
     def _iter_events(self) -> List["Event"]:
         """Return only canonical Event instances from the mixed event queue."""
@@ -510,77 +703,12 @@ class EventHandler:
                 return True
         return False
 
-    def _process_event_payload(self, event: Any) -> bool:
-        """Process non-Event payloads from gameplay systems as immediate events.
-
-        Payload effects are applied fail-fast: if any effect is invalid or cannot
-        be applied, the payload is treated as failed for the tick so the handler
-        does not report ambiguous partial success for one-shot payloads.
-        """
-        effects = (
-            event.get("effects", [])
-            if isinstance(event, dict)
-            else getattr(event, "effects", [])
-        )
-        if effects is None:
-            effects = []
-
-        payload_context = self._event_context(event)
-        for effect in effects:
-            try:
-                effect_v2 = EffectV2.from_dict(effect) if isinstance(effect, dict) else effect
-                if not isinstance(effect_v2, EffectV2):
-                    logging.warning(
-                        "Failed applying payload effect for %s: unsupported effect %r",
-                        self._event_name(event),
-                        effect,
-                    )
-                    return False
-                if not self.effect_dispatcher.apply_effect(effect_v2, payload_context):
-                    logging.warning(
-                        "Failed applying payload effect for %s: no effect was applied",
-                        self._event_name(event),
-                    )
-                    return False
-            except Exception as effect_error:
-                logging.warning(
-                    "Failed applying payload effect for %s: %s",
-                    self._event_name(event),
-                    effect_error,
-                )
-                return False
-
-        return True
-
-    def _process_single_event(self, event: "Event", current_time: datetime) -> bool:
-        """Process a single event and apply its effects."""
-        logging.info(f"Processing event: {event.name}")
-
-        # Check if required items are available
-        if not self._check_event_requirements(event):
-            logging.warning(f"Event {event.name} requirements not met")
-            return False
-
-        # Apply event effects
-        self._apply_event_effects(event)
-
-        # Update event state
-        event.is_active = True
-        event.last_triggered = current_time
-        event.trigger_count += 1
-
-        if event not in self.active_events:
-            self.active_events.append(event)
-
-        # Update graph relationships for participants
-        self._update_event_relationships(event)
-
-        return True
-
     def _check_event_requirements(self, event: "Event") -> bool:
         """Check if all event requirements are met."""
         if not event.required_items:
             return True
+        if not isinstance(event.required_items, (list, tuple, set, frozenset)):
+            raise ValueError("Event required_items must be a collection")
 
         # Get available items from the graph
         available_items = []
@@ -595,36 +723,6 @@ class EventHandler:
 
         return event.check_required_items(available_items)
 
-    def _apply_event_effects(self, event: "Event"):
-        """Apply the effects of an event to the game state using Effect Schema v2."""
-        for effect in event.effects:
-            try:
-                # Convert dict to EffectV2 if needed (backward compatibility)
-                if isinstance(effect, dict):
-                    # Validate and convert to EffectV2
-                    try:
-                        effect_v2 = EffectV2.from_dict(effect)
-                        # Apply using new dispatcher
-                        self.effect_dispatcher.apply_effect(effect_v2, event)
-                    except ValueError as e:
-                        # Invalid effect, log and skip
-                        logging.error(
-                            f"Invalid effect for event {event.name}: {e}. "
-                            f"Effect data: {effect}"
-                        )
-                        continue
-                elif isinstance(effect, EffectV2):
-                    # Already an EffectV2, apply directly
-                    self.effect_dispatcher.apply_effect(effect, event)
-                else:
-                    logging.error(
-                        f"Unknown effect type {type(effect)} for event {event.name}"
-                    )
-            except Exception as e:
-                logging.error(
-                    f"Error applying effect {effect} for event {event.name}: {e}"
-                )
-
     def _apply_single_effect(self, event: "Event", effect: Dict[str, Any]):
         """
         Legacy method for applying single effects (deprecated in v2.0).
@@ -632,12 +730,12 @@ class EventHandler:
         This method is kept for backward compatibility but delegates to the new
         effect dispatcher system. It will be removed in v3.0.
         
-        Use _apply_event_effects instead, which handles both dict and EffectV2 formats.
+        Use the event batch to apply validated effects in lifecycle order.
         """
         import warnings
         warnings.warn(
             "_apply_single_effect is deprecated as of v2.0 and will be removed in v3.0. "
-            "Use _apply_event_effects instead.",
+            "Use process_events instead.",
             DeprecationWarning,
             stacklevel=2
         )
@@ -674,168 +772,103 @@ class EventHandler:
                     f"Modified {entity} {attribute}: {current_value} -> {new_value}"
                 )
 
-    def _update_event_relationships(self, event: "Event"):
-        """Update graph relationships based on event participation."""
-        for reference in event.participants:
-            try:
-                participant, _ = _resolve_action_entity(self.graph_manager, reference, "character")
-                if hasattr(reference, "uuid") and participant is not reference:
-                    raise ValueError("Participant object has been replaced")
-            except (KeyError, TypeError, ValueError) as error:
-                logging.warning(
-                    "Event %s skipped participant %r: %s",
-                    event.name, getattr(reference, "uuid", reference), error,
-                )
-                continue
-            # Add character-event edge if not exists
+    def _update_event_relationships(self, event, context):
+        """Link the same actors and venue used for direct dispatch."""
+        venue = context.location
+        for participant in context.participants:
             if not self.graph_manager.G.has_edge(participant, event):
                 self.graph_manager.add_character_event_edge(
                     participant,
                     event,
                     participation_status=True,
                     role="participant",
-                    impact_on_character=event.impact,
-                    emotional_outcome=max(1, event.importance),
+                    impact_on_character=context.impact,
+                    emotional_outcome=max(1, context.importance),
+                    venue=venue,
                 )
+        if venue is not None and not self.graph_manager.G.has_edge(venue, event):
+            self.graph_manager.add_location_event_edge(
+                venue,
+                event,
+                event_occurrence={"frequency": 1, "predictability": 3},
+                location_role="venue",
+                capacity=event.max_participants or 100,
+                preparation_level=5,
+            )
 
-            # Add location-event edge if not exists
-            if event.location and not self.graph_manager.G.has_edge(
-                event.location, event
-            ):
-                self.graph_manager.add_location_event_edge(
-                    event.location,
-                    event,
-                    event_occurrence={"frequency": 1, "predictability": 3},
-                    location_role="venue",
-                    capacity=event.max_participants or 100,
-                    preparation_level=5,
-                )
-
-    def _trigger_cascading_events(self, parent_event: "Event") -> List[str]:
-        """Trigger cascading events from a parent event."""
-        triggered_cascading = []
-
-        for cascading_event_def in parent_event.cascading_events:
+    def _queue_cascades(self, parent, context, now):
+        """Admit only direct children, sharing the poll timestamp and ready queue."""
+        definitions = parent.cascading_events
+        if not isinstance(definitions, (list, tuple)):
+            logging.warning("Event %s cascade definitions must be a sequence", parent.name)
+            return
+        if len(definitions) > MAX_CHILDREN_PER_EVENT:
+            logging.warning("Event %s cascade fan-out limit %d; skipped %d excess definitions",
+                            parent.name, MAX_CHILDREN_PER_EVENT, len(definitions) - MAX_CHILDREN_PER_EVENT)
+        for index, definition in enumerate(definitions[:MAX_CHILDREN_PER_EVENT], 1):
             try:
-                # Create new event from definition
-                cascading_event = self._create_event_from_definition(
-                    cascading_event_def, parent_event
+                if not isinstance(definition, dict):
+                    raise ValueError("Cascade definition must be a mapping")
+                if definition.get("cascading_events"):
+                    raise ValueError("Nested cascade definitions are not supported")
+                if len(self.cascading_event_queue) >= MAX_PENDING_CASCADE_CHILDREN:
+                    logging.warning("Event %s cascade queue limit %d; remaining children rejected",
+                                    parent.name, MAX_PENDING_CASCADE_CHILDREN)
+                    break
+                delay = _scalar(definition.get("delay"), 0)
+                if delay < 0:
+                    raise ValueError("Cascade delay cannot be negative")
+                due = now + timedelta(hours=delay)
+                venue = definition.get("location", context.location)
+                coords = parent.coordinates_location if "location" not in definition else getattr(
+                    venue, "coordinates_location", None,
                 )
-
-                if cascading_event:
-                    # Add delay if specified
-                    delay = cascading_event_def.get("delay", 0)
-                    if delay > 0:
-                        # Schedule for later processing
-                        trigger_time = datetime.now() + timedelta(hours=delay)
-                        cascading_event.date = trigger_time
-                        self.cascading_event_queue.append(
-                            (trigger_time, cascading_event)
-                        )
-                    else:
-                        # Process immediately
-                        self.add_event(cascading_event)
-                        if self._process_single_event(cascading_event, datetime.now()):
-                            triggered_cascading.append(cascading_event.name)
-
-            except Exception as e:
-                logging.error(f"Error triggering cascading event: {e}")
-
-        return triggered_cascading
-
-    def _create_event_from_definition(
-        self, event_def: Dict[str, Any], parent_event: "Event"
-    ) -> Optional["Event"]:
-        """Create an event from a cascading event definition."""
-        try:
-            # Inherit some properties from parent if not specified
-            name = event_def.get(
-                "name", f"{parent_event.name}_cascade_{len(self.events)}"
-            )
-            date = event_def.get("date", datetime.now())
-            event_type = event_def.get("type", parent_event.type)
-            importance = event_def.get(
-                "importance", max(1, parent_event.importance - 1)
-            )
-            impact = event_def.get("impact", parent_event.impact)
-            location = event_def.get("location", parent_event.location)
-
-            # Inherit participants or specify new ones
-            participants = event_def.get(
-                "participants", parent_event.participants.copy()
-            )
-
-            return Event(
-                name=name,
-                date=date,
-                event_type=event_type,
-                importance=importance,
-                impact=impact,
-                location=location,
-                participants=participants,
-                effects=event_def.get("effects", []),
-                preconditions=event_def.get("preconditions", []),
-                max_participants=event_def.get("max_participants"),
-            )
-
-        except Exception as e:
-            logging.error(f"Error creating cascading event: {e}")
-            return None
+                child = Event(
+                    name=definition.get("name", f"{parent.name}_cascade_{index}"),
+                    date=due, event_type=definition.get("type", self._event_type(context)),
+                    importance=definition.get("importance", max(1, context.importance - 1)),
+                    impact=definition.get("impact", context.impact),
+                    location=venue, coordinates_location=definition.get("coordinates_location", coords),
+                    action_system=parent.action_system,
+                    participants=definition.get("participants", list(context.participants)),
+                    required_items=definition.get("required_items"),
+                    effects=definition.get("effects"), preconditions=definition.get("preconditions"),
+                    max_participants=definition.get("max_participants"),
+                )
+                sequence = self._sequence_for(child)
+                self.cascading_event_queue.append((due, child))
+                if due == now:
+                    occurrence = self._prepare_occurrence(child, now, sequence, scheduled_for=due)
+                    if occurrence is not None:
+                        yield occurrence
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+                logging.warning("Event %s rejected cascade child %d: %s", parent.name, index, error)
 
     def process_cascading_queue(self, current_time: datetime = None) -> List[str]:
-        """Process any scheduled cascading events."""
-        if current_time is None:
-            current_time = datetime.now()
-
-        processed = []
-        remaining_queue = []
-
-        for trigger_time, event in self.cascading_event_queue:
-            if trigger_time <= current_time:
-                self.add_event(event)
-                if self._process_single_event(event, current_time):
-                    processed.append(event.name)
-            else:
-                remaining_queue.append((trigger_time, event))
-
-        self.cascading_event_queue = remaining_queue
-        return processed
+        """Legacy names-only adapter for the bounded cascade dispatcher."""
+        now = _event_datetime(self._now() if current_time is None else current_time)
+        summary, _ = self._dispatch_due(now, include_roots=False)
+        return summary["cascading_events"]
 
     def check_daily_events(self, current_time: datetime = None) -> Dict[str, Any]:
         """Enhanced daily event detection with recurring event scheduling."""
-        if current_time is None:
-            current_time = datetime.now()
-
-        current_date = current_time.strftime("%Y-%m-%d")
-        daily_events = []
-
-        # Check for recurring events that should trigger today
-        for event in self._iter_events():
-            if event.is_recurring():
-                next_occurrence = event.get_next_occurrence(current_time)
-                if (
-                    next_occurrence
-                    and next_occurrence.date() == current_time.date()
-                    and event.should_trigger(current_time)
-                ):
-                    daily_events.append(event)
+        current_time = _event_datetime(self._now() if current_time is None else current_time)
+        recurring = [event.name for event in self.check_events(current_time)
+                     if isinstance(event, Event) and event.is_recurring()]
 
         # Process any scheduled cascading events
         cascading_processed = self.process_cascading_queue(current_time)
 
         # Check for special date-based events
         special_events = self._check_special_date_events(current_time)
-        daily_events.extend(special_events)
 
         return {
             "event": "daily_check",
-            "date": current_date,
-            "recurring_events": [e.name for e in daily_events if e.is_recurring()],
+            "date": current_time.strftime("%Y-%m-%d"),
+            "recurring_events": recurring,
             "cascading_events": cascading_processed,
             "special_events": [e.name for e in special_events],
-            "total_events": len(daily_events)
-            + len(cascading_processed)
-            + len(special_events),
+            "total_events": len(recurring) + len(cascading_processed) + len(special_events),
         }
 
     def _check_special_date_events(self, current_time: datetime) -> List["Event"]:

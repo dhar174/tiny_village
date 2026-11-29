@@ -112,6 +112,8 @@ class StorytellingEventHandler(EventHandler):
     
     def add_event(self, event):
         """Add an event and forward it to the storytelling system if available."""
+        if any(queued is event for queued in self.events):
+            return
         # Call parent method to handle standard event processing
         super().add_event(event)
         
