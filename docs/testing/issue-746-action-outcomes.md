@@ -38,11 +38,16 @@ reports `character_energy_before` as unknown.
   invocation boundary and is distinct even when a name or Action repeats.
   Legacy actions without names use their existing fallback label, and
   unlabeled goals are recorded without a name.
+- `source` identifies the controller route. The `llm` route may return a
+  utility fallback and does not prove that inference ran.
 - `modeled_effects` records the planner's supported scalar operations.
   `observed_fields` separately describes before/after values in the graph,
   object and seeded graph aliases. Missing and unavailable reads are not
   presented as zero. An observation doesn't replay an effect, upgrade a
   failure, or prove every side effect of an opaque action was captured.
+  If an implicit action binds an actor during its call, the trace can show
+  that actor's after-state even on failure. Pre-state stays unavailable.
+  Optional actor labels and IDs cannot interrupt settlement.
 
 This trace is session-local. It provides no persistence guarantee,
 transactional rollback, or change to event lifecycle, GOAP cadence,

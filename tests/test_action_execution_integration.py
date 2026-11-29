@@ -707,6 +707,105 @@ assert any(m.description == 'Performed action: Implicit rest' for m in actor.rec
 assert graph.G.nodes[actor]['energy'] == actor.energy == expected
 """)
 
+    def assert_failed_implicit_action_trace(self, *, raise_after_write):
+        self.run_world(f"""
+from actions import apply_attribute_change
+from unittest.mock import patch
+
+actor = character
+apply_attribute_change(actor, graph, 'energy', lambda _: 40)
+raise_after_write = {raise_after_write!r}
+
+class ImplicitWork(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is None
+        assert super().execute(actor, graph_manager)
+        if raise_after_write:
+            raise RuntimeError('failed after writing energy')
+        return False
+
+quest = {{'name': 'Work practice', 'type': 'skill', 'progress': 0}}
+controller.quest_system = {{'active_quests': {{actor.uuid: [quest]}}}}
+action = ImplicitWork('Implicit work', [],
+                      [{{'targets': ['initiator'], 'attribute': 'energy', 'change_value': 3}}],
+                      graph_manager=graph)
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(action, feedback=True) is False
+row, = controller.action_resolver.execution_history
+assert graph.G.nodes[actor]['energy'] == actor.energy == 43
+assert row['character_id'] == actor.uuid and row['character_name'] == actor.name
+assert row['character_energy_before'] is None and row['character_energy_after'] == 43
+for store in ('object', 'graph'):
+    assert row['observed_fields']['energy'][store] == {{
+        'before': {{'status': 'unavailable'}},
+        'after': {{'status': 'present', 'value': 43}},
+    }}
+assert row['failure_kind'] == ('execution_exception' if raise_after_write else 'returned_false')
+assert row['returned_success'] is (None if raise_after_write else False)
+assert row['verification'] == 'not_requested'
+assert not row['success']
+assert controller.game_statistics['actions_executed'] == 0 and controller.game_statistics['actions_failed'] == 1
+assert quest['progress'] == 0
+assert not any(m.description == 'Performed action: Implicit work' for m in actor.recall_recent_memories())
+feedback.assert_called_once_with(f'{{actor.name}} failed: Implicit work', 'medium')
+""")
+
+    def test_implicit_actor_is_attributed_when_action_returns_false(self):
+        self.assert_failed_implicit_action_trace(raise_after_write=False)
+
+    def test_implicit_actor_is_attributed_when_action_raises(self):
+        self.assert_failed_implicit_action_trace(raise_after_write=True)
+
+    def test_legacy_metadata_read_fault_cannot_prevent_action_settlement(self):
+        self.run_world("""
+from uuid import UUID
+from unittest.mock import patch
+
+identifier = UUID('12345678-1234-5678-1234-567812345678')
+
+class LegacyActor:
+    energy = 20
+    metadata_available = True
+    memories = []
+
+    @property
+    def uuid(self):
+        if not self.metadata_available:
+            raise RuntimeError('legacy UUID unavailable after execution')
+        return identifier
+
+    @property
+    def name(self):
+        if not self.metadata_available:
+            raise RuntimeError('legacy name unavailable after execution')
+        return 'Legacy villager'
+
+    def add_memory(self, description):
+        self.memories.append(description)
+
+class LegacyRest:
+    name = 'Legacy rest'
+
+    def execute(self, character=None, graph_manager=None):
+        character.energy += 5
+        character.metadata_available = False
+        return True
+
+actor = LegacyActor()
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(LegacyRest(), actor, feedback=True)
+row, = controller.action_resolver.execution_history
+assert actor.energy == 25
+assert row['character_id'] == identifier and row['character_name'] == 'Legacy villager'
+assert (row['character_energy_before'], row['character_energy_after']) == (20, 25)
+assert row['success']
+assert controller.game_statistics['actions_executed'] == 1 and controller.game_statistics['actions_failed'] == 0
+assert actor.memories == ['Performed action: Legacy rest']
+feedback.assert_called_once_with('Legacy villager completed: Legacy rest', 'normal')
+""")
+
     def test_invalid_action_and_empty_fallback_report_truthfully(self):
         self.run_world("""
 from types import SimpleNamespace

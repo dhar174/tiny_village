@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from action_outcomes import (
     ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
-    action_label, observation_status, observe_actor_fields, optional_label, pair_observations,
+    action_label, actor_identity, observation_status, observe_actor_fields, optional_label, pair_observations,
 )
 from actions import Action, apply_attribute_change, invoke_action, resolve_registered_actor, _ATTRIBUTE_ALIASES
 
@@ -4083,6 +4083,7 @@ class GameplayController:
             character = getattr(action, "initiator", None)
         action_name = action_label(action)
         attempt_id, timestamp = str(uuid4()), _ticks_ms()
+        invoked = False
         success = False
         raw_success = None
         failure_kind = None
@@ -4101,6 +4102,7 @@ class GameplayController:
                 diagnostic = f'{type(error).__name__}: {error}'
                 character = None  # No authoritative actor for this identifier.
 
+        character_id, character_name = actor_identity(character)
         fields = tuple(sorted({'energy', *(effect.attribute for effect in modeled_effects)}))
         before = self._observe_action_fields(character, manager, fields)
         if failure_kind is None:
@@ -4109,6 +4111,7 @@ class GameplayController:
                     failure_kind = 'not_executable'
                     diagnostic = 'Action has no callable execute method'
                 else:
+                    invoked = True
                     raw_success = bool(self._invoke_action_execute(action, character))
                     success = raw_success
                     if not success:
@@ -4135,18 +4138,21 @@ class GameplayController:
         if diagnostic:
             logger.warning('Action %s failed: %s', action_name, diagnostic)
 
-        if success and native and character is None and action.initiator is not None:
-            # Legacy actions can choose their own actor during the single call.
-            # The pre-state remains unavailable because no actor was known then.
+        if invoked and native and character is None:
+            # An implicit action can bind its actor even when it fails after
+            # writing. That permits after-state, not a fabricated pre-state.
             try:
-                character = resolve_registered_actor(manager, action.initiator)
+                bound_actor = getattr(action, 'initiator', None)
+                if bound_actor is not None:
+                    character = resolve_registered_actor(manager, bound_actor)
+                    character_id, character_name = actor_identity(character)
             except Exception as error:
                 logger.warning('Could not attribute action attempt %s: %s', attempt_id, error)
         after = self._observe_action_fields(character, manager, fields)
         observations = pair_observations(fields, before, after)
         outcome = ActionOutcome(
             timestamp=timestamp, action_name=action_name,
-            character_id=getattr(character, 'uuid', None), character_name=getattr(character, 'name', None),
+            character_id=character_id, character_name=character_name,
             success=success, returned_success=raw_success, attempt_id=attempt_id,
             source=context.source, event_origin=context.event_record(), plan=context.plan_record(),
             verification=verification, failure_kind=failure_kind, diagnostic=diagnostic,

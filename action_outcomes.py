@@ -27,6 +27,17 @@ def action_label(action) -> str:
         return type(action).__name__
 
 
+def actor_identity(actor) -> tuple[UUID | str | None, str | None]:
+    """Capture optional actor metadata without letting it interrupt settlement."""
+    try:
+        identifier = getattr(actor, 'uuid', None)
+        if not isinstance(identifier, (UUID, str)):
+            identifier = None
+    except Exception:
+        identifier = None
+    return identifier, optional_label(actor)
+
+
 @dataclass(frozen=True)
 class VerificationMismatch:
     diagnostic: str
