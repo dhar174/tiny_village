@@ -118,7 +118,11 @@ urgent = PlanRequest(character.uuid, full_goal('energy', 50), priority=(9,0), so
 controller.queue_plan_request(ordinary)
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',80),priority=(1,0),source='equal'))
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',95),priority=(0,0),source='lower'))
-with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as planning:
+with (
+    patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as planning,
+    patch.object(controller, '_run_selected_action',
+                 wraps=controller._run_selected_action) as attempts,
+):
     controller.update_game_state(1)
     assert character.energy == 35
     assert controller.get_plan_execution_state(character)['source'] == 'ordinary'
@@ -134,6 +138,11 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     assert planning.call_count == 3
     assert status['pending'] == ('equal', 'lower')
 assert character.wealth_money == 25
+first, _, resumed = [call.kwargs.get('context') for call in attempts.call_args_list]
+assert first is not None and resumed is not None
+assert first.request_id == resumed.request_id == ordinary.request_id
+assert first.execution_id == resumed.execution_id
+assert (first.revision, first.cursor, resumed.revision, resumed.cursor) == (1, 0, 2, 0)
 ''')
 
     def test_failed_generated_action_gets_real_multistep_replacement(self):

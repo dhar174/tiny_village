@@ -13,7 +13,9 @@ import tempfile
 import traceback
 from collections import deque
 from datetime import timedelta
+from uuid import uuid4
 
+from action_outcomes import ActionAttemptContext, EventOrigin
 from actions import Action, apply_attribute_change, invoke_action, _ATTRIBUTE_ALIASES
 
 # Rendering providers are bound only by an explicit visual initialization.
@@ -3799,10 +3801,11 @@ class GameplayController:
                                              'active': None, 'pending': []}
         return self._plan_records[actor.uuid]
 
-    def _new_execution(self, request=None, *, actions=(), source='sequence'):
+    def _new_execution(self, request=None, *, actions=(), source='sequence', event_origin=None):
         self._request_counter += 1
         return {'request': request, 'actions': tuple(actions), 'cursor': 0,
                 'phase': 'READY', 'reason': '', 'arrival': self._request_counter,
+                'event_origin': event_origin, 'revision': 0 if request else 1,
                 'priority': request.priority if request else (1, 0),
                 'source': request.source if request else source, 'excluded': set(),
                 'recoveries': 0, 'failed_action': None, 'blocked_at': 0.,
@@ -3833,11 +3836,11 @@ class GameplayController:
         pending.append(execution)
         return True
 
-    def queue_plan_request(self, request):
+    def queue_plan_request(self, request, *, event_origin: EventOrigin | None = None) -> bool:
         if not isinstance(request, PlanRequest):
             raise TypeError('Expected a goal-bearing PlanRequest')
         record = self._actor_execution_record(request.actor_uuid)
-        return self._admit_execution(record, self._new_execution(request))
+        return self._admit_execution(record, self._new_execution(request, event_origin=event_origin))
 
     def _stage_action_sequence(self, character, actions):
         record = self._actor_execution_record(character)
@@ -3878,7 +3881,8 @@ class GameplayController:
         execution['failed_action'] = None
         execution['reason'] = proposal.reason
         if proposal.outcome == 'PLAN':
-            execution.update(actions=proposal.actions, cursor=0, phase='RUNNING')
+            execution.update(actions=proposal.actions, cursor=0, phase='RUNNING',
+                             revision=execution['revision'] + 1)
         elif proposal.outcome == 'SATISFIED':
             execution.update(actions=(), cursor=0, phase='COMPLETE')
         elif proposal.outcome == 'NO_PLAN':
@@ -3938,7 +3942,9 @@ class GameplayController:
             if getattr(character, 'use_llm_decisions', False):
                 choices = self.strategy_manager.decide_action_with_llm(character)
                 if choices:
-                    return self._run_selected_action(choices[0], character)
+                    return self._run_selected_action(
+                        choices[0], character, context=ActionAttemptContext('llm'),
+                    )
                 return True
             active = record['active'] = self._new_execution(self.strategy_manager.create_daily_request(character))
         try:
@@ -4002,6 +4008,14 @@ class GameplayController:
             success = self._run_selected_action(
                 action, character, verify_result=verify,
                 feedback=request is not None and request.source.startswith('event:'),
+                context=ActionAttemptContext(
+                    source=active['source'], event_origin=active['event_origin'],
+                    request_id=request.request_id if request is not None else None,
+                    goal_name=str(request.goal.name) if request is not None else None,
+                    execution_id=f"{character.uuid}:{active['arrival']}",
+                    revision=active['revision'], cursor=active['cursor'],
+                    actions=tuple(str(step.name) for step in active['actions']),
+                ),
             )
             if not success:
                 if request is None:
@@ -4044,7 +4058,8 @@ class GameplayController:
     def _invoke_action_execute(self, action, character):
         return invoke_action(action, character, self.graph_manager, legacy_target=character)
 
-    def _run_selected_action(self, action, character=None, *, feedback=False, verify_result=None):
+    def _run_selected_action(self, action, character=None, *, feedback=False, verify_result=None,
+                             context: ActionAttemptContext | None = None):
         """Invoke once, then record the result independently of execution."""
         if character is None:
             character = getattr(action, "initiator", None)
@@ -4404,12 +4419,15 @@ class GameplayController:
             logger.error(f"Critical error in event-driven strategy processing: {e}")
             update_errors.append(f"Event-driven strategy system failure: {str(e)}")
 
-    def _stage_event_requests(self, events, update_errors):
+    def _stage_event_requests(self, events, update_errors, *, route: str = 'handler_receipt'):
         """Admit explicit actors only, without letting one bad reference stop the rest."""
         if self.strategy_manager is None:
             return
         for event in events:
-            name = event.get("name") if isinstance(event, dict) else getattr(event, "name", None)
+            read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
+            event_type = read('_normalized_event_type', DEFAULT_EVENT_TYPE)
+            name = read('name') or event_type
+            origin = EventOrigin(str(uuid4()), str(name), event_type, route)
 
             def reject_actor(subject, error):
                 logger.warning("Event %r rejected actor %r: %s", name, getattr(subject, "uuid", subject), error)
@@ -4426,7 +4444,7 @@ class GameplayController:
 
             for request in requests:
                 try:
-                    self.queue_plan_request(request)
+                    self.queue_plan_request(request, event_origin=origin)
                 except (AttributeError, KeyError, TypeError, ValueError) as error:
                     reject_actor(request.actor_uuid, error)
 
@@ -4598,6 +4616,7 @@ class GameplayController:
         pending, self.events = self.events, []
         self._stage_event_requests(
             self._normalize_and_prioritize_events(pending, update_errors), update_errors,
+            route='handlerless_fallback',
         )
 
     def _process_pending_events(self):
