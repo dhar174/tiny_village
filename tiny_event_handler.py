@@ -396,6 +396,13 @@ class EventHandler:
 
     def process_events(self, current_time: datetime = None) -> Dict[str, Any]:
         """Process all triggered events and their effects."""
+        results, _ = self.process_events_with_receipts(current_time)
+        return results
+
+    def process_events_with_receipts(
+        self, current_time: Optional[datetime] = None
+    ) -> tuple[Dict[str, Any], tuple[Any, ...]]:
+        """Return the usual summary and the exact successful events from one poll."""
         if current_time is None:
             current_time = datetime.now()
 
@@ -406,6 +413,7 @@ class EventHandler:
             "cascading_events": [],
             "state_changes": {},
         }
+        successful_events = []
 
         for event in triggered_events:
             event_name = self._event_name(event)
@@ -417,14 +425,12 @@ class EventHandler:
                     processed = self._process_event_payload(event)
 
                 if processed:
-                    results["processed_events"].append(event_name)
                     if isinstance(event, Event):
                         self.processed_events.append(event)
-
-                    # Handle cascading events where available.
-                    if isinstance(event, Event):
                         cascading = self._trigger_cascading_events(event)
                         results["cascading_events"].extend(cascading)
+                    results["processed_events"].append(event_name)
+                    successful_events.append(event)
                 else:
                     results["failed_events"].append(event_name)
 
@@ -435,7 +441,7 @@ class EventHandler:
                 if is_payload:
                     self._discard_event_reference(self.events, event)
 
-        return results
+        return results, tuple(successful_events)
 
     def _event_name(self, event: Any) -> str:
         """Resolve a human-readable event name from Event or event-like payloads."""

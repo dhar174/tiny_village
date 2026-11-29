@@ -4000,7 +4000,10 @@ class GameplayController:
                                and all(matches(values[alias], key) for alias, canonical in _ATTRIBUTE_ALIASES.items()
                                        if canonical == key and alias in values)
                                for key in attributes)
-            success = self._run_selected_action(action, character, verify_result=verify)
+            success = self._run_selected_action(
+                action, character, verify_result=verify,
+                feedback=request is not None and request.source.startswith('event:'),
+            )
             if not success:
                 if request is None:
                     active.update(phase='ERROR', reason='Sequence action failed')
@@ -4053,7 +4056,9 @@ class GameplayController:
         try:
             if callable(getattr(action, "execute", None)):
                 success = raw_success = bool(self._invoke_action_execute(action, character))
-                if isinstance(action, Action):
+                # A verified plan already supplied the registered actor. A failed
+                # action may never have bound its initiator.
+                if isinstance(action, Action) and verify_result is None:
                     character = action.initiator
                 if success and verify_result is not None:
                     try:
@@ -4097,8 +4102,12 @@ class GameplayController:
     def _update_character_state_after_action(self, character, action):
         """Record one memory for a successfully executed action."""
         try:
-            if hasattr(character, "add_memory"):
-                character.add_memory(f"Performed action: {getattr(action, 'name', action)}")
+            description = f"Performed action: {getattr(action, 'name', action)}"
+            create_memory = getattr(character, "create_memory", None)
+            if callable(create_memory):
+                create_memory(description, None, 0)
+            elif hasattr(character, "add_memory"):
+                character.add_memory(description)
         except Exception as error:
             logger.warning("Error adding action memory for %s: %s", character.name, error)
             return False
@@ -4354,22 +4363,14 @@ class GameplayController:
             return []
 
     def _process_events_and_drive_strategy(self, update_errors):
-        """
-        Robust event processing and strategy driving using EventHandler.check_events().
-        
-        This method replaces the previous insufficient _process_pending_events and
-        consolidates all event-driven strategy logic into a single, comprehensive approach.
-        
-        Args:
-            update_errors (list): List to append any errors encountered during processing
-        """
+        """Process one EventHandler batch and stage requests for its successful events."""
         if not self.event_handler:
             # Fallback to basic event processing for legacy compatibility
             self._process_basic_events_fallback(update_errors)
             return
 
         try:
-            # Step 0: Forward any locally queued events to the EventHandler so check_events sees them
+            # Forward locally queued events before the handler polls for them.
             if self.events:
                 remaining_events = []
                 for event in list(self.events):
@@ -4386,54 +4387,49 @@ class GameplayController:
                         remaining_events.append(event)
                 self.events = remaining_events
 
-            # Step 1: Check for events using EventHandler - this is the primary driver
-            events = []
-            try:
-                events = self.event_handler.check_events()
-                events = self._normalize_and_prioritize_events(events, update_errors)
-                logger.debug(f"EventHandler found {len(events)} events to process")
-            except Exception as e:
-                logger.warning(f"Error checking events via EventHandler: {e}")
-                update_errors.append("Event checking failed")
-                return
+            event_results, successful = self.event_handler.process_events_with_receipts()
+            failures = event_results["failed_events"]
+            if failures:
+                logger.warning("Some events failed processing: %s", failures)
+                update_errors.append(f"Event processing failures: {len(failures)}")
 
-            # Step 2: Process events if any were found
-            if events:
-                try:
-                    # Let EventHandler process the events and their effects
-                    event_results = self.event_handler.process_events()
-                    logger.debug(f"EventHandler processed events: {len(event_results.get('processed_events', []))} successful")
-                    
-                    # Handle event processing results
-                    if event_results.get('failed_events'):
-                        logger.warning(f"Some events failed processing: {event_results['failed_events']}")
-                        update_errors.append(f"Event processing failures: {len(event_results['failed_events'])}")
-
-                    # Apply controller-level consequences so event outcomes
-                    # can immediately influence world and AI runtime state.
-                    self._apply_event_consequences(events, event_results, update_errors)
-                        
-                except Exception as e:
-                    logger.warning(f"Error processing events: {e}")
-                    update_errors.append("Event processing failed")
-
-            # Stage goal requests only; searches and execution wait for cadence.
-            if events and self.strategy_manager:
-                for event in events:
-                    try:
-                        requests = self.strategy_manager.create_event_requests(
-                            [event], default_subjects=tuple(self.characters.values()))
-                        self._apply_strategy_result(requests, update_errors)
-                    except Exception as error:
-                        logger.warning('Event request rejected: %s', error)
-                        update_errors.append('Strategy request failed')
-
-            # Step 5: Handle cascading events and dynamic event generation
+            events = self._normalize_and_prioritize_events(successful, update_errors)
+            if successful:
+                self._apply_event_consequences(
+                    events, event_results, update_errors, successful_only=True,
+                )
+            self._stage_event_requests(events, update_errors)
             self._handle_cascading_and_dynamic_events(events, update_errors)
             
         except Exception as e:
             logger.error(f"Critical error in event-driven strategy processing: {e}")
             update_errors.append(f"Event-driven strategy system failure: {str(e)}")
+
+    def _stage_event_requests(self, events, update_errors):
+        """Admit explicit actors only, without letting one bad reference stop the rest."""
+        if self.strategy_manager is None:
+            return
+        for event in events:
+            name = event.get("name") if isinstance(event, dict) else getattr(event, "name", None)
+
+            def reject_actor(subject, error):
+                logger.warning("Event %r rejected actor %r: %s", name, getattr(subject, "uuid", subject), error)
+                update_errors.append("Event actor resolution failed")
+
+            try:
+                requests = self.strategy_manager.create_event_requests(
+                    [event], on_invalid_subject=reject_actor,
+                )
+            except Exception as error:
+                logger.warning("Could not build strategy for event %r: %s", name, error)
+                update_errors.append("Strategy request failed")
+                continue
+
+            for request in requests:
+                try:
+                    self.queue_plan_request(request)
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    reject_actor(request.actor_uuid, error)
 
     def _normalize_and_prioritize_events(self, events, update_errors):
         """Normalize events into a consistent shape and prioritize higher-impact items first."""
@@ -4443,22 +4439,15 @@ class GameplayController:
         normalized_events = []
         for event in events:
             try:
-                event_type = getattr(event, "type", None)
-                importance = getattr(event, "importance", None)
-                impact = getattr(event, "impact", None)
-                if isinstance(event, dict):
-                    event_type = event_type or event.get("type", DEFAULT_EVENT_TYPE)
-                    importance = importance if importance is not None else event.get("importance", 5)
-                    impact = impact if impact is not None else event.get("impact", 0)
-                else:
-                    event_type = event_type or DEFAULT_EVENT_TYPE
-                    importance = 5 if importance is None else importance
-                    impact = 0 if impact is None else impact
+                read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
+                event_type = read("type") or read("event_type") or DEFAULT_EVENT_TYPE
+                importance = read("importance", 5)
+                impact = read("impact", 0)
 
                 # Ensure normalized numeric values for stable sorting/dispatch.
-                normalized_event_type = str(event_type or DEFAULT_EVENT_TYPE).strip().lower()
-                importance = max(0, int(importance))
-                impact = int(impact)
+                normalized_event_type = str(event_type).strip().lower()
+                importance = max(0, int(5 if importance is None else importance))
+                impact = int(0 if impact is None else impact)
 
                 if isinstance(event, dict):
                     normalized_event = dict(event)
@@ -4494,7 +4483,7 @@ class GameplayController:
         normalized_events.sort(key=get_sort_key)
         return normalized_events
 
-    def _apply_event_consequences(self, events, event_results, update_errors):
+    def _apply_event_consequences(self, events, event_results, update_errors, *, successful_only=False):
         """Apply lightweight event consequences and dispatch bookkeeping by event type."""
         try:
             if not hasattr(self, "game_state") or self.game_state is None:
@@ -4526,7 +4515,7 @@ class GameplayController:
 
             for event in events:
                 event_name = event.get("name") if isinstance(event, dict) else getattr(event, "name", None)
-                if processed_event_names and event_name not in processed_event_names:
+                if not successful_only and processed_event_names and event_name not in processed_event_names:
                     continue
 
                 if isinstance(event, dict):
@@ -4658,55 +4647,13 @@ class GameplayController:
             return {"average_wealth": 50, "average_relationships": 50, "average_health": 75}
 
     def _process_basic_events_fallback(self, update_errors):
-        """
-        Fallback event processing when EventHandler is not available.
-        This is a much improved version of the old _process_pending_events.
-        """
-        try:
-            # self.events is always initialized in __init__, so no hasattr check needed
-            if not self.events:
-                return
-                
-            logger.info("Using fallback event processing (EventHandler not available)")
-            events_to_remove = []
-            
-            for event in self.events:
-                try:
-                    # Basic event processing that actually drives strategy
-                    logger.debug(f"Processing fallback event: {event}")
-                    
-                    # Try to trigger strategy update even for basic events
-                    if self.strategy_manager:
-                        try:
-                            # Convert basic event to a format strategy manager can understand
-                            event_for_strategy = {
-                                'type': getattr(event, 'type', 'general'),
-                                'name': getattr(event, 'name', str(event)),
-                                'importance': getattr(event, 'importance', 5)
-                            }
-                            strategy_result = self.strategy_manager.create_event_requests(
-                                [event_for_strategy], default_subjects=tuple(self.characters.values()))
-                            self._apply_strategy_result(strategy_result, update_errors)
-                        except Exception as e:
-                            logger.warning(f"Error applying strategy for basic event: {e}")
-                    
-                    events_to_remove.append(event)
-                    
-                except Exception as e:
-                    logger.warning(f"Error processing basic event: {e}")
-                    events_to_remove.append(event)  # Remove problematic events
-            
-            # Remove processed events
-            for event in events_to_remove:
-                if event in self.events:
-                    self.events.remove(event)
-                    
-            if events_to_remove:
-                logger.debug(f"Processed {len(events_to_remove)} basic events")
-                    
-        except Exception as e:
-            logger.error(f"Error in fallback event processing: {e}")
-            update_errors.append("Fallback event processing failed")
+        """When no handler is available, stage explicit actors from the original queue."""
+        if not self.events:
+            return
+        pending, self.events = self.events, []
+        self._stage_event_requests(
+            self._normalize_and_prioritize_events(pending, update_errors), update_errors,
+        )
 
     def _process_pending_events(self):
         """
