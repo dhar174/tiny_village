@@ -1171,10 +1171,16 @@ class StrategyManager:
                 action_choices.append(action_choice)
 
             # Step 4: Generate LLM prompt with enhanced action choices and character context
+            from tiny_prompt_builder import GoalContextError
+
             character_name = getattr(character, 'name', 'Character') if hasattr(character, 'name') else 'Character'
-            prompt = prompt_builder.generate_decision_prompt(
-                time, weather, action_choices, character_state_dict
-            )
+            try:
+                prompt = prompt_builder.generate_decision_prompt(
+                    time, weather, action_choices, character_state_dict
+                )
+            except GoalContextError:
+                # The context boundary has already diagnosed the failure.
+                return potential_actions[:1]
 
             # Step 5: Query LLM
             logger.debug(
