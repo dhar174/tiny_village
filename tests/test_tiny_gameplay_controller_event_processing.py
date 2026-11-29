@@ -258,6 +258,7 @@ for actor in villagers.values():
 
     def test_typed_event_without_venue_updates_only_the_intended_villager(self):
         self.run_village("""
+import json
 set_value(beta, 'energy', 60)
 event = Event('Shelter drill', datetime.now(), 'weather', 5, -5,
               action_system=controller.action_system, participants=[beta])
@@ -265,6 +266,10 @@ controller.event_handler.add_event(event)
 with patch.object(controller, 'add_event_notification',
                   wraps=controller.add_event_notification) as notifications:
     controller.update_game_state(1)
+    controller.paused = True
+    controller.update_game_state(4)
+    controller.paused = False
+    controller.update_game_state(.25)
     notifications.assert_called_once_with('Beta completed: Take Shelter', 'normal')
 assert event.trigger_count == 1
 assert graph.G.edges[beta, event, 'character_event']['distance'] is None
@@ -273,12 +278,26 @@ assert observed(emma) == observed(gamma) == (70, 75, 70, 75)
 assert stats['actions_executed'] == 1 and stats['actions_failed'] == 0
 assert [(row['character_id'], row['action_name'], row['success']) for row in history] == [
     (beta.uuid, 'Take Shelter', True)]
+row, = history
+assert (row['character_energy_before'], row.get('character_energy_after')) == (60, 70)
+assert row['event_origin']['name'] == 'Shelter drill'
+assert row['plan']['goal_name'] == 'weather_adaptation'
+assert row['plan']['actions'] == ('Take Shelter',)
+assert (row['plan']['revision'], row['plan']['cursor']) == (1, 0)
+assert row['returned_success'] is True and row['verification'] == 'passed'
+assert not row['sink_errors'] and row['attempt_id']
+assert {'attribute':'energy', 'operation':'add', 'change':10} in row['modeled_effects']
+for field, before, after in (('energy', 60, 70), ('safety', 75, 90)):
+    for store in ('object', 'graph'):
+        assert row['observed_fields'][field][store] == {
+            'before': {'status': 'present', 'value': before},
+            'after': {'status': 'present', 'value': after},
+        }
 assert action_memories(beta) == ['Performed action: Take Shelter']
 assert not action_memories(emma) and not action_memories(gamma)
-print({'event': event.name, 'actor': beta.name, 'actor_uuid': str(beta.uuid),
-       'source': controller.get_plan_execution_state(beta)['source'],
-       'action': history[0]['action_name'], 'graph_and_actor': observed(beta),
-       'memory': action_memories(beta), 'feedback': notifications.call_args.args})
+print(json.dumps({'attempt': row, 'action_memory': action_memories(beta),
+                  'feedback': notifications.call_args.args, 'success_count':stats['actions_executed'],
+                  'failure_count':stats['actions_failed']}, default=str))
 """)
 
     def test_payload_deduplicates_aliases_and_skips_bad_actor_without_replaying(self):
@@ -288,7 +307,11 @@ for actor in (beta, gamma):
 controller.events.append(shelter_payload('Find shelter',
     participants=[str(beta.uuid), 'missing-actor'], targets=[gamma.name, beta],
     subject='bEtA'))
-with patch.object(strategy, 'plan_request', wraps=strategy.plan_request) as planning:
+with (
+    patch.object(strategy, 'plan_request', wraps=strategy.plan_request) as planning,
+    patch.object(controller, '_run_selected_action',
+                 wraps=controller._run_selected_action) as attempts,
+):
     controller.update_game_state(.5)
     planning.assert_not_called()
     assert not history
@@ -301,10 +324,80 @@ with patch.object(strategy, 'plan_request', wraps=strategy.plan_request) as plan
     assert [request.actor_uuid for request in requests] == [beta.uuid, gamma.uuid]
     assert observed(beta) == observed(gamma) == (70, 90, 70, 90)
     controller.update_game_state(1)
+    contexts = [call.kwargs.get('context') for call in attempts.call_args_list]
+assert len(contexts) == 2 and all(contexts), 'fanout attempts need context'
+assert contexts[0].event_origin == contexts[1].event_origin
+assert contexts[0].event_origin.occurrence_id
+assert contexts[0].event_origin.route == 'handler_receipt'
+assert contexts[0].event_origin.name == 'Find shelter'
+assert contexts[0].request_id != contexts[1].request_id
 assert stats['events_processed'] == 1 and stats['actions_executed'] == 2
 assert [row['character_id'] for row in history] == [beta.uuid, gamma.uuid]
 assert action_memories(beta) == action_memories(gamma) == ['Performed action: Take Shelter']
 assert observed(emma) == (70, 75, 70, 75) and not action_memories(emma)
+""")
+
+    def test_same_named_events_have_distinct_attempt_origins(self):
+        self.run_village("""
+for actor in (beta, gamma):
+    set_value(actor, 'energy', 60)
+controller.events.extend([shelter_payload('Storm', participants=[beta]),
+                          shelter_payload('Storm', participants=[gamma])])
+with patch.object(controller, '_run_selected_action',
+                  wraps=controller._run_selected_action) as attempts:
+    controller.update_game_state(1)
+    contexts = [call.kwargs.get('context') for call in attempts.call_args_list]
+assert len(contexts) == 2 and all(contexts), 'selected attempts need context'
+assert len({c.event_origin.occurrence_id for c in contexts}) == 2
+assert len({c.request_id for c in contexts}) == 2
+assert all(c.event_origin.name == 'Storm' and c.event_origin.route == 'handler_receipt'
+           and c.actions == ('Take Shelter',) and c.cursor == 0 for c in contexts)
+assert [row['character_id'] for row in history] == [beta.uuid, gamma.uuid]
+""")
+
+    def test_coalesced_event_keeps_first_admitted_origin(self):
+        self.run_village("""
+set_value(beta, 'energy', 60)
+controller.events.append(shelter_payload('First report', participants=[beta]))
+controller.update_game_state(.25)
+pending, = controller._plan_records[beta.uuid]['pending']
+request_id = pending['request'].request_id
+controller.events.append(dict(name='Later report', type='weather', impact=-5,
+                              importance=9, participants=[beta]))
+controller.update_game_state(.25)
+surviving, = controller._plan_records[beta.uuid]['pending']
+assert surviving['request'].request_id == request_id
+assert surviving['priority'] == (9, 5) and not history
+with patch.object(controller, '_run_selected_action',
+                  wraps=controller._run_selected_action) as attempts:
+    controller.update_game_state(.5)
+    attempts.assert_called_once()
+    context = attempts.call_args.kwargs.get('context')
+assert context is not None and context.event_origin.name == 'First report'
+assert context.request_id == request_id
+assert len(history) == stats['actions_executed'] == 1
+""")
+
+    def test_refused_immediate_action_keeps_selected_actor(self):
+        self.run_village("""
+from actions import Action
+
+class RefusedAction(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is beta
+        return False
+
+action = RefusedAction('Refused for Beta', [], [], initiator=gamma, graph_manager=graph)
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(action, beta, feedback=True) is False
+row, = history
+assert (row['character_id'], row['character_name'], row['success']) == (beta.uuid, 'Beta', False)
+assert (row['failure_kind'], row['returned_success']) == ('returned_false', False)
+assert row['source'] == 'immediate' and row['plan'] is None
+assert stats['actions_failed'] == 1 and stats['actions_executed'] == 0
+assert not action_memories(beta) and not action_memories(gamma)
+feedback.assert_called_once_with('Beta failed: Refused for Beta', 'medium')
 """)
 
     def test_handlerless_fallback_keeps_the_original_actor_and_event_values(self):
@@ -318,7 +411,12 @@ assert controller.get_plan_execution_state(gamma)['pending'] == ('event:weather'
 assert not controller.get_plan_execution_state(emma)['pending']
 assert not controller.get_plan_execution_state(beta)['pending']
 assert not history
-controller.update_game_state(.5)
+with patch.object(controller, '_run_selected_action',
+                  wraps=controller._run_selected_action) as attempts:
+    controller.update_game_state(.5)
+    attempts.assert_called_once()
+    context = attempts.call_args.kwargs.get('context')
+assert context is not None and context.event_origin.route == 'handlerless_fallback'
 assert observed(gamma) == (70, 90, 70, 90)
 assert [(row['character_id'], row['success']) for row in history] == [(gamma.uuid, True)]
 assert action_memories(gamma) == ['Performed action: Take Shelter']
@@ -414,6 +512,15 @@ assert stats['actions_executed'] == stats['actions_failed'] == 1
 assert attempts == [beta, gamma]
 assert [(row['character_id'], row['success']) for row in history] == [
     (beta.uuid, False), (gamma.uuid, True)], history
+failed, succeeded = history
+assert failed['event_origin'] == succeeded['event_origin']
+assert failed['event_origin']['occurrence_id']
+assert failed['event_origin']['name'] == 'Shelter for two'
+assert failed['plan']['request_id'] != succeeded['plan']['request_id']
+assert failed['attempt_id'] != succeeded['attempt_id']
+assert failed['failure_kind'] == 'returned_false' and failed['verification'] == 'not_run'
+assert failed['character_energy_before'] == failed['character_energy_after'] == 60
+assert (succeeded['character_energy_before'], succeeded['character_energy_after']) == (60, 70)
 assert not action_memories(beta) and not action_memories(emma)
 assert action_memories(gamma) == ['Performed action: Take Shelter']
 assert [call.args for call in notifications.call_args_list] == [

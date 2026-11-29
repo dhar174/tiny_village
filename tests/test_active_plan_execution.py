@@ -33,6 +33,10 @@ assert character.energy == graph.G.nodes[character]['energy'] == 20
         self.run_world('''
 set_value('job', 'Baker')
 set_value('wealth_money', 5)
+from tiny_gameplay_controller import _ticks_ms
+quest = {'name':'Baker practice', 'type':'skill', 'progress':0, 'target':100,
+         'assigned_time':_ticks_ms()}
+controller.quest_system = {'active_quests': {character.uuid:[quest]}}
 from tiny_strategy_manager import PlanRequest
 request = PlanRequest(character.uuid, full_goal('wealth_money', 25), source='test')
 controller.queue_plan_request(request)
@@ -44,6 +48,7 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     assert first['cursor'] == 1 and first['phase'] == 'RUNNING', first
     assert character.energy == graph.G.nodes[character]['energy'] == 35
     assert character.wealth_money == 5
+    assert quest['progress'] == 0
     controller.update_game_state(1)
     final = controller.get_plan_execution_state(str(character.uuid))
     assert final['phase'] == 'COMPLETE' and final['cursor'] == 2, final
@@ -51,7 +56,11 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
 assert character.energy == graph.G.nodes[character]['energy'] == 5
 assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 25
 assert request.goal.check_completion()
-print({'trace': ['Rest', 'Work'], 'money': character.wealth_money, 'phase': final['phase']})
+assert quest['progress'] == 5
+controller.update_game_state(.25)
+assert quest['progress'] == 5 and controller.game_statistics['actions_executed'] == 2
+print({'trace': ['Rest', 'Work'], 'money': character.wealth_money, 'phase': final['phase'],
+       'quest_progress': quest['progress']})
 ''')
 
     def test_daily_request_is_pure_and_default_plan_completes(self):
@@ -61,6 +70,13 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     assert planning.call_count == 0
 controller.queue_plan_request(request)
 set_value('current_satisfaction', 0)
+from tiny_gameplay_controller import _ticks_ms
+quest = {'name':'Practice', 'type':'skill', 'progress':0, 'target':100, 'assigned_time':_ticks_ms()}
+controller.quest_system = {'active_quests': {character.uuid:[quest]}}
+def credit_memories():
+    return [m.description for m in character.recall_recent_memories()
+            if m.description.startswith('Performed action: ')]
+before_memories = credit_memories()
 for index in range(8):
     controller.update_game_state(1)
     status = controller.get_plan_execution_state(character)
@@ -68,10 +84,23 @@ for index in range(8):
 assert status['phase'] == 'COMPLETE', status
 assert character.energy == graph.G.nodes[character]['energy'] == 80
 assert character.current_satisfaction == graph.G.nodes[character]['current_satisfaction'] == 80
-print({'daily_trace':[action.name for action in status['actions']], 'energy':character.energy, 'satisfaction':character.current_satisfaction, 'phase':status['phase']})
+rows = controller.action_resolver.execution_history
+actions = ['Rest'] * 4 + ['Leisure Activity'] * 4
+assert [r['action_name'] for r in rows] == actions
+assert len({r['attempt_id'] for r in rows}) == 8
+assert all(r['success'] and r['verification'] == 'passed' and r['source'] == 'daily'
+           and r['event_origin'] is None and r['character_id'] == character.uuid for r in rows)
+assert [r['plan']['cursor'] for r in rows] == list(range(8))
+assert all(r['plan']['request_id'] == request.request_id for r in rows)
+expected_memories = before_memories + ['Performed action: ' + action for action in actions]
+assert credit_memories() == expected_memories and quest['progress'] == 0
 before = controller.game_statistics['actions_executed']
+assert before == 8 and controller.game_statistics['actions_failed'] == 0
 controller.update_game_state(1)
-assert controller.game_statistics['actions_executed'] == before
+assert controller.game_statistics['actions_executed'] == before and len(rows) == 8
+assert credit_memories() == expected_memories
+print({'daily_trace':actions, 'success_credits':before, 'memory_delta':8, 'energy':character.energy,
+       'satisfaction':character.current_satisfaction, 'phase':status['phase']})
 ''')
 
     def test_request_outcomes_and_fixed_goal_are_truthful(self):
@@ -118,7 +147,11 @@ urgent = PlanRequest(character.uuid, full_goal('energy', 50), priority=(9,0), so
 controller.queue_plan_request(ordinary)
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',80),priority=(1,0),source='equal'))
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',95),priority=(0,0),source='lower'))
-with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as planning:
+with (
+    patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as planning,
+    patch.object(controller, '_run_selected_action',
+                 wraps=controller._run_selected_action) as attempts,
+):
     controller.update_game_state(1)
     assert character.energy == 35
     assert controller.get_plan_execution_state(character)['source'] == 'ordinary'
@@ -134,6 +167,11 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     assert planning.call_count == 3
     assert status['pending'] == ('equal', 'lower')
 assert character.wealth_money == 25
+first, _, resumed = [call.kwargs.get('context') for call in attempts.call_args_list]
+assert first is not None and resumed is not None
+assert first.request_id == resumed.request_id == ordinary.request_id
+assert first.execution_id == resumed.execution_id
+assert (first.revision, first.cursor, resumed.revision, resumed.cursor) == (1, 0, 2, 0)
 ''')
 
     def test_failed_generated_action_gets_real_multistep_replacement(self):
@@ -196,6 +234,10 @@ status = controller.get_plan_execution_state(character)
 assert status['cursor'] == 0 and status['phase'] == 'RECOVERING', status
 assert controller.game_statistics['actions_executed'] == before
 assert not status['goal'].check_completion()
+row, = controller.action_resolver.execution_history
+assert (row.get('returned_success'), row.get('verification'), row.get('failure_kind')) == (
+    True, 'mismatch', 'verification_mismatch')
+assert not any(m.description.startswith('Performed action: ') for m in character.recall_recent_memories())
 ''')
 
     def test_event_requests_are_pure_and_explicit_actor_is_preserved(self):
@@ -272,12 +314,24 @@ with patch.object(graph,'update_node_attribute',side_effect=fail_second):
     controller.update_game_state(1)
 assert character.tokens == graph.G.nodes[character]['tokens'] == 1, (character.tokens, controller.get_plan_execution_state(character))
 assert 'temp_741' not in graph.G.nodes[character]
+rows = controller.action_resolver.execution_history
+partial_row, = rows
+assert partial_row.get('failure_kind') == 'returned_false'
+for store in ('graph', 'object'):
+    fields = partial_row['observed_fields']
+    assert fields['tokens'][store] == {
+        'before': {'status': 'present', 'value': 0}, 'after': {'status': 'present', 'value': 1}}
+    assert fields['temp_741'][store] == {'before': {'status': 'missing'}, 'after': {'status': 'missing'}}
+assert controller.game_statistics['actions_executed'] == 0
+assert not any(m.description.startswith('Performed action: ') for m in character.recall_recent_memories())
 controller.update_game_state(1)
 assert character.tokens == 1
 controller.update_game_state(1)
 assert character.tokens == 2, (character.tokens, controller.get_plan_execution_state(character))
 assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
 assert controller.game_statistics['actions_failed'] == 1
+assert [row['action_name'] for row in rows] == ['Partial', 'Alternative']
+assert rows[1]['success'] and rows[1]['attempt_id'] != partial_row['attempt_id']
 ''')
 
     def test_graph_change_invalidates_tail_before_execution(self):
@@ -362,13 +416,39 @@ assert controller.get_plan_execution_state(character)['source'] == 'ordinary'
 import json
 set_value('current_satisfaction',0)
 for _ in range({count}): controller.update_game_state({dt!r})
+rows = controller.action_resolver.execution_history
+assert len(rows) == len({{row['attempt_id'] for row in rows}}) == 8
+assert all(row['source'] == 'daily' and row['success'] and row['event_origin'] is None for row in rows)
+memories = [m.description for m in character.recall_recent_memories()
+            if m.description.startswith('Performed action: ')]
+assert len(memories) == controller.game_statistics['actions_executed'] == 8
 print('TRACE:' + json.dumps({{'energy':character.energy,'satisfaction':character.current_satisfaction,
-    'actions':[entry['action_name'] for entry in controller.action_resolver.execution_history],
+    'actions':[entry['action_name'] for entry in rows], 'memories':memories,
+    'cursors':[entry['plan']['cursor'] for entry in rows],
     'phase':controller.get_plan_execution_state(character)['phase']}}))
 ''')
             results.append(json.loads(next(line[6:] for line in completed.stdout.splitlines() if line.startswith('TRACE:'))))
         self.assertEqual(results[0], results[1])
         self.assertEqual(len(results[0]['actions']), 8)
+
+    def test_unavailable_telemetry_does_not_change_verified_attempt(self):
+        self.run_world('''
+from tiny_strategy_manager import PlanRequest
+set_value('tokens', 0)
+action = Action('Gain token', [], [{'targets':['initiator'],'attribute':'tokens','change_value':1}],
+                graph_manager=graph)
+controller.queue_plan_request(PlanRequest(character.uuid, full_goal('tokens',1),
+                                          extra_actions=(action,)))
+with patch('tiny_gameplay_controller.observe_actor_fields',
+           side_effect=RuntimeError('controlled observation-only fault')):
+    controller.update_game_state(1)
+row, = controller.action_resolver.execution_history
+assert row['observation_status'] == 'unavailable'
+assert row['observed_fields']['tokens']['graph']['before'] == {'status':'unavailable'}
+assert row['success'] and row['verification'] == 'passed'
+assert character.tokens == graph.G.nodes[character]['tokens'] == 1
+assert controller.game_statistics['actions_executed'] == 1
+''')
 
     def test_verifier_exception_invokes_once_and_is_observable(self):
         self.run_world('''
@@ -381,6 +461,11 @@ assert character.energy == graph.G.nodes[character]['energy'] == 30
 assert controller._last_action_result['returned_success'] is True
 assert 'controlled verifier failure' in controller._last_action_result['verification_error']
 assert controller.game_statistics['actions_executed'] == 0
+row, = controller.action_resolver.execution_history
+assert (row.get('returned_success'), row.get('verification'), row.get('failure_kind')) == (
+    True, 'exception', 'verification_exception')
+assert row['diagnostic'] == 'ValueError: controlled verifier failure'
+assert (row['character_energy_before'], row['character_energy_after']) == (20, 30)
 ''')
 
     def test_object_and_alias_divergence_fail_verification(self):
@@ -411,6 +496,53 @@ with patch.object(controller,'_invoke_action_execute',side_effect=corrupt_alias)
     controller.update_game_state(1)
 assert controller.game_statistics['actions_executed'] == 0
 assert controller.get_plan_execution_state(character)['cursor'] == 0
+obj, alias = controller.action_resolver.execution_history
+assert obj.get('failure_kind') == alias.get('failure_kind') == 'verification_mismatch'
+tokens = obj['observed_fields']['tokens']
+assert tokens['graph']['after']['value'] == 1 and tokens['object']['after']['value'] == 0
+wealth = alias['observed_fields']['wealth_money']
+assert wealth['graph']['after']['value'] == wealth['object']['after']['value'] == 25
+assert wealth['graph_aliases']['money'] == {
+    'before': {'status': 'present', 'value': 5}, 'after': {'status': 'present', 'value': 0}}
+assert 'object tokens' in obj['diagnostic'] and 'expected 1' in obj['diagnostic']
+assert 'graph alias money' in alias['diagnostic'] and 'observed 0' in alias['diagnostic']
+''')
+
+    def test_nameless_legacy_sequence_steps_still_execute_at_cadence(self):
+        self.run_world('''
+class NoNameAction:
+    def __str__(self):
+        return 'Legacy step'
+
+    def execute(self, character=None, graph_manager=None):
+        apply_attribute_change(character, graph_manager, 'energy', lambda value: value + 3)
+        return True
+
+named = Action('First', [], [{'targets':['initiator'],'attribute':'energy','change_value':2}],
+               graph_manager=graph)
+assert controller._stage_action_sequence(character, [named, NoNameAction()])
+controller.update_game_state(1)
+assert character.energy == graph.G.nodes[character]['energy'] == 22
+controller.update_game_state(1)
+assert character.energy == graph.G.nodes[character]['energy'] == 25
+rows = controller.action_resolver.execution_history
+assert controller.game_statistics['actions_executed'] == len(rows) == 2
+assert [row['action_name'] for row in rows] == ['First', 'Legacy step']
+assert all(row['plan']['actions'] == ('First', 'Legacy step') for row in rows)
+assert [row['plan']['cursor'] for row in rows] == [0, 1]
+''')
+
+    def test_nameless_metadata_goal_does_not_block_execution(self):
+        self.run_world('''
+from types import SimpleNamespace
+from tiny_strategy_manager import PlanRequest
+request = PlanRequest(character.uuid, SimpleNamespace(target_effects={'energy':35}))
+assert controller.queue_plan_request(request)
+controller.update_game_state(1)
+assert character.energy == graph.G.nodes[character]['energy'] == 35
+row, = controller.action_resolver.execution_history
+assert row['success'] and row['plan']['goal_name'] is None
+assert row['plan']['request_id'] == request.request_id
 ''')
 
     def test_exception_recovery_is_bounded_without_repeated_search(self):
@@ -650,4 +782,66 @@ try:
  assert controller.get_plan_execution_state(character)['cursor'] == 1
  controller.render()
 finally: controller.close()
+''')
+
+    def run_visual_shelter(self, source):
+        self.run_python(WORLD_SETUP.replace("'headless': True", "'headless': False") + '\ntry:\n'
+                        + textwrap.indent(textwrap.dedent('''
+            from actions import apply_attribute_change
+            from unittest.mock import patch
+            from tiny_locations import LocationManager
+            character = next(iter(controller.characters.values()))
+            controller.map_controller.location_manager = LocationManager()
+            controller.weather_system['current_weather'] = 'clear'
+            for name, value in (('energy', 60), ('safety', 75), ('satisfaction', 80)):
+                apply_attribute_change(character, graph, name, lambda _, v=value: v)
+            controller.events.append({'name':'Visual storm', 'type':'weather', 'impact':-5,
+                                      'participants':[character]})
+            panel = controller.ui_panels['event_notifications']
+            message = f'{character.name} completed: Take Shelter'
+            history = controller.action_resolver.execution_history
+            def action_memories():
+                return [m.description for m in character.recall_recent_memories()
+                        if m.description.startswith('Performed action: ')]
+            ''') + textwrap.dedent(source), '    ') + '\nfinally:\n    controller.close()\n')
+
+    def test_dummy_sdl_event_outcome_feedback_once(self):
+        self.run_visual_shelter('''
+controller.update_game_state(1)
+controller.update_game_state(.25)
+matches = [(item['message'], item['priority']) for item in panel.notification_queue
+           if item['message'] == message]
+assert matches == [(message, 'normal')]
+row, = history
+assert row['success'] and row.get('event_origin', {}).get('name') == 'Visual storm'
+assert character.energy == graph.G.nodes[character]['energy'] == 70
+assert controller.game_statistics['actions_executed'] == 1
+assert action_memories() == ['Performed action: Take Shelter']
+print({'visible_message': matches[0], 'attempt': row['attempt_id']})
+''')
+
+    def test_dummy_sdl_feedback_sink_failure_keeps_settled_action(self):
+        self.run_visual_shelter('''
+with patch.object(panel, 'add_notification', side_effect=RuntimeError('panel sink failed')) as toast:
+    controller.update_game_state(1)
+    controller.update_game_state(.25)
+    toast.assert_called_once_with(message, 'normal')
+row, = history
+assert row['success'] and 'feedback' in row.get('sink_errors', {})
+assert controller.game_statistics['actions_executed'] == 1
+assert controller.game_statistics['actions_failed'] == 0
+assert action_memories() == ['Performed action: Take Shelter']
+assert character.energy == graph.G.nodes[character]['energy'] == 70
+''')
+
+    def test_dummy_sdl_panel_false_return_is_not_reported_as_delivered(self):
+        self.run_visual_shelter('''
+with patch.object(panel, 'add_notification', return_value=False) as toast:
+    controller.update_game_state(1)
+    toast.assert_called_once_with(message, 'normal')
+assert not any(item['message'] == message for item in panel.notification_queue)
+row, = history
+assert row['success'] and 'feedback' in row['sink_errors']
+assert controller.game_statistics['actions_executed'] == 1
+assert action_memories() == ['Performed action: Take Shelter']
 ''')

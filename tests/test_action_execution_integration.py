@@ -593,6 +593,8 @@ with patch.object(action, 'execute', wraps=action.execute) as execute:
 assert node['wealth_money'] == character.wealth_money == 90
 assert quest['progress'] == 15
 assert len(history) == 3 and all(record['success'] for record in history)
+assert all(record.get('attempt_id') for record in history)
+assert len({record['attempt_id'] for record in history}) == 3
 assert controller.game_statistics['actions_executed'] == 3
 action.preconditions = [Condition('Too little wealth', 'money', None, 91)]
 with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
@@ -612,7 +614,196 @@ with patch.object(broken, 'execute', wraps=broken.execute) as execute, patch.obj
     execute.assert_called_once()
     fallback.assert_not_called()
 assert len(history) == 5 and history[-1]['success'] is False
+assert history[-1]['failure_kind'] == 'execution_exception' and history[-1]['returned_success'] is None
+assert history[-1]['diagnostic'] == 'TypeError: action body failed'
+assert history[-1]['character_id'] == character.uuid
 assert quest['progress'] == 15 and controller.game_statistics['actions_executed'] == 3
+""")
+
+    def test_action_memory_failure_does_not_replay_or_block_accounting(self):
+        self.run_world("""
+from unittest.mock import patch
+from tiny_gameplay_controller import _ticks_ms
+action = Action('Work', [], [{'targets':['initiator'], 'attribute':'money', 'change_value': 20}],
+                graph_manager=graph)
+quest = {'name':'Practice', 'type':'skill', 'progress':0, 'assigned_time':_ticks_ms()}
+controller.quest_system = {'active_quests': {character.uuid: [quest]}}
+update = character.create_memory
+def action_memories():
+    return [m for m in character.recall_recent_memories() if m.description == 'Performed action: Work']
+
+count = len(action_memories())
+wealth = graph.G.nodes[character]['wealth_money']
+for already_stored in (False, True):
+    def fail_memory(*args):
+        if already_stored:
+            update(*args)
+        raise RuntimeError('controlled memory sink fault')
+    with patch.object(character, 'create_memory', side_effect=fail_memory) as memory:
+        assert controller._execute_single_action(character, action)
+        memory.assert_called_once_with('Performed action: Work', None, 0)
+    completed = 2 if already_stored else 1
+    assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == wealth + completed * 20
+    assert quest['progress'] == completed * 5
+    assert controller.game_statistics['actions_executed'] == completed
+    assert controller.game_statistics['actions_failed'] == 0
+    assert len(action_memories()) == count + int(already_stored)
+    rows = controller.action_resolver.execution_history
+    assert len(rows) == completed and rows[-1]['success']
+    assert 'memory' in rows[-1].get('sink_errors', {})
+""")
+
+    def test_legacy_history_fields_and_cap(self):
+        self.run_world("""
+from types import SimpleNamespace
+from uuid import UUID
+resolver = controller.action_resolver
+resolver.track_action_execution(SimpleNamespace(name='Evict me'), character, False)
+for index in range(1000):
+    resolver.track_action_execution(SimpleNamespace(name='Keep me'), character, index % 2 == 0)
+assert len(resolver.execution_history) == 1000
+row = resolver.execution_history[0]
+assert row['action_name'] == 'Keep me' and row['success'] is True
+assert isinstance(row['character_id'], UUID) and row['character_id'] == character.uuid
+assert row['character_energy_before'] is None, 'legacy API has no observed pre-state'
+analytics = resolver.get_action_analytics()
+assert analytics['total_actions'] == 1000 and analytics['success_rate'] == .5
+assert analytics['action_breakdown'] == {'Keep me': {'count':1000, 'successes':500}}
+""")
+
+    def test_immediate_actor_resolution_can_use_the_action_owned_graph(self):
+        self.run_world("""
+action = Action('Legacy rest', [], [{'targets':['initiator'],'attribute':'energy','change_value':5}],
+                graph_manager=graph)
+expected = graph.G.nodes[character]['energy'] + 5
+controller.graph_manager = None
+try:
+    assert controller._execute_single_action(str(character.uuid), action)
+finally:
+    controller.graph_manager = graph
+row, = controller.action_resolver.execution_history
+assert row['character_id'] == character.uuid and row['success']
+assert graph.G.nodes[character]['energy'] == character.energy == expected
+assert row['observed_fields']['energy']['graph']['after']['value'] == expected
+""")
+
+    def test_immediate_action_can_bind_an_implicit_actor(self):
+        self.run_world("""
+class SelfBindingRest(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is None
+        return super().execute(actor, graph_manager)
+
+actor = character
+action = SelfBindingRest('Implicit rest', [],
+                         [{'targets':['initiator'],'attribute':'energy','change_value':3}],
+                         graph_manager=graph)
+expected = graph.G.nodes[actor]['energy'] + 3
+assert controller._run_selected_action(action)
+row, = controller.action_resolver.execution_history
+assert row['success'] and row['character_id'] == actor.uuid
+assert row['character_energy_before'] is None and row['character_energy_after'] == expected
+assert any(m.description == 'Performed action: Implicit rest' for m in actor.recall_recent_memories())
+assert graph.G.nodes[actor]['energy'] == actor.energy == expected
+""")
+
+    def assert_failed_implicit_action_trace(self, *, raise_after_write):
+        self.run_world(f"""
+from actions import apply_attribute_change
+from unittest.mock import patch
+
+actor = character
+apply_attribute_change(actor, graph, 'energy', lambda _: 40)
+raise_after_write = {raise_after_write!r}
+
+class ImplicitWork(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is None
+        assert super().execute(actor, graph_manager)
+        if raise_after_write:
+            raise RuntimeError('failed after writing energy')
+        return False
+
+quest = {{'name': 'Work practice', 'type': 'skill', 'progress': 0}}
+controller.quest_system = {{'active_quests': {{actor.uuid: [quest]}}}}
+action = ImplicitWork('Implicit work', [],
+                      [{{'targets': ['initiator'], 'attribute': 'energy', 'change_value': 3}}],
+                      graph_manager=graph)
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(action, feedback=True) is False
+row, = controller.action_resolver.execution_history
+assert graph.G.nodes[actor]['energy'] == actor.energy == 43
+assert row['character_id'] == actor.uuid and row['character_name'] == actor.name
+assert row['character_energy_before'] is None and row['character_energy_after'] == 43
+for store in ('object', 'graph'):
+    assert row['observed_fields']['energy'][store] == {{
+        'before': {{'status': 'unavailable'}},
+        'after': {{'status': 'present', 'value': 43}},
+    }}
+assert row['failure_kind'] == ('execution_exception' if raise_after_write else 'returned_false')
+assert row['returned_success'] is (None if raise_after_write else False)
+assert row['verification'] == 'not_requested'
+assert not row['success']
+assert controller.game_statistics['actions_executed'] == 0 and controller.game_statistics['actions_failed'] == 1
+assert quest['progress'] == 0
+assert not any(m.description == 'Performed action: Implicit work' for m in actor.recall_recent_memories())
+feedback.assert_called_once_with(f'{{actor.name}} failed: Implicit work', 'medium')
+""")
+
+    def test_implicit_actor_is_attributed_when_action_returns_false(self):
+        self.assert_failed_implicit_action_trace(raise_after_write=False)
+
+    def test_implicit_actor_is_attributed_when_action_raises(self):
+        self.assert_failed_implicit_action_trace(raise_after_write=True)
+
+    def test_legacy_metadata_read_fault_cannot_prevent_action_settlement(self):
+        self.run_world("""
+from uuid import UUID
+from unittest.mock import patch
+
+identifier = UUID('12345678-1234-5678-1234-567812345678')
+
+class LegacyActor:
+    energy = 20
+    metadata_available = True
+    memories = []
+
+    @property
+    def uuid(self):
+        if not self.metadata_available:
+            raise RuntimeError('legacy UUID unavailable after execution')
+        return identifier
+
+    @property
+    def name(self):
+        if not self.metadata_available:
+            raise RuntimeError('legacy name unavailable after execution')
+        return 'Legacy villager'
+
+    def add_memory(self, description):
+        self.memories.append(description)
+
+class LegacyRest:
+    name = 'Legacy rest'
+
+    def execute(self, character=None, graph_manager=None):
+        character.energy += 5
+        character.metadata_available = False
+        return True
+
+actor = LegacyActor()
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(LegacyRest(), actor, feedback=True)
+row, = controller.action_resolver.execution_history
+assert actor.energy == 25
+assert row['character_id'] == identifier and row['character_name'] == 'Legacy villager'
+assert (row['character_energy_before'], row['character_energy_after']) == (20, 25)
+assert row['success']
+assert controller.game_statistics['actions_executed'] == 1 and controller.game_statistics['actions_failed'] == 0
+assert actor.memories == ['Performed action: Legacy rest']
+feedback.assert_called_once_with('Legacy villager completed: Legacy rest', 'normal')
 """)
 
     def test_invalid_action_and_empty_fallback_report_truthfully(self):
@@ -638,6 +829,8 @@ assert controller.game_statistics['actions_executed'] == initial_successes
 assert [(entry['action_name'], entry['success']) for entry in history] == [
     ('Invalid action', False)
 ]
+assert (history[0]['failure_kind'], history[0]['returned_success'], history[0]['verification']) == (
+    'not_executable', None, 'not_requested')
 
 with patch.object(controller.strategy_manager, 'get_daily_actions', return_value=[]), (
     patch('tiny_gameplay_controller.logger.warning')
