@@ -593,7 +593,8 @@ with patch.object(action, 'execute', wraps=action.execute) as execute:
 assert node['wealth_money'] == character.wealth_money == 90
 assert quest['progress'] == 15
 assert len(history) == 3 and all(record['success'] for record in history)
-assert len({record.get('attempt_id') for record in history}) == 3
+assert all(record.get('attempt_id') for record in history)
+assert len({record['attempt_id'] for record in history}) == 3
 assert controller.game_statistics['actions_executed'] == 3
 action.preconditions = [Condition('Too little wealth', 'money', None, 91)]
 with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
@@ -670,6 +671,42 @@ assert analytics['total_actions'] == 1000 and analytics['success_rate'] == .5
 assert analytics['action_breakdown'] == {'Keep me': {'count':1000, 'successes':500}}
 """)
 
+    def test_immediate_actor_resolution_can_use_the_action_owned_graph(self):
+        self.run_world("""
+action = Action('Legacy rest', [], [{'targets':['initiator'],'attribute':'energy','change_value':5}],
+                graph_manager=graph)
+expected = graph.G.nodes[character]['energy'] + 5
+controller.graph_manager = None
+try:
+    assert controller._execute_single_action(str(character.uuid), action)
+finally:
+    controller.graph_manager = graph
+row, = controller.action_resolver.execution_history
+assert row['character_id'] == character.uuid and row['success']
+assert graph.G.nodes[character]['energy'] == character.energy == expected
+assert row['observed_fields']['energy']['graph']['after']['value'] == expected
+""")
+
+    def test_immediate_action_can_bind_an_implicit_actor(self):
+        self.run_world("""
+class SelfBindingRest(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is None
+        return super().execute(actor, graph_manager)
+
+actor = character
+action = SelfBindingRest('Implicit rest', [],
+                         [{'targets':['initiator'],'attribute':'energy','change_value':3}],
+                         graph_manager=graph)
+expected = graph.G.nodes[actor]['energy'] + 3
+assert controller._run_selected_action(action)
+row, = controller.action_resolver.execution_history
+assert row['success'] and row['character_id'] == actor.uuid
+assert row['character_energy_before'] is None and row['character_energy_after'] == expected
+assert any(m.description == 'Performed action: Implicit rest' for m in actor.recall_recent_memories())
+assert graph.G.nodes[actor]['energy'] == actor.energy == expected
+""")
+
     def test_invalid_action_and_empty_fallback_report_truthfully(self):
         self.run_world("""
 from types import SimpleNamespace
@@ -693,6 +730,8 @@ assert controller.game_statistics['actions_executed'] == initial_successes
 assert [(entry['action_name'], entry['success']) for entry in history] == [
     ('Invalid action', False)
 ]
+assert (history[0]['failure_kind'], history[0]['returned_success'], history[0]['verification']) == (
+    'not_executable', None, 'not_requested')
 
 with patch.object(controller.strategy_manager, 'get_daily_actions', return_value=[]), (
     patch('tiny_gameplay_controller.logger.warning')

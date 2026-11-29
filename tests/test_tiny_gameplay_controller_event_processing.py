@@ -327,6 +327,9 @@ with (
     contexts = [call.kwargs.get('context') for call in attempts.call_args_list]
 assert len(contexts) == 2 and all(contexts), 'fanout attempts need context'
 assert contexts[0].event_origin == contexts[1].event_origin
+assert contexts[0].event_origin.occurrence_id
+assert contexts[0].event_origin.route == 'handler_receipt'
+assert contexts[0].event_origin.name == 'Find shelter'
 assert contexts[0].request_id != contexts[1].request_id
 assert stats['events_processed'] == 1 and stats['actions_executed'] == 2
 assert [row['character_id'] for row in history] == [beta.uuid, gamma.uuid]
@@ -511,6 +514,8 @@ assert [(row['character_id'], row['success']) for row in history] == [
     (beta.uuid, False), (gamma.uuid, True)], history
 failed, succeeded = history
 assert failed['event_origin'] == succeeded['event_origin']
+assert failed['event_origin']['occurrence_id']
+assert failed['event_origin']['name'] == 'Shelter for two'
 assert failed['plan']['request_id'] != succeeded['plan']['request_id']
 assert failed['attempt_id'] != succeeded['attempt_id']
 assert failed['failure_kind'] == 'returned_false' and failed['verification'] == 'not_run'

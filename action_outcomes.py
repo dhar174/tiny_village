@@ -8,6 +8,33 @@ from uuid import UUID
 from actions import _ATTRIBUTE_ALIASES
 
 
+def optional_label(value) -> str | None:
+    """Optional names are metadata, never prerequisites for execution."""
+    try:
+        name = getattr(value, 'name', None)
+        return str(name) if name else None
+    except Exception:
+        return None
+
+
+def action_label(action) -> str:
+    name = optional_label(action)
+    if name is not None:
+        return name
+    try:
+        return str(action)
+    except Exception:
+        return type(action).__name__
+
+
+@dataclass(frozen=True)
+class VerificationMismatch:
+    diagnostic: str
+
+    def __bool__(self) -> bool:
+        return False
+
+
 @dataclass(frozen=True)
 class EventOrigin:
     occurrence_id: str

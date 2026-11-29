@@ -16,8 +16,8 @@ from datetime import timedelta
 from uuid import uuid4
 
 from action_outcomes import (
-    ActionAttemptContext, ActionOutcome, EventOrigin, observation_status,
-    observe_actor_fields, pair_observations,
+    ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
+    action_label, observation_status, observe_actor_fields, optional_label, pair_observations,
 )
 from actions import Action, apply_attribute_change, invoke_action, resolve_registered_actor, _ATTRIBUTE_ALIASES
 
@@ -1169,7 +1169,7 @@ class ActionResolver:
         try:
             execution_record = dict(outcome) if outcome is not None else {
                 "timestamp": _ticks_ms(),
-                "action_name": getattr(action, "name", str(action)),
+                "action_name": action_label(action),
                 "character_id": (
                     getattr(character, "uuid", "unknown") if character else None
                 ),
@@ -4002,23 +4002,36 @@ class GameplayController:
                     current_actor = strategy.resolve_actor(character)
                     actual = planner._planning_snapshot(strategy._get_current_state_for_character(current_actor))
                     values = self.graph_manager.G.nodes[current_actor]
-                    def matches(value, key):
-                        return type(value) in (int, float) and math.isclose(
-                            value, expected.get(key), rel_tol=1e-9, abs_tol=1e-9)
-                    return all(matches(actual.get(key), key) and matches(getattr(current_actor, key), key)
-                               and all(matches(values[alias], key) for alias, canonical in _ATTRIBUTE_ALIASES.items()
-                                       if canonical == key and alias in values)
-                               for key in attributes)
+                    def compare(value, key, source):
+                        prediction = expected.get(key)
+                        if type(value) in (int, float) and math.isclose(
+                            value, prediction, rel_tol=1e-9, abs_tol=1e-9,
+                        ):
+                            return None
+                        return VerificationMismatch(f'{source}: expected {prediction!r}, observed {value!r}')
+
+                    for key in sorted(attributes):
+                        mismatch = compare(actual.get(key), key, f'graph snapshot {key}')
+                        if mismatch is None:
+                            mismatch = compare(getattr(current_actor, key), key, f'object {key}')
+                        if mismatch is not None:
+                            return mismatch
+                        for alias, canonical in _ATTRIBUTE_ALIASES.items():
+                            if canonical == key and alias in values:
+                                mismatch = compare(values[alias], key, f'graph alias {alias} ({key})')
+                                if mismatch is not None:
+                                    return mismatch
+                    return True
             success = self._run_selected_action(
                 action, character, verify_result=verify, modeled_effects=effects,
                 feedback=request is not None and request.source.startswith('event:'),
                 context=ActionAttemptContext(
                     source=active['source'], event_origin=active['event_origin'],
                     request_id=request.request_id if request is not None else None,
-                    goal_name=str(request.goal.name) if request is not None else None,
+                    goal_name=optional_label(request.goal) if request is not None else None,
                     execution_id=f"{character.uuid}:{active['arrival']}",
                     revision=active['revision'], cursor=active['cursor'],
-                    actions=tuple(str(step.name) for step in active['actions']),
+                    actions=tuple(action_label(step) for step in active['actions']),
                 ),
             )
             if not success:
@@ -4068,7 +4081,7 @@ class GameplayController:
         context = context if context is not None else ActionAttemptContext('immediate')
         if character is None:
             character = getattr(action, "initiator", None)
-        action_name = str(getattr(action, "name", None) or action)
+        action_name = action_label(action)
         attempt_id, timestamp = str(uuid4()), _ticks_ms()
         success = False
         raw_success = None
@@ -4076,16 +4089,20 @@ class GameplayController:
         diagnostic = None
         verification = 'not_requested' if verify_result is None else 'not_run'
         verification_error = ''
-        if isinstance(action, Action) and character is not None:
+        native = isinstance(action, Action)
+        manager = self.graph_manager
+        if manager is None and native:
+            manager = action.graph_manager
+        if native and character is not None:
             try:
-                character = resolve_registered_actor(self.graph_manager, character)
+                character = resolve_registered_actor(manager, character)
             except Exception as error:
                 failure_kind = 'execution_exception'
                 diagnostic = f'{type(error).__name__}: {error}'
                 character = None  # No authoritative actor for this identifier.
 
         fields = tuple(sorted({'energy', *(effect.attribute for effect in modeled_effects)}))
-        before = self._observe_action_fields(character, fields)
+        before = self._observe_action_fields(character, manager, fields)
         if failure_kind is None:
             try:
                 if not callable(getattr(action, "execute", None)):
@@ -4103,11 +4120,13 @@ class GameplayController:
 
         if success and verify_result is not None:
             try:
-                success = bool(verify_result())
+                verified = verify_result()
+                success = bool(verified)
                 verification = 'passed' if success else 'mismatch'
                 if not success:
                     failure_kind = 'verification_mismatch'
-                    diagnostic = 'Action returned True without its modeled effects'
+                    diagnostic = (verified.diagnostic if isinstance(verified, VerificationMismatch)
+                                  else 'Action returned True without its modeled effects')
             except Exception as error:
                 success = False
                 verification = 'exception'
@@ -4116,7 +4135,14 @@ class GameplayController:
         if diagnostic:
             logger.warning('Action %s failed: %s', action_name, diagnostic)
 
-        after = self._observe_action_fields(character, fields)
+        if success and native and character is None and action.initiator is not None:
+            # Legacy actions can choose their own actor during the single call.
+            # The pre-state remains unavailable because no actor was known then.
+            try:
+                character = resolve_registered_actor(manager, action.initiator)
+            except Exception as error:
+                logger.warning('Could not attribute action attempt %s: %s', attempt_id, error)
+        after = self._observe_action_fields(character, manager, fields)
         observations = pair_observations(fields, before, after)
         outcome = ActionOutcome(
             timestamp=timestamp, action_name=action_name,
@@ -4136,9 +4162,9 @@ class GameplayController:
                                     'verification_error': verification_error}
         return success
 
-    def _observe_action_fields(self, character, fields):
+    def _observe_action_fields(self, character, manager, fields):
         try:
-            return observe_actor_fields(character, self.graph_manager, fields)
+            return observe_actor_fields(character, manager, fields)
         except Exception as error:
             logger.warning('Could not observe action state: %s', error)
             return {}
@@ -4176,7 +4202,7 @@ class GameplayController:
     def _update_character_state_after_action(self, character, action):
         """Record one memory for a successfully executed action."""
         try:
-            description = f"Performed action: {getattr(action, 'name', action)}"
+            description = f"Performed action: {action_label(action)}"
             create_memory = getattr(character, "create_memory", None)
             if callable(create_memory):
                 return create_memory(description, None, 0) is not False
@@ -5267,7 +5293,8 @@ class GameplayController:
                 logger.info("Event notification: %s (priority: %s)", message, priority)
                 return
             if hasattr(self, 'ui_panels') and 'event_notifications' in self.ui_panels:
-                self.ui_panels['event_notifications'].add_notification(message, priority)
+                if self.ui_panels['event_notifications'].add_notification(message, priority) is False:
+                    return False
                 logger.info(f"Added event notification: {message} (priority: {priority})")
         except Exception as e:
             logger.error(f"Error adding event notification: {e}")

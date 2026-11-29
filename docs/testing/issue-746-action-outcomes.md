@@ -11,6 +11,7 @@ settles the attempt once. The Action remains the owner of actual effects.
   Daily actions do not add event toasts.
 - Failure history distinguishes a false return, an exception, an action
   that cannot execute, verification mismatch, and verification exception.
+  A GOAP mismatch identifies the first divergent field and store or alias.
   Earlier successful writes in a failed action can remain. The scheduler can
   still choose a fresh recovery alternative on a later eligible tick.
 - Accounting sinks are best effort and independent. A sink error is
@@ -35,6 +36,8 @@ reports `character_energy_before` as unknown.
   installed plan revision keeps the same request identity. Immediate or
   LLM calls without a plan leave it null. `attempt_id` identifies the actual
   invocation boundary and is distinct even when a name or Action repeats.
+  Legacy actions without names use their existing fallback label, and
+  unlabeled goals are recorded without a name.
 - `modeled_effects` records the planner's supported scalar operations.
   `observed_fields` separately describes before/after values in the graph,
   object and seeded graph aliases. Missing and unavailable reads are not
