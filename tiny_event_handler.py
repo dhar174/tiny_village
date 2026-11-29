@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import List, Dict, Any, Optional, Callable
 
 # from tiny_graph_manager import GraphManager as graph_manager
-from actions import Action, ActionSystem
+from actions import Action, ActionSystem, _resolve_action_entity
 from tiny_locations import Location
 import tiny_time_manager as time_manager
 from tiny_types import GraphManager
@@ -19,6 +19,17 @@ from tiny_types import GraphManager
 from effect_schema import EffectV2
 from effect_dispatcher import EffectDispatcher
 from character_attribute_mapper import AttributeMapper
+
+
+class _EventAttributeView:
+    """Add derived fields without mutating an attribute-based event payload."""
+
+    def __init__(self, event, **fields):
+        self._event = event
+        vars(self).update(fields)
+
+    def __getattr__(self, name):
+        return getattr(self._event, name)
 
 
 class Event:
@@ -463,18 +474,29 @@ class EventHandler:
 
     def _event_context(self, event: Any) -> Any:
         """Provide object-style access for event-like payloads used by the effect dispatcher."""
+        if isinstance(event, Event):
+            return event
+        read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
+        participants = read("participants")
+        if participants is None:
+            participants = []
+        elif isinstance(participants, (list, tuple, set, frozenset)):
+            participants = list(participants)
+        else:
+            participants = [participants]
+        event_type = self._event_type(event)
+        fields = dict(
+            name=self._event_name(event),
+            type=event_type,
+            event_type=event_type,
+            importance=read("importance", 0),
+            impact=read("impact", 0),
+            participants=participants,
+            location=read("location"),
+        )
         if isinstance(event, dict):
-            event_type = self._event_type(event)
-            return SimpleNamespace(
-                name=self._event_name(event),
-                type=event_type,
-                event_type=event_type,
-                importance=event.get("importance", 0),
-                impact=event.get("impact", 0),
-                participants=list(event.get("participants") or []),
-                location=event.get("location"),
-            )
-        return event
+            return SimpleNamespace(**fields)
+        return _EventAttributeView(event, **fields)
 
     def _iter_events(self) -> List["Event"]:
         """Return only canonical Event instances from the mixed event queue."""
@@ -654,7 +676,17 @@ class EventHandler:
 
     def _update_event_relationships(self, event: "Event"):
         """Update graph relationships based on event participation."""
-        for participant in event.participants:
+        for reference in event.participants:
+            try:
+                participant, _ = _resolve_action_entity(self.graph_manager, reference, "character")
+                if hasattr(reference, "uuid") and participant is not reference:
+                    raise ValueError("Participant object has been replaced")
+            except (KeyError, TypeError, ValueError) as error:
+                logging.warning(
+                    "Event %s skipped participant %r: %s",
+                    event.name, getattr(reference, "uuid", reference), error,
+                )
+                continue
             # Add character-event edge if not exists
             if not self.graph_manager.G.has_edge(participant, event):
                 self.graph_manager.add_character_event_edge(

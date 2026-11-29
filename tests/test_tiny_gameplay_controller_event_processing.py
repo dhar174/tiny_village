@@ -18,11 +18,13 @@ class TestGameplayControllerEventProcessing(FreshPythonTestCase):
         )
 
     def test_normalize_and_prioritize_events_deterministic_sort(self):
+        participants = [object()]
         social_event = SimpleNamespace(
             name="social-object",
             type="social",
             importance=3,
             impact=-7,
+            participants=participants,
         )
         economic_event = {
             "name": "economic-dict",
@@ -51,10 +53,11 @@ class TestGameplayControllerEventProcessing(FreshPythonTestCase):
         )
         self.assertIsInstance(normalized_events[0], dict)
         self.assertEqual(normalized_events[0]["_normalized_event_type"], "career")
-        self.assertIs(normalized_events[2], social_event)
-        self.assertEqual(social_event._normalized_event_type, "social")
-        self.assertEqual(social_event._normalized_importance, 3)
-        self.assertEqual(social_event._normalized_impact, -7)
+        self.assertIs(normalized_events[2].participants, participants)
+        self.assertEqual(normalized_events[2]._normalized_event_type, "social")
+        self.assertEqual(normalized_events[2]._normalized_importance, 3)
+        self.assertEqual(normalized_events[2]._normalized_impact, -7)
+        self.assertFalse(hasattr(social_event, "_normalized_event_type"))
 
     def test_normalize_and_prioritize_events_normalizes_event_type_casing(self):
         update_errors = []
@@ -184,8 +187,8 @@ finally:
 
 MULTI_VILLAGER_SETUP = """
 import random
+from collections import namedtuple
 from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import patch
 from actions import apply_attribute_change
 from tiny_characters import Character
@@ -238,6 +241,8 @@ def observed(actor):
 
 def shelter_payload(name, **fields):
     return dict(name=name, event_type='Weather', importance=5, impact=-5, **fields)
+
+ReadOnlyWeather = namedtuple('ReadOnlyWeather', 'name event_type importance impact character')
 
 for actor in villagers.values():
     # Give untargeted villagers nothing to do on their ordinary daily turn.
@@ -306,8 +311,7 @@ assert observed(emma) == (70, 75, 70, 75) and not action_memories(emma)
         self.run_village("""
 set_value(gamma, 'energy', 60)
 controller.event_handler = None
-controller.events.append(SimpleNamespace(name='Local storm', event_type='Weather',
-    importance=4, impact=-5, character=gamma.uuid))
+controller.events.append(ReadOnlyWeather('Local storm', 'Weather', 4, -5, gamma.uuid))
 controller.update_game_state(.5)
 assert controller.events == []
 assert controller.get_plan_execution_state(gamma)['pending'] == ('event:weather',)
@@ -318,6 +322,41 @@ controller.update_game_state(.5)
 assert observed(gamma) == (70, 90, 70, 90)
 assert [(row['character_id'], row['success']) for row in history] == [(gamma.uuid, True)]
 assert action_memories(gamma) == ['Performed action: Take Shelter']
+""")
+
+    def test_read_only_payload_keeps_world_consequence_and_target(self):
+        self.run_village("""
+event = ReadOnlyWeather('Read-only storm', 'Weather', 4, -5, beta.uuid)
+controller.events.append(event)
+controller.update_game_state(.5)
+assert controller.game_state.get('environment_pressure') == 5
+assert controller.get_plan_execution_state(beta)['pending'] == ('event:weather',)
+assert not controller.get_plan_execution_state(gamma)['pending']
+assert all(queued is not event for queued in controller.event_handler.events)
+""")
+
+    def test_scalar_participant_uuid_is_an_eligible_payload_actor(self):
+        self.run_village("""
+controller.events.append(shelter_payload('Scalar actor', participants=gamma.uuid))
+controller.update_game_state(.5)
+assert controller.get_plan_execution_state(gamma)['pending'] == ('event:weather',)
+assert not controller.get_plan_execution_state(beta)['pending']
+assert stats.get('events_processed') == 1
+""")
+
+    def test_typed_participant_aliases_link_only_the_registered_actor(self):
+        self.run_village("""
+event = Event('Aliased drill', datetime.now(), 'weather', 5, -5,
+              action_system=controller.action_system,
+              participants=[beta.name, None, beta.uuid, 'absent-actor'])
+controller.event_handler.add_event(event)
+controller.update_game_state(.5)
+assert graph.G.has_edge(beta, event, 'character_event')
+assert graph.resolve_node(beta.name) is beta
+assert graph.resolve_node(beta.uuid) is beta
+assert not any(graph.G.has_node(ref) for ref in (beta.name, beta.uuid, 'absent-actor'))
+assert controller.get_plan_execution_state(beta)['pending'] == ('event:weather',)
+assert not controller.get_plan_execution_state(gamma)['pending']
 """)
 
     def test_untargeted_event_applies_world_consequence_without_actor_requests(self):

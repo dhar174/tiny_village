@@ -73,7 +73,7 @@ EVENT_CONSEQUENCE_DISPATCH = {
 
 from typing import Dict, List, Any, Union, Optional
 from tiny_strategy_manager import StrategyManager, PlanRequest, PlanProposal
-from tiny_event_handler import EventHandler, Event
+from tiny_event_handler import EventHandler, Event, _EventAttributeView
 from tiny_types import GraphManager
 
 class UIPanel:
@@ -4449,16 +4449,15 @@ class GameplayController:
                 importance = max(0, int(5 if importance is None else importance))
                 impact = int(0 if impact is None else impact)
 
-                if isinstance(event, dict):
-                    normalized_event = dict(event)
-                    normalized_event["_normalized_event_type"] = normalized_event_type
-                    normalized_event["_normalized_importance"] = importance
-                    normalized_event["_normalized_impact"] = impact
-                else:
-                    setattr(event, "_normalized_event_type", normalized_event_type)
-                    setattr(event, "_normalized_importance", importance)
-                    setattr(event, "_normalized_impact", impact)
-                    normalized_event = event
+                metadata = dict(
+                    _normalized_event_type=normalized_event_type,
+                    _normalized_importance=importance,
+                    _normalized_impact=impact,
+                )
+                normalized_event = (
+                    {**event, **metadata} if isinstance(event, dict)
+                    else _EventAttributeView(event, **metadata)
+                )
 
                 normalized_events.append(normalized_event)
             except Exception as e:
