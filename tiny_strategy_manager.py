@@ -1250,11 +1250,13 @@ class StrategyManager:
         return PlanRequest(actor.uuid, self._goal_for_event_type('new_day'),
                            source='daily', priority=(0, 0))
 
-    def create_event_requests(self, events, *, default_subjects=()):
+    def create_event_requests(self, events, *, default_subjects=(), on_invalid_subject=None):
+        """Build requests without searching; an optional callback isolates bad actor references."""
         requests = []
         for event in events:
             read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
-            event_type = str(read('_normalized_event_type', read('type', 'generic'))).strip().lower()
+            event_type = str(read('_normalized_event_type') or read('type')
+                             or read('event_type') or 'generic').strip().lower()
             context = self._build_event_context(event, event_type)
             subjects = []
             explicit = False
@@ -1267,7 +1269,13 @@ class StrategyManager:
                 subjects = list(default_subjects)
             seen = set()
             for subject in subjects:
-                actor = self.resolve_actor(subject)
+                try:
+                    actor = self.resolve_actor(subject)
+                except (KeyError, TypeError, ValueError) as error:
+                    if on_invalid_subject is None:
+                        raise
+                    on_invalid_subject(subject, error)
+                    continue
                 if actor.uuid in seen:
                     continue
                 seen.add(actor.uuid)

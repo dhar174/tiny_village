@@ -3,7 +3,7 @@ import sys
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -87,6 +87,26 @@ class TestEventHandlerPayloads(unittest.TestCase):
 
         self.assertIn("payload_failure", results["failed_events"])
         self.assertNotIn(payload, self.event_handler.events)
+
+    def test_receipts_identify_the_successful_occurrence_not_just_its_name(self):
+        failed = {"name": "shared name", "type": "weather", "effects": [{}]}
+        accepted = {"name": "shared name", "type": "weather"}
+        self.event_handler.add_event(failed)
+        self.event_handler.add_event(accepted)
+
+        process = getattr(self.event_handler, "process_events_with_receipts", None)
+        self.assertTrue(callable(process), "the handler must expose successful event identities")
+        with patch.object(
+            self.event_handler, "check_events", wraps=self.event_handler.check_events
+        ) as check:
+            summary, successful = process()
+
+        check.assert_called_once()
+        self.assertEqual(summary["processed_events"], ["shared name"])
+        self.assertEqual(summary["failed_events"], ["shared name"])
+        self.assertEqual(len(successful), 1)
+        self.assertIs(successful[0], accepted)
+        self.assertEqual(self.event_handler.events, [])
 
     def test_event_only_helpers_ignore_payloads(self):
         payload = {"event_type": "payload_stats"}

@@ -1839,8 +1839,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             impact_on_character=impact_on_character,
             emotional_outcome=emotional_outcome,
             key=edge_type,
-            distance=event.location.distance_to_point_from_center(
-                *event.coordinates_location
+            distance=(
+                event.location.distance_to_point_from_center(*event.coordinates_location)
+                if event.location is not None else None
             ),
         )
 
