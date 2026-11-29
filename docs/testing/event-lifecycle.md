@@ -9,18 +9,23 @@ equivalent pending plan.
   from its due time until one hour after it, excluding the cutoff. Only the
   latest eligible recurring slot is considered. Monthly and yearly slots
   clamp short months without moving the recurrence anchor.
-- Ready work is ordered by descending importance, descending absolute impact,
-  normalized type, name, then enqueue order. A child only becomes ready
+- Ready work uses the #699 order: descending integer-normalized importance
+  and absolute impact, then normalized type, name and enqueue order. Unmet
+  requirements and preconditions leave an event eligible to retry within
+  grace without spending the attempt budget. A child only becomes ready
   after its parent's dispatch succeeds.
 - The handler settles an attempted occurrence by identity and slot.
   Enqueuing the same payload reference twice while pending does not duplicate
   its effects. Distinct submissions can share a name.
-- Effects use registered participants and preserve the supplied venue.
-  An empty target group or an unmet effect condition can be a valid no-op.
-  An untargeted event can still apply world consequences without a villager plan.
-- A malformed descriptor is rejected before dispatch starts. A runtime
-  failure emits no success receipt or children and does not replay earlier
-  writes. This is not a rollback guarantee.
+- Effects and graph edges use registered participants and the same registered
+  venue. A name or UUID resolves to the live venue without changing the
+  original receipt. An empty target group or an unmet effect condition can
+  be a valid no-op. An untargeted event can still apply world consequences
+  without a villager plan.
+- A malformed descriptor, including a malformed chain or condition attribute,
+  is rejected before dispatch starts. Any failed attempted write emits no
+  success receipt or children and does not replay earlier writes. This is not
+  a rollback guarantee.
 - One generation of cascade children is supported. Each parent can submit
   eight, the pending cascade queue admits 64, and one batch attempts at most
   32 events. Tick overflow waits for another poll. Excess or nested children

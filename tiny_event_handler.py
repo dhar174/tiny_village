@@ -22,7 +22,7 @@ from tiny_types import GraphManager
 
 # Import Effect Schema v2 components
 from effect_schema import EffectV2
-from effect_dispatcher import EffectDispatcher
+from effect_dispatcher import EffectDispatcher, resolve_event_venue
 from character_attribute_mapper import AttributeMapper
 
 
@@ -75,7 +75,7 @@ def normalize_event(event):
 
 
 def event_priority_key(event):
-    """Ascending sort key for the #699 event order, excluding enqueue ties."""
+    """Use #699's integer-normalized priorities, excluding enqueue ties."""
     return (-_read_event(event, "_normalized_importance"),
             -abs(_read_event(event, "_normalized_impact")),
             _read_event(event, "_normalized_event_type"),
@@ -250,7 +250,7 @@ class Event:
             current_time=current_time,
         )
 
-    def check_preconditions(self, *, current_time=None, participants=None) -> bool:
+    def check_preconditions(self, *, current_time=None, participants=None, location=None) -> bool:
         """Check if all preconditions for the event are met."""
         for condition in self.preconditions:
             condition_type = condition.get("type")
@@ -287,7 +287,8 @@ class Event:
 
             elif condition_type == "location_check":
                 required_location = condition.get("location")
-                if self.location and self.location.name != required_location:
+                venue = self.location if location is None else location
+                if venue is not None and venue.name != required_location:
                     return False
 
         return True
@@ -498,11 +499,13 @@ class EventHandler:
                 raise ValueError("Unsupported event payload")
             context = self._event_context(normalize_event(event))
             participants = self._resolve_participants(context)
-            context = _EventAttributeView(context, participants=participants)
-            if isinstance(event, Event) and not event.check_preconditions(
-                current_time=now, participants=participants,
-            ):
-                return None
+            venue = resolve_event_venue(self.graph_manager, context.location)
+            context = _EventAttributeView(context, participants=participants, location=venue)
+            if isinstance(event, Event):
+                if not event.check_preconditions(
+                    current_time=now, participants=participants, location=venue,
+                ) or not self._check_event_requirements(context):
+                    return None
             return _ReadyOccurrence(event, sequence, slot, cascade, context=context)
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
             return _ReadyOccurrence(event, sequence, slot, cascade, problem=str(error))
@@ -567,22 +570,15 @@ class EventHandler:
                 if ready.problem is not None:
                     self._consume(ready, invalid=True)
                     raise ValueError(ready.problem)
-                if isinstance(event, Event) and not self._check_event_requirements(ready.context):
-                    continue
                 self._consume(ready)
                 effects = self._prepare_effects(ready.context)
                 if ready.cascade:
                     self.add_event(event)
                 for effect in effects:
-                    if self.effect_dispatcher.is_inapplicable_event_effect(effect, ready.context):
-                        continue
-                    if not self.effect_dispatcher.apply_effect(effect, ready.context):
+                    if not self.effect_dispatcher.apply_effect(effect, ready.context, require_complete=True):
                         raise ValueError(f"Effect {effect.attribute!r} did not apply")
                 if isinstance(event, Event):
-                    self._update_event_relationships(
-                        event, ready.context.participants,
-                        impact=ready.context.impact, importance=ready.context.importance,
-                    )
+                    self._update_event_relationships(event, ready.context)
                     event.is_active = True
                     event.last_triggered = now
                     event.trigger_count += 1
@@ -634,8 +630,12 @@ class EventHandler:
                 effect.validate()
             else:
                 raise ValueError("Unsupported event effect descriptor")
-            if any(not isinstance(target, str) or not target.strip() for target in effect.targets):
-                raise ValueError("Event effect targets must be nonempty strings")
+            if not isinstance(effect.chain, list):
+                raise ValueError("Event effect chain must be a list of attribute names")
+            names = chain((effect.attribute,), effect.targets, effect.chain,
+                          (condition.attribute for condition in effect.conditions))
+            if any(not isinstance(name, str) or not name.strip() for name in names):
+                raise ValueError("Event effect attributes and targets must be nonempty strings")
             if type(effect.change_value) in (int, float) and not math.isfinite(effect.change_value):
                 raise ValueError("Event effect change_value must be finite")
             effects.append(effect)
@@ -707,6 +707,8 @@ class EventHandler:
         """Check if all event requirements are met."""
         if not event.required_items:
             return True
+        if not isinstance(event.required_items, (list, tuple, set, frozenset)):
+            raise ValueError("Event required_items must be a collection")
 
         # Get available items from the graph
         available_items = []
@@ -770,21 +772,23 @@ class EventHandler:
                     f"Modified {entity} {attribute}: {current_value} -> {new_value}"
                 )
 
-    def _update_event_relationships(self, event, participants, *, impact, importance):
-        """Link graph relationships to actors already resolved for event effects."""
-        for participant in participants:
+    def _update_event_relationships(self, event, context):
+        """Link the same actors and venue used for direct dispatch."""
+        venue = context.location
+        for participant in context.participants:
             if not self.graph_manager.G.has_edge(participant, event):
                 self.graph_manager.add_character_event_edge(
                     participant,
                     event,
                     participation_status=True,
                     role="participant",
-                    impact_on_character=impact,
-                    emotional_outcome=max(1, importance),
+                    impact_on_character=context.impact,
+                    emotional_outcome=max(1, context.importance),
+                    venue=venue,
                 )
-        if event.location and not self.graph_manager.G.has_edge(event.location, event):
+        if venue is not None and not self.graph_manager.G.has_edge(venue, event):
             self.graph_manager.add_location_event_edge(
-                event.location,
+                venue,
                 event,
                 event_occurrence={"frequency": 1, "predictability": 3},
                 location_role="venue",
@@ -815,7 +819,7 @@ class EventHandler:
                 if delay < 0:
                     raise ValueError("Cascade delay cannot be negative")
                 due = now + timedelta(hours=delay)
-                venue = definition.get("location", parent.location)
+                venue = definition.get("location", context.location)
                 coords = parent.coordinates_location if "location" not in definition else getattr(
                     venue, "coordinates_location", None,
                 )
@@ -848,39 +852,23 @@ class EventHandler:
 
     def check_daily_events(self, current_time: datetime = None) -> Dict[str, Any]:
         """Enhanced daily event detection with recurring event scheduling."""
-        if current_time is None:
-            current_time = datetime.now()
-
-        current_date = current_time.strftime("%Y-%m-%d")
-        daily_events = []
-
-        # Check for recurring events that should trigger today
-        for event in self._iter_events():
-            if event.is_recurring():
-                next_occurrence = event.get_next_occurrence(current_time)
-                if (
-                    next_occurrence
-                    and next_occurrence.date() == current_time.date()
-                    and event.should_trigger(current_time)
-                ):
-                    daily_events.append(event)
+        current_time = _event_datetime(self._now() if current_time is None else current_time)
+        recurring = [event.name for event in self.check_events(current_time)
+                     if isinstance(event, Event) and event.is_recurring()]
 
         # Process any scheduled cascading events
         cascading_processed = self.process_cascading_queue(current_time)
 
         # Check for special date-based events
         special_events = self._check_special_date_events(current_time)
-        daily_events.extend(special_events)
 
         return {
             "event": "daily_check",
-            "date": current_date,
-            "recurring_events": [e.name for e in daily_events if e.is_recurring()],
+            "date": current_time.strftime("%Y-%m-%d"),
+            "recurring_events": recurring,
             "cascading_events": cascading_processed,
             "special_events": [e.name for e in special_events],
-            "total_events": len(daily_events)
-            + len(cascading_processed)
-            + len(special_events),
+            "total_events": len(recurring) + len(cascading_processed) + len(special_events),
         }
 
     def _check_special_date_events(self, current_time: datetime) -> List["Event"]:

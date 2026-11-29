@@ -1829,7 +1829,10 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         impact_on_character=0,
         emotional_outcome=0,
         edge_type="character_event",
+        *,
+        venue=None,
     ):
+        venue = event.location if venue is None else venue
         self.G.add_edge(
             char,
             event,
@@ -1840,8 +1843,8 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             emotional_outcome=emotional_outcome,
             key=edge_type,
             distance=(
-                event.location.distance_to_point_from_center(*event.coordinates_location)
-                if event.location is not None else None
+                venue.distance_to_point_from_center(*event.coordinates_location)
+                if venue is not None else None
             ),
         )
 

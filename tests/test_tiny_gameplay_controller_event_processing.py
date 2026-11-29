@@ -506,6 +506,34 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
     assert beta.energy == graph.G.nodes[beta]['energy'] == 74
 """)
 
+    def test_missing_required_items_do_not_starve_ready_work(self):
+        self.run_timed_village("""
+    from tiny_items import ItemObject
+
+    venue = beta.location
+    graph.add_location_node(venue)
+    item = ItemObject('Lantern', 'Required for drills', 1, 1, 1,
+                      action_system=controller.action_system,
+                      coordinates_location=venue.coordinates_location)
+    blocked = [typed(f'blocked {i}', importance=99, required_items=[item], location=venue)
+               for i in range(32)]
+    ready = typed('ready', participants=[beta], effects=[energy(2)])
+    for event in [*blocked, ready]:
+        handler.add_event(event)
+    controller.update_game_state(0)
+    assert receipts[-1][1] == (ready,) and not receipts[-1][0]['failed_events']
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 72
+    assert all(not event.trigger_count for event in blocked)
+    assert not handler.check_events(now)
+
+    graph.add_object_node(item)
+    now += second
+    controller.update_game_state(0)
+    assert set(names(receipts[-1][1])) == set(names(blocked))
+    assert len(receipts[-1][1]) == len(blocked)
+    print({'ready_on_first_poll': ready.name, 'unblocked_on_second_poll': len(blocked)})
+""")
+
     def test_absent_participants_and_unmet_effect_conditions_are_valid_noops(self):
         self.run_timed_village("""
     untargeted = typed('World-only weather', effects=[energy(8)])
@@ -551,6 +579,19 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
     assert ended.get_next_occurrence(feb + timedelta(days=1)) is None
 """)
 
+    def test_daily_story_view_reports_only_current_unattempted_recurring_slots(self):
+        self.run_timed_village("""
+    routine = typed('daily drill', recurrence_pattern={'type':'daily', 'interval':1})
+    handler.add_event(routine)
+    assert handler.check_daily_events(now - second)['recurring_events'] == []
+    assert handler.check_daily_events(now)['recurring_events'] == ['daily drill']
+    assert handler.check_daily_events(now + hour - second)['recurring_events'] == ['daily drill']
+    assert handler.check_daily_events(now + hour)['recurring_events'] == []
+    assert routine.trigger_count == 0
+    assert process(now)[1] == (routine,)
+    assert handler.check_daily_events(now + second)['recurring_events'] == []
+""")
+
     def test_priority_controls_real_effects_receipts_consequences_and_requests(self):
         self.run_timed_village("""
     lower = dict(name='lower add', event_type=' Weather ', importance=3, impact='-5',
@@ -590,8 +631,9 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
     venue_before = (venue.threat_level, decoy.threat_level)
     payload = dict(name='Venue hazard', type='weather', impact=-2,
         participants=[beta.name, str(beta.uuid), beta, 'unknown actor'], location=venue,
-        effects=[energy(5), {'type': 'location_change', 'targets': ['location'],
-                             'attribute': 'threat_level', 'change_value': 2}])
+        effects=[dict(energy(5), targets=['participants', beta.name, str(beta.uuid)]),
+                 {'type': 'location_change', 'targets': ['location', venue.name, str(venue.uuid)],
+                  'attribute': 'threat_level', 'change_value': 2}])
     controller.events.extend([payload, payload])
     controller.update_game_state(0)
     assert receipts[-1][1] == (payload,)
@@ -602,6 +644,57 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
     controller.update_game_state(0)
     assert not receipts[-1][1]
     assert stats['events_processed'] == 1
+""")
+
+    def test_typed_venue_aliases_use_registered_location_for_edges_and_inheritance(self):
+        self.run_timed_village("""
+    venue = beta.location
+    graph.add_location_node(venue)
+    threat = {'type':'location_change', 'targets':['location'],
+              'attribute':'threat_level', 'change_value':2}
+    initial = venue.threat_level
+    by_name = typed('Venue by name', location=venue.name, participants=[beta], effects=[threat],
+                    coordinates_location=venue.coordinates_location,
+                    cascading_events=[{'name':'Venue child','delay':0}])
+    by_uuid = typed('Venue by UUID', location=venue.uuid, participants=[gamma], effects=[threat],
+                    preconditions=[{'type':'location_check','location':venue.name}])
+    controller.events.extend([by_name, by_uuid])
+    controller.update_game_state(0)
+    summary, actual = receipts[-1]
+    first, second_root, child = actual
+    assert not summary['failed_events'] and child.name == 'Venue child'
+    assert first is by_uuid and second_root is by_name and child.location is venue
+    assert by_name.location == venue.name and by_uuid.location == venue.uuid
+    assert all(graph.G.has_edge(venue, event, 'location_event') for event in actual)
+    assert graph.G.has_edge(beta, child, 'character_event')
+    assert graph.G.edges[beta, by_name, 'character_event']['distance'] == (
+        venue.distance_to_point_from_center(*by_name.coordinates_location))
+    assert graph.G.has_edge(gamma, by_uuid, 'character_event')
+    assert venue.threat_level == graph.G.nodes[venue]['threat_level'] == initial + 4
+    assert not graph.G.has_node(venue.name) and not graph.G.has_node(venue.uuid)
+""")
+
+    def test_detached_venue_is_rejected_before_effects_or_edge_insertion(self):
+        self.run_timed_village("""
+    from copy import copy
+    from tiny_locations import Location
+
+    venue = beta.location
+    graph.add_location_node(venue)
+    detached = Location('Detached venue', 0, 0, 2, 2, controller.action_system)
+    event = typed('Detached venue event', location=detached,
+                  participants=[beta], effects=[energy(8)])
+    stale = typed('Stale venue reference', location=copy(venue),
+                  participants=[gamma], effects=[energy(8)])
+    controller.events.extend([event, stale])
+    controller.update_game_state(0)
+    assert receipts[-1][0]['failed_events'] == [event.name, stale.name]
+    assert not receipts[-1][1] and not graph.G.has_node(detached)
+    assert not graph.G.has_edge(beta, event, 'character_event')
+    assert not graph.G.has_edge(venue, stale, 'location_event')
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 70
+    assert gamma.energy == graph.G.nodes[gamma]['energy'] == 70
+    assert not controller.get_plan_execution_state(beta)['pending']
 """)
 
     def test_malformed_descriptor_is_preflighted_and_dispatch_failure_is_not_replayed(self):
@@ -617,10 +710,10 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
     controller.events.extend([failing, valid, malformed, metadata, bad_interval])
     dispatch = handler.effect_dispatcher.apply_effect
 
-    def fail_after_a_write(effect, event):
+    def fail_after_a_write(effect, event, **kwargs):
         if event.name == 'Runtime failure' and effect.change_value == 8:
             return False
-        return dispatch(effect, event)
+        return dispatch(effect, event, **kwargs)
 
     with patch.object(handler.effect_dispatcher, 'apply_effect', side_effect=fail_after_a_write):
         controller.update_game_state(0)
@@ -635,6 +728,68 @@ with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_c
         assert not receipts[-1][1] and not receipts[-1][0]['failed_events']
     assert (beta.energy, gamma.energy) == (73, 72)
     assert stats['events_processed'] == 1
+""")
+
+    def test_bad_nested_descriptor_prevents_all_prior_effects(self):
+        self.run_timed_village("""
+    malformed = [dict(energy(3), chain=[None]), dict(energy(3), conditions=[
+                 {'attribute':['energy'], 'operator':'>=', 'threshold':10}])]
+    for i, invalid in enumerate(malformed):
+        controller.events.append(typed(f'malformed nested {i}', participants=[beta],
+                                       effects=[energy(5), invalid]))
+    with patch.object(handler.effect_dispatcher, 'apply_effect',
+                      wraps=handler.effect_dispatcher.apply_effect) as writes:
+        controller.update_game_state(0)
+    writes.assert_not_called()
+    assert receipts[-1][0]['failed_events'] == ['malformed nested 0', 'malformed nested 1']
+    assert not receipts[-1][1] and beta.energy == graph.G.nodes[beta]['energy'] == 70
+""")
+
+    def test_partial_target_failure_never_emits_success_or_replays(self):
+        self.run_timed_village("""
+    event = typed('Second target fails', participants=[beta, gamma], effects=[energy(3)],
+                  cascading_events=[{'name':'must not spawn', 'delay':0}])
+    controller.events.append(event)
+    update = graph.update_node_attribute
+
+    def fail_second_target(entity, attribute, value):
+        if entity is gamma and attribute == 'energy':
+            raise RuntimeError('Gamma graph write failed')
+        return update(entity, attribute, value)
+
+    with patch.object(graph, 'update_node_attribute', side_effect=fail_second_target):
+        controller.update_game_state(0)
+        assert receipts[-1][0]['failed_events'] == [event.name] and not receipts[-1][1]
+        now += second
+        controller.update_game_state(0)
+        assert not receipts[-1][1] and not receipts[-1][0]['failed_events']
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 73
+    assert gamma.energy == graph.G.nodes[gamma]['energy'] == 70
+    assert event.trigger_count == stats.get('events_processed', 0) == 0
+    assert not handler.cascading_event_queue and not controller.get_plan_execution_state(beta)['pending']
+    print({'failed_without_receipt': event.name, 'beta_energy': beta.energy, 'gamma_energy': gamma.energy})
+""")
+
+    def test_failed_chained_write_never_admits_cascades_or_plan(self):
+        self.run_timed_village("""
+    event = typed('Chain write fails', participants=[beta], effects=[dict(energy(3), chain=['safety'])],
+                  cascading_events=[{'name':'must not spawn','delay':0}])
+    controller.events.append(event)
+    update = graph.update_node_attribute
+    health_before = (beta.health_status, graph.G.nodes[beta].get('health_status'))
+
+    def fail_chain(entity, attribute, value):
+        if entity is beta and attribute == 'health_status':  # Mapped from safety.
+            raise RuntimeError('Beta chained health write failed')
+        return update(entity, attribute, value)
+
+    with patch.object(graph, 'update_node_attribute', side_effect=fail_chain):
+        controller.update_game_state(0)
+    assert receipts[-1][0]['failed_events'] == [event.name] and not receipts[-1][1]
+    assert observed(beta) == (73, 75, 73, 75)
+    assert (beta.health_status, graph.G.nodes[beta].get('health_status')) == health_before
+    assert event.trigger_count == stats.get('events_processed', 0) == 0
+    assert not handler.cascading_event_queue and not controller.get_plan_execution_state(beta)['pending']
 """)
 
     def test_cascade_children_share_one_clock_and_deliver_ordered_receipts(self):
