@@ -35,6 +35,7 @@ PROFILES = {
                 'tests.test_action_execution_integration']),
              ('strategy', 'unittest', ['tests.test_strategy_scale_contracts',
               'tests.test_strategy_goap_integration', 'tests.test_strategy_manager_event_planning',
+              'tests.test_prompt_context_failures',
               'tests.test_runtime_units.TestRuntimeUnits',
               'tests.test_goap_error_handling', 'tests.test_event_handler_payloads']),
              ('active-plans', 'unittest', ['tests.test_active_plan_execution.TestActivePlanExecution',

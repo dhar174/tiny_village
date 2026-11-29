@@ -11,13 +11,42 @@ this module; it purely formats information for those other components.
 
 import random
 import logging
+from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
+from inspect import getattr_static
+from math import isfinite
+from numbers import Real
 
 import tiny_characters as tc
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GoalContextFailure:
+    """One failed calculation with its original cause for in-process callers."""
+
+    operation: str
+    cause: Exception = field(repr=False)
+
+
+class GoalContextError(RuntimeError):
+    """Goal context is unavailable. The failures are ordered by calculation."""
+
+    def __init__(self, failures: list[GoalContextFailure]):
+        self.failures = tuple(failures)
+        operations = ", ".join(failure.operation for failure in self.failures)
+        super().__init__(f"Goal context unavailable ({operations})")
+
+
+def _require_finite_prompt_score(score):
+    if not isinstance(score, (Real, Decimal)):
+        raise TypeError("Prompt priority scores must be numeric")
+    if not isfinite(score):
+        raise ValueError("Prompt priority scores must be finite")
 
 
 class ContextManager:
@@ -125,32 +154,63 @@ class ContextManager:
             return []
             
     def gather_goal_context(self):
-        """Gather character goal and priority context.
-        
-        Returns:
-            Dictionary containing goal information and priorities
+        """Return the top three goals and needs priorities, which may be empty.
+
+        Goal evaluation is optional for legacy actors. If either calculation
+        fails, raise GoalContextError rather than returning a partial context.
         """
         context = {
             'active_goals': [],
             'goal_priorities': {},
             'needs_priorities': {}
         }
-        
-        # Get active goals if character has goal evaluation capability
+        failures = []
+
         try:
-            if hasattr(self.character, 'evaluate_goals'):
-                goal_queue = self.character.evaluate_goals()
-                context['active_goals'] = goal_queue[:3]  # Top 3 goals
-        except Exception:
-            pass
-            
-        # Calculate needs priorities
+            try:
+                evaluate_goals = self.character.evaluate_goals
+            except AttributeError:
+                # A present descriptor can fail lookup; only actual absence is optional.
+                missing = object()
+                if getattr_static(self.character, "evaluate_goals", missing) is not missing:
+                    raise
+            else:
+                goals = evaluate_goals()
+                if not isinstance(goals, Sequence) or isinstance(goals, (str, bytes, bytearray)):
+                    raise TypeError("evaluate_goals must return a non-text sequence")
+                active_goals = goals[:3]
+                for entry in active_goals:
+                    if not isinstance(entry, Sequence) or len(entry) != 2:
+                        raise TypeError("An active goal must be a (score, goal) pair")
+                    score, goal = entry
+                    _require_finite_prompt_score(score)
+                    # Read the fields the prompt renderer requires, preserving lookup failures.
+                    _ = goal.name, goal.description
+                context['active_goals'] = active_goals
+        except Exception as cause:
+            failures.append(GoalContextFailure("evaluate_goals", cause))
+
         try:
-            needs_calculator = NeedsPriorities()
-            context['needs_priorities'] = needs_calculator.calculate_needs_priorities(self.character)
-        except Exception:
-            pass
-            
+            needs = NeedsPriorities().calculate_needs_priorities(self.character)
+            if not isinstance(needs, Mapping):
+                raise TypeError("calculate_needs_priorities must return a mapping")
+            for name, score in needs.items():
+                if not isinstance(name, str):
+                    raise TypeError("Need priority names must be strings")
+                _require_finite_prompt_score(score)
+            context['needs_priorities'] = needs
+        except Exception as cause:
+            failures.append(GoalContextFailure("calculate_needs_priorities", cause))
+
+        if failures:
+            for failure in failures:
+                logger.warning(
+                    "prompt_goal_context_failed operation=%s exception_type=%s",
+                    failure.operation, type(failure.cause).__name__,
+                )
+            # Causes are available on the error, not in its standard traceback.
+            raise GoalContextError(failures) from None
+
         return context
         
     def assemble_complete_context(self, time: str, weather: str, 
@@ -511,7 +571,6 @@ class NeedsPriorities:
     def calculate_wealth_priority(self, character: tc.Character) -> float:
         """Return a priority score based on the character's financial state."""
 
-        wealth = character.get_wealth()
         wealth_priority = character.get_motives().get_wealth_motive().get_score()
         return wealth_priority
 
