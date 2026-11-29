@@ -593,6 +593,7 @@ with patch.object(action, 'execute', wraps=action.execute) as execute:
 assert node['wealth_money'] == character.wealth_money == 90
 assert quest['progress'] == 15
 assert len(history) == 3 and all(record['success'] for record in history)
+assert len({record.get('attempt_id') for record in history}) == 3
 assert controller.game_statistics['actions_executed'] == 3
 action.preconditions = [Condition('Too little wealth', 'money', None, 91)]
 with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
@@ -612,7 +613,61 @@ with patch.object(broken, 'execute', wraps=broken.execute) as execute, patch.obj
     execute.assert_called_once()
     fallback.assert_not_called()
 assert len(history) == 5 and history[-1]['success'] is False
+assert history[-1]['failure_kind'] == 'execution_exception' and history[-1]['returned_success'] is None
+assert history[-1]['diagnostic'] == 'TypeError: action body failed'
+assert history[-1]['character_id'] == character.uuid
 assert quest['progress'] == 15 and controller.game_statistics['actions_executed'] == 3
+""")
+
+    def test_action_memory_failure_does_not_replay_or_block_accounting(self):
+        self.run_world("""
+from unittest.mock import patch
+from tiny_gameplay_controller import _ticks_ms
+action = Action('Work', [], [{'targets':['initiator'], 'attribute':'money', 'change_value': 20}],
+                graph_manager=graph)
+quest = {'name':'Practice', 'type':'skill', 'progress':0, 'assigned_time':_ticks_ms()}
+controller.quest_system = {'active_quests': {character.uuid: [quest]}}
+update = character.create_memory
+def action_memories():
+    return [m for m in character.recall_recent_memories() if m.description == 'Performed action: Work']
+
+count = len(action_memories())
+wealth = graph.G.nodes[character]['wealth_money']
+for already_stored in (False, True):
+    def fail_memory(*args):
+        if already_stored:
+            update(*args)
+        raise RuntimeError('controlled memory sink fault')
+    with patch.object(character, 'create_memory', side_effect=fail_memory) as memory:
+        assert controller._execute_single_action(character, action)
+        memory.assert_called_once_with('Performed action: Work', None, 0)
+    completed = 2 if already_stored else 1
+    assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == wealth + completed * 20
+    assert quest['progress'] == completed * 5
+    assert controller.game_statistics['actions_executed'] == completed
+    assert controller.game_statistics['actions_failed'] == 0
+    assert len(action_memories()) == count + int(already_stored)
+    rows = controller.action_resolver.execution_history
+    assert len(rows) == completed and rows[-1]['success']
+    assert 'memory' in rows[-1].get('sink_errors', {})
+""")
+
+    def test_legacy_history_fields_and_cap(self):
+        self.run_world("""
+from types import SimpleNamespace
+from uuid import UUID
+resolver = controller.action_resolver
+resolver.track_action_execution(SimpleNamespace(name='Evict me'), character, False)
+for index in range(1000):
+    resolver.track_action_execution(SimpleNamespace(name='Keep me'), character, index % 2 == 0)
+assert len(resolver.execution_history) == 1000
+row = resolver.execution_history[0]
+assert row['action_name'] == 'Keep me' and row['success'] is True
+assert isinstance(row['character_id'], UUID) and row['character_id'] == character.uuid
+assert row['character_energy_before'] is None, 'legacy API has no observed pre-state'
+analytics = resolver.get_action_analytics()
+assert analytics['total_actions'] == 1000 and analytics['success_rate'] == .5
+assert analytics['action_breakdown'] == {'Keep me': {'count':1000, 'successes':500}}
 """)
 
     def test_invalid_action_and_empty_fallback_report_truthfully(self):

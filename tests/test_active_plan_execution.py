@@ -205,6 +205,10 @@ status = controller.get_plan_execution_state(character)
 assert status['cursor'] == 0 and status['phase'] == 'RECOVERING', status
 assert controller.game_statistics['actions_executed'] == before
 assert not status['goal'].check_completion()
+row, = controller.action_resolver.execution_history
+assert (row.get('returned_success'), row.get('verification'), row.get('failure_kind')) == (
+    True, 'mismatch', 'verification_mismatch')
+assert not any(m.description.startswith('Performed action: ') for m in character.recall_recent_memories())
 ''')
 
     def test_event_requests_are_pure_and_explicit_actor_is_preserved(self):
@@ -281,12 +285,24 @@ with patch.object(graph,'update_node_attribute',side_effect=fail_second):
     controller.update_game_state(1)
 assert character.tokens == graph.G.nodes[character]['tokens'] == 1, (character.tokens, controller.get_plan_execution_state(character))
 assert 'temp_741' not in graph.G.nodes[character]
+rows = controller.action_resolver.execution_history
+partial_row, = rows
+assert partial_row.get('failure_kind') == 'returned_false'
+for store in ('graph', 'object'):
+    fields = partial_row['observed_fields']
+    assert fields['tokens'][store] == {
+        'before': {'status': 'present', 'value': 0}, 'after': {'status': 'present', 'value': 1}}
+    assert fields['temp_741'][store] == {'before': {'status': 'missing'}, 'after': {'status': 'missing'}}
+assert controller.game_statistics['actions_executed'] == 0
+assert not any(m.description.startswith('Performed action: ') for m in character.recall_recent_memories())
 controller.update_game_state(1)
 assert character.tokens == 1
 controller.update_game_state(1)
 assert character.tokens == 2, (character.tokens, controller.get_plan_execution_state(character))
 assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
 assert controller.game_statistics['actions_failed'] == 1
+assert [row['action_name'] for row in rows] == ['Partial', 'Alternative']
+assert rows[1]['success'] and rows[1]['attempt_id'] != partial_row['attempt_id']
 ''')
 
     def test_graph_change_invalidates_tail_before_execution(self):
@@ -390,6 +406,11 @@ assert character.energy == graph.G.nodes[character]['energy'] == 30
 assert controller._last_action_result['returned_success'] is True
 assert 'controlled verifier failure' in controller._last_action_result['verification_error']
 assert controller.game_statistics['actions_executed'] == 0
+row, = controller.action_resolver.execution_history
+assert (row.get('returned_success'), row.get('verification'), row.get('failure_kind')) == (
+    True, 'exception', 'verification_exception')
+assert row['diagnostic'] == 'ValueError: controlled verifier failure'
+assert (row['character_energy_before'], row['character_energy_after']) == (20, 30)
 ''')
 
     def test_object_and_alias_divergence_fail_verification(self):
@@ -420,6 +441,14 @@ with patch.object(controller,'_invoke_action_execute',side_effect=corrupt_alias)
     controller.update_game_state(1)
 assert controller.game_statistics['actions_executed'] == 0
 assert controller.get_plan_execution_state(character)['cursor'] == 0
+obj, alias = controller.action_resolver.execution_history
+assert obj.get('failure_kind') == alias.get('failure_kind') == 'verification_mismatch'
+tokens = obj['observed_fields']['tokens']
+assert tokens['graph']['after']['value'] == 1 and tokens['object']['after']['value'] == 0
+wealth = alias['observed_fields']['wealth_money']
+assert wealth['graph']['after']['value'] == wealth['object']['after']['value'] == 25
+assert wealth['graph_aliases']['money'] == {
+    'before': {'status': 'present', 'value': 5}, 'after': {'status': 'present', 'value': 0}}
 ''')
 
     def test_exception_recovery_is_bounded_without_repeated_search(self):
@@ -659,4 +688,52 @@ try:
  assert controller.get_plan_execution_state(character)['cursor'] == 1
  controller.render()
 finally: controller.close()
+''')
+
+    def run_visual_shelter(self, source):
+        self.run_python(WORLD_SETUP.replace("'headless': True", "'headless': False") + '\ntry:\n'
+                        + textwrap.indent(textwrap.dedent('''
+            from actions import apply_attribute_change
+            from unittest.mock import patch
+            character = next(iter(controller.characters.values()))
+            controller.weather_system['current_weather'] = 'clear'
+            for name, value in (('energy', 60), ('safety', 75), ('satisfaction', 80)):
+                apply_attribute_change(character, graph, name, lambda _, v=value: v)
+            controller.events.append({'name':'Visual storm', 'type':'weather', 'impact':-5,
+                                      'participants':[character]})
+            panel = controller.ui_panels['event_notifications']
+            message = f'{character.name} completed: Take Shelter'
+            history = controller.action_resolver.execution_history
+            def action_memories():
+                return [m.description for m in character.recall_recent_memories()
+                        if m.description.startswith('Performed action: ')]
+            ''') + textwrap.dedent(source), '    ') + '\nfinally:\n    controller.close()\n')
+
+    def test_dummy_sdl_event_outcome_feedback_once(self):
+        self.run_visual_shelter('''
+controller.update_game_state(1)
+controller.update_game_state(.25)
+matches = [(item['message'], item['priority']) for item in panel.notification_queue
+           if item['message'] == message]
+assert matches == [(message, 'normal')]
+row, = history
+assert row['success'] and row.get('event_origin', {}).get('name') == 'Visual storm'
+assert character.energy == graph.G.nodes[character]['energy'] == 70
+assert controller.game_statistics['actions_executed'] == 1
+assert action_memories() == ['Performed action: Take Shelter']
+print({'visible_message': matches[0], 'attempt': row['attempt_id']})
+''')
+
+    def test_dummy_sdl_feedback_sink_failure_keeps_settled_action(self):
+        self.run_visual_shelter('''
+with patch.object(panel, 'add_notification', side_effect=RuntimeError('panel sink failed')) as toast:
+    controller.update_game_state(1)
+    controller.update_game_state(.25)
+    toast.assert_called_once_with(message, 'normal')
+row, = history
+assert row['success'] and 'feedback' in row.get('sink_errors', {})
+assert controller.game_statistics['actions_executed'] == 1
+assert controller.game_statistics['actions_failed'] == 0
+assert action_memories() == ['Performed action: Take Shelter']
+assert character.energy == graph.G.nodes[character]['energy'] == 70
 ''')

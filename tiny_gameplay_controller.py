@@ -15,8 +15,11 @@ from collections import deque
 from datetime import timedelta
 from uuid import uuid4
 
-from action_outcomes import ActionAttemptContext, EventOrigin
-from actions import Action, apply_attribute_change, invoke_action, _ATTRIBUTE_ALIASES
+from action_outcomes import (
+    ActionAttemptContext, ActionOutcome, EventOrigin, observation_status,
+    observe_actor_fields, pair_observations,
+)
+from actions import Action, apply_attribute_change, invoke_action, resolve_registered_actor, _ATTRIBUTE_ALIASES
 
 # Rendering providers are bound only by an explicit visual initialization.
 pygame = None
@@ -1160,10 +1163,11 @@ class ActionResolver:
         except:
             return f"fallback_{id(action_data)}_{id(character)}"
 
-    def track_action_execution(self, action, character, success: bool):
+    def track_action_execution(self, action, character, success: bool, *,
+                               outcome: ActionOutcome | None = None):
         """Track action execution for analytics and improvement."""
         try:
-            execution_record = {
+            execution_record = dict(outcome) if outcome is not None else {
                 "timestamp": _ticks_ms(),
                 "action_name": getattr(action, "name", str(action)),
                 "character_id": (
@@ -1173,19 +1177,18 @@ class ActionResolver:
                     getattr(character, "name", "unknown") if character else None
                 ),
                 "success": success,
-                "character_energy_before": (
-                    getattr(character, "energy", None) if character else None
-                ),
+                "character_energy_before": None,
             }
 
             self.execution_history.append(execution_record)
 
             # Keep history limited to last 1000 actions
             if len(self.execution_history) > 1000:
-                self.execution_history = self.execution_history[-1000:]
+                del self.execution_history[:-1000]
 
         except Exception as e:
             logger.warning(f"Error tracking action execution: {e}")
+            return False
 
     def get_action_analytics(self) -> Dict[str, Any]:
         """Get analytics about action execution performance."""
@@ -3986,6 +3989,7 @@ class GameplayController:
             action = active['actions'][active['cursor']]
             verify = None
             failed_key = None
+            effects = ()
             if request is not None:
                 strategy = self.strategy_manager
                 planner = strategy.goap_planner
@@ -4006,7 +4010,7 @@ class GameplayController:
                                        if canonical == key and alias in values)
                                for key in attributes)
             success = self._run_selected_action(
-                action, character, verify_result=verify,
+                action, character, verify_result=verify, modeled_effects=effects,
                 feedback=request is not None and request.source.startswith('event:'),
                 context=ActionAttemptContext(
                     source=active['source'], event_origin=active['event_origin'],
@@ -4059,59 +4063,115 @@ class GameplayController:
         return invoke_action(action, character, self.graph_manager, legacy_target=character)
 
     def _run_selected_action(self, action, character=None, *, feedback=False, verify_result=None,
-                             context: ActionAttemptContext | None = None):
-        """Invoke once, then record the result independently of execution."""
+                             context: ActionAttemptContext | None = None, modeled_effects=()) -> bool:
+        """Invoke exactly once, verify the result, and settle the selected attempt."""
+        context = context if context is not None else ActionAttemptContext('immediate')
         if character is None:
             character = getattr(action, "initiator", None)
-        action_name = getattr(action, "name", str(action))
+        action_name = str(getattr(action, "name", None) or action)
+        attempt_id, timestamp = str(uuid4()), _ticks_ms()
         success = False
-        raw_success = False
+        raw_success = None
+        failure_kind = None
+        diagnostic = None
+        verification = 'not_requested' if verify_result is None else 'not_run'
         verification_error = ''
-        try:
-            if callable(getattr(action, "execute", None)):
-                success = raw_success = bool(self._invoke_action_execute(action, character))
-                # A verified plan already supplied the registered actor. A failed
-                # action may never have bound its initiator.
-                if isinstance(action, Action) and verify_result is None:
-                    character = action.initiator
-                if success and verify_result is not None:
-                    try:
-                        success = bool(verify_result())
-                    except Exception as error:
-                        verification_error = f'{type(error).__name__}: {error}'
-                        raise
-                    if not success:
-                        logger.warning('Action %s returned True without its modeled effects', action_name)
-            else:
-                logger.warning("Action %s has no callable execute method", action_name)
-        except Exception as error:
-            success = False
-            logger.warning("Error executing %s: %s", action_name, error)
-        self._last_action_result = {'returned_success': raw_success, 'verified_success': success,
-                                    'verification_error': verification_error}
+        if isinstance(action, Action) and character is not None:
+            try:
+                character = resolve_registered_actor(self.graph_manager, character)
+            except Exception as error:
+                failure_kind = 'execution_exception'
+                diagnostic = f'{type(error).__name__}: {error}'
+                character = None  # No authoritative actor for this identifier.
 
-        counter = "actions_executed" if success else "actions_failed"
-        self._record_action_result(self._increment_action_counter, counter)
-        if self.action_resolver:
-            self._record_action_result(self.action_resolver.track_action_execution,
-                                       action, character, success)
-        if success and character is not None:
-            self._record_action_result(self._update_character_state_after_action, character, action)
-            self._record_action_result(self._update_quest_progress, character, action)
-        if feedback:
-            self._record_action_result(self.provide_action_feedback, action_name, success,
-                                       getattr(character, "name", "Character"))
+        fields = tuple(sorted({'energy', *(effect.attribute for effect in modeled_effects)}))
+        before = self._observe_action_fields(character, fields)
+        if failure_kind is None:
+            try:
+                if not callable(getattr(action, "execute", None)):
+                    failure_kind = 'not_executable'
+                    diagnostic = 'Action has no callable execute method'
+                else:
+                    raw_success = bool(self._invoke_action_execute(action, character))
+                    success = raw_success
+                    if not success:
+                        failure_kind = 'returned_false'
+                        diagnostic = 'Action returned false'
+            except Exception as error:
+                failure_kind = 'execution_exception'
+                diagnostic = f'{type(error).__name__}: {error}'
+
+        if success and verify_result is not None:
+            try:
+                success = bool(verify_result())
+                verification = 'passed' if success else 'mismatch'
+                if not success:
+                    failure_kind = 'verification_mismatch'
+                    diagnostic = 'Action returned True without its modeled effects'
+            except Exception as error:
+                success = False
+                verification = 'exception'
+                failure_kind = 'verification_exception'
+                verification_error = diagnostic = f'{type(error).__name__}: {error}'
+        if diagnostic:
+            logger.warning('Action %s failed: %s', action_name, diagnostic)
+
+        after = self._observe_action_fields(character, fields)
+        observations = pair_observations(fields, before, after)
+        outcome = ActionOutcome(
+            timestamp=timestamp, action_name=action_name,
+            character_id=getattr(character, 'uuid', None), character_name=getattr(character, 'name', None),
+            success=success, returned_success=raw_success, attempt_id=attempt_id,
+            source=context.source, event_origin=context.event_record(), plan=context.plan_record(),
+            verification=verification, failure_kind=failure_kind, diagnostic=diagnostic,
+            character_energy_before=observations['energy']['object']['before'].get('value'),
+            character_energy_after=observations['energy']['object']['after'].get('value'),
+            modeled_effects=tuple({'attribute': e.attribute, 'operation': e.operation, 'change': e.change}
+                                  for e in modeled_effects),
+            observed_fields=observations, observation_status=observation_status(observations, modeled_effects),
+            sink_errors={},
+        )
+        self._settle_action_outcome(outcome, character, action, feedback=feedback)
+        self._last_action_result = {'returned_success': bool(raw_success), 'verified_success': success,
+                                    'verification_error': verification_error}
         return success
+
+    def _observe_action_fields(self, character, fields):
+        try:
+            return observe_actor_fields(character, self.graph_manager, fields)
+        except Exception as error:
+            logger.warning('Could not observe action state: %s', error)
+            return {}
+
+    def _settle_action_outcome(self, outcome: ActionOutcome, character, action, *, feedback: bool) -> None:
+        """Credit a settled attempt once. No sink can change its execution result."""
+        success = outcome['success']
+        self._record_action_result(outcome, 'counter', self._increment_action_counter,
+                                   'actions_executed' if success else 'actions_failed')
+        if success and character is not None:
+            self._record_action_result(outcome, 'memory', self._update_character_state_after_action, character, action)
+            self._record_action_result(outcome, 'quest', self._update_quest_progress, character, action)
+        if feedback:
+            self._record_action_result(outcome, 'feedback', self.provide_action_feedback,
+                                       outcome['action_name'], success, outcome['character_name'])
+        if self.action_resolver:
+            self._record_action_result(outcome, 'history', self.action_resolver.track_action_execution,
+                                       action, character, success, outcome=outcome)
 
     def _increment_action_counter(self, counter):
         self.game_statistics[counter] = self.game_statistics.get(counter, 0) + 1
 
     @staticmethod
-    def _record_action_result(record, *args):
+    def _record_action_result(result, sink, record, *args, **kwargs):
         try:
-            record(*args)
+            if record(*args, **kwargs) is not False:
+                return
+            reason = 'Sink reported failure'
         except Exception as error:
-            logger.warning("Could not record action result: %s", error)
+            reason = f'{type(error).__name__}: {error}'
+        result['sink_errors'][sink] = reason[:512]
+        logger.warning("Could not record %s for action attempt %s: %s",
+                       sink, result['attempt_id'], result['sink_errors'][sink])
 
     def _update_character_state_after_action(self, character, action):
         """Record one memory for a successfully executed action."""
@@ -4119,9 +4179,9 @@ class GameplayController:
             description = f"Performed action: {getattr(action, 'name', action)}"
             create_memory = getattr(character, "create_memory", None)
             if callable(create_memory):
-                create_memory(description, None, 0)
+                return create_memory(description, None, 0) is not False
             elif hasattr(character, "add_memory"):
-                character.add_memory(description)
+                return character.add_memory(description) is not False
         except Exception as error:
             logger.warning("Error adding action memory for %s: %s", character.name, error)
             return False
@@ -4162,6 +4222,7 @@ class GameplayController:
                     
         except Exception as e:
             logger.warning(f"Error updating quest progress for {character.name}: {e}")
+            return False
 
     def process_character_turn(self, character) -> bool:
         """Compatibility entry point: observe/stage; never bypass simulation cadence."""
@@ -5210,6 +5271,7 @@ class GameplayController:
                 logger.info(f"Added event notification: {message} (priority: {priority})")
         except Exception as e:
             logger.error(f"Error adding event notification: {e}")
+            return False
     
     def show_building_interaction(self, building, mouse_pos):
         """Show building interaction prompts."""
@@ -5250,15 +5312,16 @@ class GameplayController:
                     message = f"{character_name} completed: {action_name}"
                 else:
                     message = f"Action completed: {action_name}"
-                self.add_event_notification(message, "normal")
+                return self.add_event_notification(message, "normal")
             else:
                 if character_name:
                     message = f"{character_name} failed: {action_name}"
                 else:
                     message = f"Action failed: {action_name}"
-                self.add_event_notification(message, "medium")
+                return self.add_event_notification(message, "medium")
         except Exception as e:
             logger.error(f"Error providing action feedback: {e}")
+            return False
     
     def notify_major_event(self, event_name: str, description: str = None):
         """Notify about major village events."""

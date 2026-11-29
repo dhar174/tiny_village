@@ -273,6 +273,20 @@ assert observed(emma) == observed(gamma) == (70, 75, 70, 75)
 assert stats['actions_executed'] == 1 and stats['actions_failed'] == 0
 assert [(row['character_id'], row['action_name'], row['success']) for row in history] == [
     (beta.uuid, 'Take Shelter', True)]
+row, = history
+assert (row['character_energy_before'], row.get('character_energy_after')) == (60, 70)
+assert row['event_origin']['name'] == 'Shelter drill'
+assert row['plan']['goal_name'] == 'weather_adaptation'
+assert row['plan']['actions'] == ('Take Shelter',)
+assert (row['plan']['revision'], row['plan']['cursor']) == (1, 0)
+assert row['returned_success'] is True and row['verification'] == 'passed'
+assert not row['sink_errors'] and row['attempt_id']
+for field, before, after in (('energy', 60, 70), ('safety', 75, 90)):
+    for store in ('object', 'graph'):
+        assert row['observed_fields'][field][store] == {
+            'before': {'status': 'present', 'value': before},
+            'after': {'status': 'present', 'value': after},
+        }
 assert action_memories(beta) == ['Performed action: Take Shelter']
 assert not action_memories(emma) and not action_memories(gamma)
 print({'event': event.name, 'actor': beta.name, 'actor_uuid': str(beta.uuid),
@@ -354,6 +368,28 @@ with patch.object(controller, '_run_selected_action',
 assert context is not None and context.event_origin.name == 'First report'
 assert context.request_id == request_id
 assert len(history) == stats['actions_executed'] == 1
+""")
+
+    def test_refused_immediate_action_keeps_selected_actor(self):
+        self.run_village("""
+from actions import Action
+
+class RefusedAction(Action):
+    def execute(self, character=None, graph_manager=None):
+        assert character is beta
+        return False
+
+action = RefusedAction('Refused for Beta', [], [], initiator=gamma, graph_manager=graph)
+with patch.object(controller, 'add_event_notification',
+                  wraps=controller.add_event_notification) as feedback:
+    assert controller._run_selected_action(action, beta, feedback=True) is False
+row, = history
+assert (row['character_id'], row['character_name'], row['success']) == (beta.uuid, 'Beta', False)
+assert (row['failure_kind'], row['returned_success']) == ('returned_false', False)
+assert row['source'] == 'immediate' and row['plan'] is None
+assert stats['actions_failed'] == 1 and stats['actions_executed'] == 0
+assert not action_memories(beta) and not action_memories(gamma)
+feedback.assert_called_once_with('Beta failed: Refused for Beta', 'medium')
 """)
 
     def test_handlerless_fallback_keeps_the_original_actor_and_event_values(self):
