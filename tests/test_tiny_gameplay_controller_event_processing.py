@@ -164,8 +164,8 @@ try:
  with (
      patch.object(strategy, 'plan_request', wraps=strategy.plan_request) as planning,
      patch.object(strategy, 'update_strategy', wraps=strategy.update_strategy) as legacy,
-     patch.object(controller.event_handler, 'check_events',
-                  wraps=controller.event_handler.check_events) as poll,
+     patch.object(controller.event_handler, 'process_events_with_receipts',
+                  wraps=controller.event_handler.process_events_with_receipts) as poll,
  ):
   controller.update_game_state(.5)
   assert poll.call_count == 1, 'event detection should happen once per tick'
@@ -423,4 +423,299 @@ print({'attempts': [actor.name for actor in attempts],
        'outcomes': [(row['character_name'], row['success']) for row in history],
        'memories': {actor.name: action_memories(actor) for actor in (beta, gamma)},
        'feedback': [call.args for call in notifications.call_args_list]})
+""")
+
+
+class TestOrderedEventLifecycle(FreshPythonTestCase):
+    run_village = TestEventActorExecution.run_village
+
+    def run_timed_village(self, source):
+        return self.run_village("""
+from datetime import timedelta
+from tiny_event_handler import EventHandler
+
+now = datetime(2026, 11, 10, 12)
+second = timedelta(seconds=1)
+hour = timedelta(hours=1)
+handler = controller.event_handler
+process = handler.process_events_with_receipts
+receipts = []
+
+def poll_at_clock():
+    summary, events = process(now)
+    receipts.append((summary, events))
+    return summary, events
+
+def typed(name, date=None, **fields):
+    return Event(name, now if date is None else date,
+                 fields.pop('event_type', 'weather'),
+                 fields.pop('importance', 5), fields.pop('impact', -5),
+                 action_system=controller.action_system, **fields)
+
+def energy(change, operator='add'):
+    return {'type': 'attribute_change', 'targets': ['participants'],
+            'attribute': 'energy', 'operator': operator, 'change_value': change}
+
+def names(events):
+    return [handler._event_name(event) for event in events]
+
+with patch.object(handler, 'process_events_with_receipts', side_effect=poll_at_clock):
+""" + textwrap.indent(textwrap.dedent(source), '    '))
+
+    def test_no_early_delivery_repeated_delivery_or_stale_one_shot(self):
+        self.run_timed_village("""
+    at = now
+    scheduled = typed('due', at, participants=[beta], effects=[energy(2)])
+    late = typed('late inside grace', at - hour + second, participants=[gamma],
+                 effects=[energy(3)])
+    expired = typed('expired on boundary', at - hour, participants=[emma],
+                    effects=[energy(10)])
+    handler.add_event(scheduled)
+    now -= second
+    controller.update_game_state(0)
+    assert not receipts[-1][1], 'typed event ran early'
+    assert beta.energy == 70
+    now = at
+    handler.add_event(late)
+    handler.add_event(expired)
+    controller.update_game_state(0)
+    assert names(receipts[-1][1]) == ['due', 'late inside grace']
+    assert (beta.energy, gamma.energy, emma.energy) == (72, 73, 70)
+    now += second
+    controller.update_game_state(0)
+    assert not receipts[-1][1]
+    assert scheduled.trigger_count == late.trigger_count == 1
+    assert expired.trigger_count == 0
+    assert stats['events_processed'] == 2
+""")
+
+    def test_unmet_precondition_can_clear_in_grace_using_the_same_clock(self):
+        self.run_timed_village("""
+    event = typed('guarded', participants=[beta.uuid], effects=[energy(2)], preconditions=[
+        {'type': 'attribute_check', 'target': 'participants', 'attribute': 'energy',
+         'operator': '>=', 'threshold': 72},
+        {'type': 'time_check', 'start_time': now + second, 'end_time': now + hour},
+    ])
+    handler.add_event(event)
+    controller.update_game_state(0)
+    assert not receipts[-1][1] and event.trigger_count == 0
+    now += second
+    set_value(beta, 'energy', 72)
+    controller.update_game_state(0)
+    assert receipts[-1][1] == (event,)
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 74
+""")
+
+    def test_absent_participants_and_unmet_effect_conditions_are_valid_noops(self):
+        self.run_timed_village("""
+    untargeted = typed('World-only weather', effects=[energy(8)])
+    low_energy_only = energy(10)
+    low_energy_only['conditions'] = [{'attribute':'energy', 'operator':'<', 'threshold':20}]
+    guarded_effect = typed('Conditional weather', participants=[beta], effects=[low_energy_only])
+    controller.events.extend([untargeted, guarded_effect])
+    controller.update_game_state(0)
+    summary, successes = receipts[-1]
+    assert not summary['failed_events']
+    assert successes == (guarded_effect, untargeted)
+    assert controller.game_state['environment_pressure'] == 10
+    assert all(actor.energy == graph.G.nodes[actor]['energy'] == 70 for actor in villagers.values())
+    assert controller.get_plan_execution_state(beta)['pending'] == ('event:weather',)
+    assert not controller.get_plan_execution_state(gamma)['pending']
+""")
+
+    def test_recurrence_skips_missed_slots_and_preserves_the_calendar_anchor(self):
+        self.run_timed_village("""
+    h = EventHandler(graph)
+    monthly = typed('January anchor', datetime(2024, 1, 31, 12),
+                    recurrence_pattern={'type': 'monthly', 'interval': 1},
+                    participants=[beta], effects=[energy(2)])
+    h.add_event(monthly)
+    feb = datetime(2024, 2, 29, 12)
+    mar = datetime(2024, 3, 31, 12)
+    assert monthly.get_next_occurrence(datetime(2024, 2, 1)) == feb
+    assert monthly.get_next_occurrence(feb) == mar
+    assert not h.process_events_with_receipts(feb - second)[1]
+    assert h.process_events_with_receipts(feb + second)[1] == (monthly,)
+    assert not h.process_events_with_receipts(feb + 2 * second)[1]
+    assert h.process_events_with_receipts(mar)[1] == (monthly,)
+    assert monthly.trigger_count == 2
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 74
+    leap = typed('leap anchor', feb, recurrence_pattern={'type': 'yearly', 'interval': 1})
+    assert leap.get_next_occurrence(feb) == datetime(2025, 2, 28, 12)
+    assert leap.get_next_occurrence(datetime(2027, 3, 1)) == datetime(2028, 2, 29, 12)
+    fortnightly = typed('weekly anchor', feb, recurrence_pattern={'type':'weekly', 'interval':2})
+    assert fortnightly.get_next_occurrence(feb) == feb + timedelta(weeks=2)
+    ended = typed('daily ending', feb,
+                  recurrence_pattern={'type':'daily', 'interval':1, 'end_date':feb + timedelta(days=1)})
+    assert ended.get_next_occurrence(feb) == feb + timedelta(days=1)
+    assert ended.get_next_occurrence(feb + timedelta(days=1)) is None
+""")
+
+    def test_priority_controls_real_effects_receipts_consequences_and_requests(self):
+        self.run_timed_village("""
+    lower = dict(name='lower add', event_type=' Weather ', importance=3, impact='-5',
+                 participants=[beta], effects=[energy(5)])
+    higher = typed('higher set', importance=8, impact=-9, participants=[beta],
+                   effects=[energy(40, 'set')])
+    tie1 = dict(name='same name', type='weather', importance=2, impact=-1)
+    tie2 = ReadOnlyWeather('same name', 'weather', 2, -1, None)
+    controller.events.extend([lower, tie1, tie2, higher])
+    with (
+        patch.object(controller, '_apply_event_consequences',
+                     wraps=controller._apply_event_consequences) as consequences,
+        patch.object(strategy, 'create_event_requests',
+                     wraps=strategy.create_event_requests) as requests,
+    ):
+        controller.update_game_state(0)
+    seen = receipts[-1][1]
+    assert all(a is b for a, b in zip(seen, (higher, lower, tie1, tie2), strict=True))
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 45
+    assert gamma.energy == emma.energy == 70
+    assert names(consequences.call_args.args[0]) == names(seen)
+    assert [names(call.args[0])[0] for call in requests.call_args_list] == names(seen)
+    assert controller.game_state['environment_pressure'] == 16
+    assert controller.get_plan_execution_state(beta)['pending']
+    assert not controller.get_plan_execution_state(gamma)['pending']
+    assert not history, 'plan execution bypassed cadence'
+    print({'priority': names(seen), 'energy': beta.energy,
+           'graph_energy': graph.G.nodes[beta]['energy'],
+           'pressure': controller.game_state['environment_pressure']})
+""")
+
+    def test_repeated_payload_reference_deduplicates_actor_and_venue_effects(self):
+        self.run_timed_village("""
+    venue, decoy = beta.location, gamma.location
+    graph.add_location_node(venue)
+    graph.add_location_node(decoy)
+    venue_before = (venue.threat_level, decoy.threat_level)
+    payload = dict(name='Venue hazard', type='weather', impact=-2,
+        participants=[beta.name, str(beta.uuid), beta, 'unknown actor'], location=venue,
+        effects=[energy(5), {'type': 'location_change', 'targets': ['location'],
+                             'attribute': 'threat_level', 'change_value': 2}])
+    controller.events.extend([payload, payload])
+    controller.update_game_state(0)
+    assert receipts[-1][1] == (payload,)
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 75
+    assert gamma.energy == emma.energy == 70
+    assert venue.threat_level == graph.G.nodes[venue]['threat_level'] == venue_before[0] + 2
+    assert decoy.threat_level == graph.G.nodes[decoy]['threat_level'] == venue_before[1]
+    controller.update_game_state(0)
+    assert not receipts[-1][1]
+    assert stats['events_processed'] == 1
+""")
+
+    def test_malformed_descriptor_is_preflighted_and_dispatch_failure_is_not_replayed(self):
+        self.run_timed_village("""
+    malformed = dict(name='Bad descriptor', type='weather',
+                     participants=[gamma], effects=[energy(9), {}])
+    metadata = dict(name='Bad metadata', type='weather', impact=float('nan'),
+                    participants=[gamma], effects=[energy(9)])
+    bad_interval = typed('Bad interval', now + hour, recurrence_pattern={'interval':0})
+    failing = typed('Runtime failure', participants=[beta], effects=[energy(3), energy(8)],
+                    cascading_events=[{'name':'must not spawn','delay':0}])
+    valid = typed('Valid peer', participants=[gamma], effects=[energy(2)])
+    controller.events.extend([failing, valid, malformed, metadata, bad_interval])
+    dispatch = handler.effect_dispatcher.apply_effect
+
+    def fail_after_a_write(effect, event):
+        if event.name == 'Runtime failure' and effect.change_value == 8:
+            return False
+        return dispatch(effect, event)
+
+    with patch.object(handler.effect_dispatcher, 'apply_effect', side_effect=fail_after_a_write):
+        controller.update_game_state(0)
+        summary, successes = receipts[-1]
+        assert set(summary['failed_events']) == {
+            'Bad descriptor', 'Bad metadata', 'Bad interval', 'Runtime failure'}
+        assert successes == (valid,) and not summary['cascading_events']
+        assert (beta.energy, gamma.energy, emma.energy) == (73, 72, 70)
+        assert failing.trigger_count == 0
+        now += second
+        controller.update_game_state(0)
+        assert not receipts[-1][1] and not receipts[-1][0]['failed_events']
+    assert (beta.energy, gamma.energy) == (73, 72)
+    assert stats['events_processed'] == 1
+""")
+
+    def test_cascade_children_share_one_clock_and_deliver_ordered_receipts(self):
+        self.run_timed_village("""
+    venue, decoy = beta.location, gamma.location
+    graph.add_location_node(venue)
+    graph.add_location_node(decoy)
+    root = typed('root', participants=[beta], location=venue, cascading_events=[
+        {'name': 'immediate', 'importance': 99, 'delay': 0, 'effects': [energy(5)]},
+        {'name': 'delayed', 'delay': 0.5, 'participants': [gamma], 'location': decoy,
+         'effects': [energy(4)]},
+        {'name': 'world only', 'delay': 0, 'participants': [], 'location': None},
+    ])
+    handler.add_event(root)
+    with patch.object(strategy, 'create_event_requests',
+                      wraps=strategy.create_event_requests) as requests:
+        controller.update_game_state(0)
+        first = receipts[-1][1]
+        assert names(first) == ['root', 'immediate', 'world only']
+        assert names([call.args[0][0] for call in requests.call_args_list]) == names(first)
+    assert first[1].location is venue and first[1].participants == [beta]
+    assert first[2].location is None and not first[2].participants
+    assert beta.energy == 75 and gamma.energy == 70
+    now += timedelta(minutes=30) - second
+    controller.update_game_state(0)
+    assert not receipts[-1][1] and gamma.energy == 70
+    now += second
+    controller.update_game_state(0)
+    delayed, = receipts[-1][1]
+    assert delayed.name == 'delayed' and delayed.location is decoy
+    assert delayed.participants == [gamma] and gamma.energy == 74
+    now += second
+    controller.update_game_state(0)
+    assert not receipts[-1][1]
+    assert stats['events_processed'] == 4
+    print({'first': names(first), 'delayed': delayed.name,
+           'due': delayed.date.isoformat(), 'targets': [beta.name, gamma.name],
+           'venue': [venue.name, decoy.name], 'energy': [beta.energy, gamma.energy]})
+""")
+
+    def test_cascade_caps_bound_fanout_queue_and_due_attempts(self):
+        self.run_timed_village("""
+    h = EventHandler(graph)
+    for i in range(9):
+        size = 9 if i == 0 else 8
+        children = [{'name': f'child-{i}-{j}', 'delay': 1}
+                    for j in range(size)]
+        h.add_event(typed(f'parent-{i}', cascading_events=children))
+    h.add_event(typed('nested parent', cascading_events=[
+        {'name': 'too deep', 'cascading_events': [{'name':'grandchild'}]}]))
+    import logging
+    with patch.object(logging, 'warning', wraps=logging.warning) as warnings:
+        summary, roots = h.process_events_with_receipts(now)
+    diagnostics = [call.args[0] % call.args[1:] for call in warnings.call_args_list]
+    assert any('cascade fan-out limit 8' in message for message in diagnostics)
+    assert any('cascade queue limit 64' in message for message in diagnostics)
+    assert any('Nested cascade definitions are not supported' in message for message in diagnostics)
+    assert len(roots) == 10 and not summary['cascading_events']
+    assert len(h.cascading_event_queue) == 64
+    scheduled = [child.name for _, child in h.cascading_event_queue]
+    assert 'child-0-8' not in scheduled and 'too deep' not in scheduled
+    assert not h.process_events_with_receipts(now + hour - second)[1]
+    batch1 = h.process_events_with_receipts(now + hour)[1]
+    assert len(batch1) == len(h.cascading_event_queue) == 32
+    batch2 = h.process_events_with_receipts(now + hour + second)[1]
+    assert len(batch2) == 32 and not h.cascading_event_queue
+    assert names(batch1 + batch2) == sorted(scheduled)
+    assert not h.process_events_with_receipts(now + hour + 2 * second)[1]
+""")
+
+    def test_legacy_cascade_drain_does_not_replay_a_child_in_live_receipts(self):
+        self.run_timed_village("""
+    h = EventHandler(graph)
+    parent = typed('legacy root', cascading_events=[
+        {'name': 'legacy delayed', 'delay': 0.5, 'participants': [beta], 'effects': [energy(2)]}])
+    h.add_event(parent)
+    assert h.process_events_with_receipts(now)[1] == (parent,)
+    due = now + timedelta(minutes=30)
+    assert not h.process_cascading_queue(due - second)
+    assert h.process_cascading_queue(due) == ['legacy delayed']
+    assert not h.process_events_with_receipts(due + second)[1]
+    assert not h.process_cascading_queue(due + second)
+    assert beta.energy == graph.G.nodes[beta]['energy'] == 72
 """)

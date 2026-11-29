@@ -107,6 +107,27 @@ def _resolve_action_entity(manager, identifier, node_type=None):
     return entity, node
 
 
+def resolve_registered_actor(manager, identifier):
+    """Resolve a live Character by identity, UUID, name or a unique casefold alias."""
+    from world_state import UnknownNodeError
+
+    try:
+        actor, _ = _resolve_action_entity(manager, identifier, "character")
+    except UnknownNodeError:
+        if not isinstance(identifier, str):
+            raise
+        matches = [
+            actor for actor in manager.characters.values()
+            if actor.name.strip().casefold() == identifier.strip().casefold()
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Unknown or ambiguous actor: {identifier!r}")
+        actor, _ = _resolve_action_entity(manager, matches[0], "character")
+    if hasattr(identifier, "uuid") and actor is not identifier:
+        raise ValueError("Actor object has been replaced")
+    return actor
+
+
 def _read_effect_value(target, node, manager, attribute, *, default=0):
     if node is not None and attribute in manager.G.nodes[node]:
         return manager.G.nodes[node][attribute]
@@ -192,12 +213,12 @@ def _validate_numeric_change(attribute, current, value):
     return value
 
 
-def apply_attribute_change(target, graph_manager, attribute, calculate):
+def apply_attribute_change(target, graph_manager, attribute, calculate, *, node_type="character"):
     """Apply a state change, validating numeric fields in native units."""
     if graph_manager is None and getattr(type(target), '_mutate_scalar', None) is not None:
         raise ValueError('Native Character updates require a GraphManager')
     attribute = _canonical_attribute(attribute)
-    target, node = _resolve_action_entity(graph_manager, target, "character")
+    target, node = _resolve_action_entity(graph_manager, target, node_type)
     has_current_value = _read_effect_value(
         target, node, graph_manager, attribute, default=_MISSING) is not _MISSING
 

@@ -11,7 +11,7 @@ import math
 
 from effect_schema import EffectV2, EffectType, OperatorType
 from character_attribute_mapper import AttributeMapper
-from actions import apply_attribute_change, clamp_need_value, _validate_numeric_change
+from actions import apply_attribute_change, clamp_need_value, _resolve_action_entity, _validate_numeric_change
 
 
 class EffectDispatcher:
@@ -82,7 +82,21 @@ class EffectDispatcher:
         except Exception as e:
             logging.error(f"Error applying effect {effect.attribute}: {e}")
             return False
-    
+
+    def is_inapplicable_event_effect(self, effect: EffectV2, event: Any) -> bool:
+        """Recognize an intentional no-op without masking a failed write."""
+        if effect.type == EffectType.WORLD_STATE_CHANGE:
+            return False
+        entities = []
+        for target in effect.targets:
+            matches = self._resolve_targets(target, event, None)
+            if not matches and target not in ("participants", "location"):
+                return False  # A missing explicit target is a dispatch failure.
+            entities.extend(matches)
+        if effect.type == EffectType.RELATIONSHIP_CHANGE:
+            return len({id(entity) for entity in entities}) < 2
+        return not any(effect.should_apply(entity) for entity in entities)
+
     def _apply_attribute_change(
         self,
         effect: EffectV2,
@@ -193,7 +207,8 @@ class EffectDispatcher:
                         location,
                         effect.attribute,
                         effect.change_value,
-                        effect.operator
+                        effect.operator,
+                        node_type="location",
                     ):
                         applied_count += 1
             else:
@@ -205,7 +220,8 @@ class EffectDispatcher:
                             location,
                             effect.attribute,
                             effect.change_value,
-                            effect.operator
+                            effect.operator,
+                            node_type="location",
                         ):
                             applied_count += 1
         
@@ -291,7 +307,9 @@ class EffectDispatcher:
         entity: Any,
         attribute: str,
         change_value: Any,
-        operator: OperatorType
+        operator: OperatorType,
+        *,
+        node_type: str = "character",
     ) -> bool:
         """
         Modify an attribute on an entity using the specified operator.
@@ -335,7 +353,15 @@ class EffectDispatcher:
             manager = self.graph_manager
             if manager is None and native_character:
                 manager = entity.graph_manager
-            if manager is not None and native_character:
+            registered_location = (
+                node_type == "location" and manager is not None
+                and callable(getattr(type(manager), "resolve_node", None))
+            )
+            if registered_location:
+                resolved, _ = _resolve_action_entity(manager, entity, "location")
+                if hasattr(entity, "uuid") and resolved is not entity:
+                    raise ValueError("Event venue has been replaced")
+            if manager is not None and (native_character or registered_location):
                 def calculate(current):
                     if operator == OperatorType.ADD:
                         result = current + change_value
@@ -366,7 +392,7 @@ class EffectDispatcher:
                         result = min(max_val, result)
                     return clamp_need_value(actual_attr, result)
 
-                success = apply_attribute_change(entity, manager, actual_attr, calculate)
+                success = apply_attribute_change(entity, manager, actual_attr, calculate, node_type=node_type)
                 if success is None:
                     # calculate returned None (e.g., write returned None); treat as not applied
                     return False

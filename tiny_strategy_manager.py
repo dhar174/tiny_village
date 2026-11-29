@@ -26,7 +26,7 @@ from tiny_utility_functions import (
     normalize_job_name,
     Goal,
 )  # evaluate_utility seems to be for plans
-from actions import Action, State, Condition, _resolve_action_entity
+from actions import Action, State, Condition, _resolve_action_entity, resolve_registered_actor
 import logging
 import time
 import random
@@ -1231,19 +1231,7 @@ class StrategyManager:
     # --- Other methods from the original file (potentially needing updates) ---
     def resolve_actor(self, identifier):
         """Resolve UUID/exact name first; accept a casefold alias only if unique."""
-        try:
-            actor, _ = _resolve_action_entity(self.graph_manager, identifier, 'character')
-        except (KeyError, ValueError):
-            if not isinstance(identifier, str):
-                raise
-            matches = [actor for actor in self.graph_manager.characters.values()
-                       if actor.name.strip().casefold() == identifier.strip().casefold()]
-            if len(matches) != 1:
-                raise ValueError(f'Unknown or ambiguous actor: {identifier!r}')
-            actor = matches[0]
-        if hasattr(identifier, 'uuid') and actor is not identifier:
-            raise ValueError('Actor object has been replaced')
-        return actor
+        return resolve_registered_actor(self.graph_manager, identifier)
 
     def create_daily_request(self, character):
         actor = self.resolve_actor(character)
