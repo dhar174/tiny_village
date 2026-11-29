@@ -106,14 +106,18 @@ for failed in [(goal_op,), (needs_op,), (goal_op, needs_op)]:
     )) as goals, patch.object(NeedsPriorities, needs_op, autospec=True, side_effect=(
         causes[needs_op] if needs_op in failed else calculate
     )) as needs, case.assertLogs("tiny_prompt_builder", level="WARNING") as capture:
-        with case.assertRaises(Exception) as raised:
+        try:
             manager.gather_goal_context()
+        except prompts.GoalContextError as error:
+            assert isinstance(error.failures, tuple)
+            assert tuple(failure.operation for failure in error.failures) == failed
+            assert all(failure.cause is causes[failure.operation] for failure in error.failures)
+            stack = traceback.format_exc()
+            assert "in gather_goal_context" in stack, "redaction check must inspect the actual traceback"
+            rendered = [str(error), repr(error), repr(error.failures), stack]
+        else:
+            raise AssertionError("failed context was returned as usable")
 
-    error = raised.exception
-    assert isinstance(error, prompts.GoalContextError), type(error)
-    assert isinstance(error.failures, tuple)
-    assert tuple(failure.operation for failure in error.failures) == failed
-    assert all(failure.cause is causes[failure.operation] for failure in error.failures)
     goals.assert_called_once_with()
     needs.assert_called_once()
     assert [r.getMessage() for r in capture.records] == [
@@ -122,7 +126,6 @@ for failed in [(goal_op,), (needs_op,), (goal_op, needs_op)]:
     ]
     assert all(r.levelno == logging.WARNING and r.exc_info is None and r.stack_info is None
                for r in capture.records)
-    rendered = [str(error), repr(error), repr(error.failures), *traceback.format_exception(error)]
     assert all(secret not in text for text in rendered + capture.output)
 
 with case.assertNoLogs("tiny_prompt_builder", level="WARNING"):
@@ -186,6 +189,42 @@ provider.input_to_model.assert_called_once()
 prompt, = provider.input_to_model.call_args.args[0]
 assert f"2. {choices[1].name} (Utility:" in prompt
 interpret.assert_called_once_with(response, character, choices)
+''')
+
+    def test_malformed_goal_or_need_values_stop_before_memories_or_model(self):
+        self.run_llm_world('''
+goal = character.evaluate_goals()[0][1]
+builder = PromptBuilder(character, graph_manager=graph)
+for target, method, value, operation, cause_type in [
+    (character, "evaluate_goals", [(1.0, None)], "evaluate_goals", AttributeError),
+    (character, "evaluate_goals", [(1.0,)], "evaluate_goals", TypeError),
+    (character, "evaluate_goals", [(float("inf"), goal)], "evaluate_goals", ValueError),
+    (NeedsPriorities, "calculate_wealth_priority", None, "calculate_needs_priorities", TypeError),
+    (NeedsPriorities, "calculate_wealth_priority", float("nan"), "calculate_needs_priorities", ValueError),
+    (NeedsPriorities, "calculate_needs_priorities", {None: 1.0}, "calculate_needs_priorities", TypeError),
+]:
+    with (
+        patch.object(target, method, return_value=value),
+        patch.object(ContextManager, "gather_memory_context", autospec=True, return_value=[]) as memories,
+        patch.object(strategy, "get_daily_actions", wraps=strategy.get_daily_actions) as rank,
+        case.assertLogs("tiny_prompt_builder", level="WARNING") as capture,
+    ):
+        for build, labels in [
+            (builder.generate_decision_prompt, ["1. Rest"]),
+            (builder.generate_daily_routine_prompt, ["Rest"]),
+        ]:
+            with case.assertRaises(prompts.GoalContextError) as raised:
+                build("morning", "clear", labels)
+            failure, = raised.exception.failures
+            assert failure.operation == operation and isinstance(failure.cause, cause_type)
+        selected = strategy.decide_action_with_llm(character, potential_actions=choices)
+    assert len(selected) == 1 and selected[0] is choices[0]
+    memories.assert_not_called()
+    rank.assert_not_called()
+    provider.input_to_model.assert_not_called()
+    interpret.assert_not_called()
+    expected = f"prompt_goal_context_failed operation={operation} exception_type={cause_type.__name__}"
+    assert [record.getMessage() for record in capture.records] == [expected] * 3
 ''')
 
     def test_context_failure_skips_the_model_and_reuses_the_supplied_first_action(self):

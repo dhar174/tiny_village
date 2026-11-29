@@ -15,7 +15,10 @@ from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple, Any
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from inspect import getattr_static
+from math import isfinite
+from numbers import Real
 
 import tiny_characters as tc
 
@@ -37,6 +40,13 @@ class GoalContextError(RuntimeError):
         self.failures = tuple(failures)
         operations = ", ".join(failure.operation for failure in self.failures)
         super().__init__(f"Goal context unavailable ({operations})")
+
+
+def _require_finite_prompt_score(score):
+    if not isinstance(score, (Real, Decimal)):
+        raise TypeError("Prompt priority scores must be numeric")
+    if not isfinite(score):
+        raise ValueError("Prompt priority scores must be finite")
 
 
 class ContextManager:
@@ -168,7 +178,15 @@ class ContextManager:
                 goals = evaluate_goals()
                 if not isinstance(goals, Sequence) or isinstance(goals, (str, bytes, bytearray)):
                     raise TypeError("evaluate_goals must return a non-text sequence")
-                context['active_goals'] = goals[:3]
+                active_goals = goals[:3]
+                for entry in active_goals:
+                    if not isinstance(entry, Sequence) or len(entry) != 2:
+                        raise TypeError("An active goal must be a (score, goal) pair")
+                    score, goal = entry
+                    _require_finite_prompt_score(score)
+                    # Read the fields the prompt renderer requires, preserving lookup failures.
+                    _ = goal.name, goal.description
+                context['active_goals'] = active_goals
         except Exception as cause:
             failures.append(GoalContextFailure("evaluate_goals", cause))
 
@@ -176,6 +194,10 @@ class ContextManager:
             needs = NeedsPriorities().calculate_needs_priorities(self.character)
             if not isinstance(needs, Mapping):
                 raise TypeError("calculate_needs_priorities must return a mapping")
+            for name, score in needs.items():
+                if not isinstance(name, str):
+                    raise TypeError("Need priority names must be strings")
+                _require_finite_prompt_score(score)
             context['needs_priorities'] = needs
         except Exception as cause:
             failures.append(GoalContextFailure("calculate_needs_priorities", cause))

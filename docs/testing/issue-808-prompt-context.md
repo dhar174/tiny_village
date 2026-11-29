@@ -7,9 +7,12 @@
   `goal_priorities` placeholder, and the `needs_priorities` mapping. A valid
   empty result is usable context. A legacy actor without an evaluator still
   gets an empty goal list and a needs calculation.
-- If either calculation raises or returns an invalid container, the manager
-  raises `GoalContextError`. It attempts both operations once per context
-  assembly and does not return partial context. The error's `failures` tuple
+- If either calculation raises or returns data the prompt cannot use, the
+  manager raises `GoalContextError`. The top three goal entries must be
+  score/goal pairs with readable names and descriptions. Need priorities
+  must have string names. Both calculations must provide finite numeric
+  scores. The manager attempts both operations once per context assembly
+  and does not return partial context. The error's `failures` tuple
   holds `GoalContextFailure` records in operation order. Each record exposes
   the original exception as `.cause` for deliberate in-process inspection.
   The default error, record representation and
@@ -20,9 +23,10 @@
   memories. `StrategyManager.decide_action_with_llm()` catches it at prompt
   construction and returns the first already-ranked candidate without
   reranking, retrying the calculation, calling the model, or interpreting a
-  response. With no candidates, strategy returns an empty list before
-  building a prompt. A selected fallback still executes through the
-  controller's normal accounting. The `llm` history source identifies the
+  response. On the available LLM route, no candidates means an empty result
+  before prompt construction. Lazy provider initialization and the
+  unavailable or disabled path are unchanged. The controller accounts for
+  the selected fallback as usual. The `llm` history source identifies the
   route and does not certify that inference occurred.
 
 The unused wealth getter was removed from needs calculation to unblock the
@@ -52,7 +56,9 @@ python -B scripts/run_ci_checks.py --profile visual --artifacts .test-artifacts/
 
 The core suite uses a registered, basic-memory Character to verify successful
 goals and all 17 needs priorities, normal empty context, ordered failure
-causes and redacted diagnostics. It verifies that the advertised action
+causes and redacted diagnostics and traceback. It verifies that malformed
+goal entries and unusable needs scores stop before memory lookup and use
+the same fallback. It verifies that the advertised action
 matches the real interpreter's selection with a stubbed model response.
 Fault injection verifies no inference or interpretation and one fallback
 action accounted for on the live controller tick. These are offline
