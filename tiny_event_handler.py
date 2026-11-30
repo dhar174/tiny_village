@@ -532,13 +532,13 @@ class EventHandler:
         return results
 
     def process_events_with_receipts(
-        self, current_time: Optional[datetime] = None
+        self, current_time: Optional[datetime] = None, *, verify_world=None,
     ) -> tuple[Dict[str, Any], tuple[Any, ...]]:
         """Return the legacy summary and original successful events in effect order."""
         now = _event_datetime(self._now() if current_time is None else current_time)
-        return self._dispatch_due(now, include_roots=True)
+        return self._dispatch_due(now, include_roots=True, verify_world=verify_world)
 
-    def _dispatch_due(self, now, *, include_roots):
+    def _dispatch_due(self, now, *, include_roots, verify_world=None):
         results = {
             "processed_events": [],
             "failed_events": [],
@@ -572,6 +572,8 @@ class EventHandler:
             event_name = self._event_name(event)
             occurrence_id = f'{ready.sequence}:{(ready.slot or now).isoformat()}'
             try:
+                if verify_world is not None:
+                    verify_world()
                 if ready.problem is not None:
                     self._consume(ready, invalid=True)
                     raise ValueError(ready.problem)
@@ -584,12 +586,16 @@ class EventHandler:
                         applied = self.effect_dispatcher.apply_effect(
                             effect, ready.context, require_complete=True,
                         )
+                    if verify_world is not None:
+                        verify_world()
                     if not applied:
                         raise ValueError(f"Effect {effect.attribute!r} did not apply") from (
                             captured[0] if captured else None
                         )
                 if isinstance(event, Event):
                     self._update_event_relationships(event, ready.context)
+                    if verify_world is not None:
+                        verify_world()
                     event.is_active = True
                     event.last_triggered = now
                     event.trigger_count += 1

@@ -1831,6 +1831,7 @@ class GameplayController:
         self._init_ui_system()
         self._runtime_graph = self.graph_manager
         self._runtime_world_graph = self.graph_manager.G
+        self._runtime_strategy = self.strategy_manager
         self._runtime_handler = self.event_handler
         self._runtime_resolver = self.action_resolver
         self._runtime_actors = {character.uuid: character for character in self.characters.values()}
@@ -3470,48 +3471,60 @@ class GameplayController:
                 except OSError:
                     logger.warning('Could not remove temporary recovery report')
 
-    def _validate_live_world(self, *, actors=False):
-        """Never rebind, rebuild, or discard scheduler state to mask a broken binding."""
+    def _assert_live_world(self, *, actors=False):
+        """Check ownership without clearing queues or choosing a replacement."""
         if self._runtime_halted():
-            return False
+            raise WorldIntegrityError('The simulation is halted')
         graph = getattr(self, '_runtime_graph', None)
         if graph is None:  # Legacy standalone adapters are not initialized sessions.
-            return True
+            return
+        if (self.graph_manager is not graph or graph.G is not self._runtime_world_graph
+                or graph.world_state.graph is not graph.G):
+            raise WorldIntegrityError('Authoritative graph binding changed')
+        if (self.strategy_manager is not self._runtime_strategy
+                or self.strategy_manager.graph_manager is not graph
+                or self.strategy_manager.goap_planner.graph_manager is not graph):
+            raise WorldIntegrityError('Strategy or GOAP planner binding changed')
+        generator = getattr(self.action_system, 'action_generator', None)
+        if (getattr(generator, 'graph_manager', None) is not graph
+                or self.action_resolver is not self._runtime_resolver
+                or self.action_resolver.graph_manager is not graph
+                or self.action_resolver.action_system is not self.action_system):
+            raise WorldIntegrityError('Action system or resolver binding changed')
+        if self.event_handler is not None:
+            if (self.event_handler is not self._runtime_handler
+                    or self.event_handler.graph_manager is not graph
+                    or self.event_handler.effect_dispatcher.graph_manager is not graph):
+                raise WorldIntegrityError('Event handler binding changed')
+        elif not self._legacy_handlerless_events:
+            raise WorldIntegrityError('Live event handler is unavailable')
+        if (self.gametime_manager is not self._runtime_time_manager
+                or (not self.headless and self.map_controller is not self._runtime_map)):
+            raise WorldIntegrityError('A required live simulation service binding changed')
+        if self.characters is None:
+            raise WorldIntegrityError('Live Character registry is unavailable')
+        if actors:
+            present = {}
+            for character in self.characters.values():
+                identity = character.uuid
+                if present.setdefault(identity, character) is not character:
+                    raise WorldIntegrityError('Conflicting registered Character identities')
+                try:
+                    registered = resolve_registered_actor(graph, identity)
+                except (KeyError, ValueError, TypeError, AttributeError) as error:
+                    raise WorldIntegrityError('Registered Character no longer resolves') from error
+                if (self._runtime_actors.get(identity, character) is not character
+                        or character.graph_manager is not graph or registered is not character):
+                    raise WorldIntegrityError('Registered Character binding changed')
+            if (self._runtime_actors.keys() | self._plan_records.keys()) - present.keys():
+                raise WorldIntegrityError('A registered Character was lost from the live registry')
+            self._runtime_actors.update(present)
+
+    def _validate_live_world(self, *, actors=False):
+        if self._runtime_halted():
+            return False
         try:
-            if self.graph_manager is not graph or graph.G is not self._runtime_world_graph:
-                raise WorldIntegrityError('Authoritative graph binding changed')
-            for name in ('strategy_manager', 'action_resolver'):
-                if getattr(getattr(self, name), 'graph_manager', None) is not graph:
-                    raise WorldIntegrityError(f'{name} is not bound to the authoritative graph')
-            generator = getattr(self.action_system, 'action_generator', None)
-            if (getattr(generator, 'graph_manager', None) is not graph
-                    or self.action_resolver.action_system is not self.action_system
-                    or self.action_resolver is not self._runtime_resolver):
-                raise WorldIntegrityError('Action system or resolver binding changed')
-            if getattr(getattr(self.strategy_manager, 'goap_planner', None), 'graph_manager', None) is not graph:
-                raise WorldIntegrityError('GOAP planner is not bound to the authoritative graph')
-            if self.event_handler is not None:
-                if (self.event_handler is not self._runtime_handler
-                        or self.event_handler.graph_manager is not graph
-                        or self.event_handler.effect_dispatcher.graph_manager is not graph):
-                    raise WorldIntegrityError('Event handler is not bound to the authoritative graph')
-            elif not self._legacy_handlerless_events:
-                raise WorldIntegrityError('Live event handler is unavailable')
-            if (self.gametime_manager is not self._runtime_time_manager
-                    or (not self.headless and self.map_controller is not self._runtime_map)):
-                raise WorldIntegrityError('A required live simulation service binding changed')
-            if self.characters is None:
-                raise WorldIntegrityError('Live Character registry is unavailable')
-            if actors:
-                present = {character.uuid: character for character in self.characters.values()}
-                if (self._runtime_actors.keys() | self._plan_records.keys()) - present.keys():
-                    raise WorldIntegrityError('A registered Character was lost from the live registry')
-                for identity, character in present.items():
-                    if (self._runtime_actors.get(identity, character) is not character
-                            or character.graph_manager is not graph
-                            or resolve_registered_actor(graph, character.uuid) is not character):
-                        raise WorldIntegrityError('Registered Character binding changed')
-                self._runtime_actors.update(present)
+            self._assert_live_world(actors=actors)
         except Exception as error:
             reason = str(error) if isinstance(error, WorldIntegrityError) else 'Cannot verify the live world'
             self._halt_runtime('bindings', reason, cause=error)
@@ -3560,7 +3573,7 @@ class GameplayController:
             self._process_events_and_drive_strategy(update_errors)
         except WorldIntegrityError as error:
             self._halt_runtime('events', str(error), cause=error)
-        if not self._validate_live_world():
+        if not self._validate_live_world(actors=True):
             return
 
         # Update the map controller (handles character movement and pathfinding)
@@ -3569,6 +3582,8 @@ class GameplayController:
                 self.map_controller.update(dt)
             except Exception as e:
                 self._halt_runtime('map_update', 'Map movement update failed', cause=e)
+                return
+            if not self._validate_live_world(actors=True):
                 return
 
         # Update character AI and decision making
@@ -3586,7 +3601,7 @@ class GameplayController:
                 self._record_runtime_fault('actor_update', 'actor', 'Character update failed',
                                            cause=error, actor_id=str(character.uuid))
                 update_errors.append("Character update failed")
-            if not self._validate_live_world():
+            if not self._validate_live_world(actors=True):
                 return
 
         # Update time manager
@@ -3776,6 +3791,8 @@ class GameplayController:
         self._execution_bindings = None
 
     def _sync_execution_bindings(self):
+        if getattr(self, '_runtime_graph', None) is not None or self._runtime_halted():
+            return  # Live mismatches are evidence, not permission to prune records.
         bindings = (self.graph_manager, self.strategy_manager)
         if self._execution_bindings is not None and any(
                 old is not new for old, new in zip(self._execution_bindings, bindings)):
@@ -3792,6 +3809,8 @@ class GameplayController:
                 del self._plan_records[identity]
 
     def _actor_execution_record(self, identifier):
+        if not self._validate_live_world(actors=True):
+            raise WorldIntegrityError('The scheduler is not accepting work')
         self._sync_execution_bindings()
         if self.strategy_manager.graph_manager is not self.graph_manager:
             raise ValueError('Strategy and controller refer to different worlds')
@@ -3841,7 +3860,7 @@ class GameplayController:
         return True
 
     def queue_plan_request(self, request, *, event_origin: EventOrigin | None = None) -> bool:
-        if self._runtime_halted():
+        if not self._validate_live_world(actors=True):
             return False
         if not isinstance(request, PlanRequest):
             raise TypeError('Expected a goal-bearing PlanRequest')
@@ -3852,7 +3871,7 @@ class GameplayController:
         return accepted
 
     def _stage_action_sequence(self, character, actions):
-        if self._runtime_halted():
+        if not self._validate_live_world(actors=True):
             return False
         record = self._actor_execution_record(character)
         resolved = []
@@ -3868,7 +3887,7 @@ class GameplayController:
 
     def get_plan_execution_state(self, character):
         """Return inspection metadata; never expose mutable scheduler containers."""
-        if self._runtime_halted():
+        if not self._validate_live_world(actors=True):
             identity = str(getattr(character, 'uuid', character))
             record = next((record for key, record in self._plan_records.items()
                            if str(key) == identity), None)
@@ -4109,7 +4128,7 @@ class GameplayController:
 
     def _execute_single_action(self, character, action_data) -> bool:
         """Resolve and execute one action through the controller pipeline."""
-        if self._runtime_halted():
+        if not self._validate_live_world(actors=True):
             return False
         try:
             action = (self.action_resolver.resolve_action(action_data, character)
@@ -4125,7 +4144,7 @@ class GameplayController:
     def _run_selected_action(self, action, character=None, *, feedback=False, verify_result=None,
                              context: ActionAttemptContext | None = None, modeled_effects=()) -> bool:
         """Invoke exactly once, verify the result, and settle the selected attempt."""
-        if not self._validate_live_world():
+        if not self._validate_live_world(actors=True):
             return False
         context = context if context is not None else ActionAttemptContext('immediate')
         if character is None:
@@ -4215,13 +4234,16 @@ class GameplayController:
         observations = pair_observations(fields, before, after)
         conflict = str(cause) if isinstance(cause, WorldIntegrityError) else None
         self._last_runtime_action_fault = None
-        registered_actor = getattr(type(character), '_mutate_scalar', None) is not None
-        if invoked and getattr(self, '_runtime_graph', None) is not None and registered_actor:
-            # Optional telemetry cannot override an independently verified outcome.
-            required = {effect.attribute for effect in modeled_effects} if verification != 'passed' else ()
-            conflict = conflict or observation_conflict(observations, required=required)
-            if self.graph_manager is not self._runtime_graph or self.graph_manager.G is not self._runtime_world_graph:
-                conflict = conflict or 'Authoritative graph changed during action execution'
+        if invoked and getattr(self, '_runtime_graph', None) is not None:
+            if getattr(type(character), '_mutate_scalar', None) is not None:
+                # Optional telemetry cannot override an independently verified outcome.
+                required = {effect.attribute for effect in modeled_effects} if verification != 'passed' else ()
+                conflict = conflict or observation_conflict(observations, required=required)
+            try:
+                self._assert_live_world(actors=True)
+            except Exception as error:
+                conflict = conflict or 'Live bindings changed during action execution'
+                cause = cause or error
         if conflict:
             if success:
                 failure_kind, verification, diagnostic = 'verification_mismatch', 'mismatch', conflict
@@ -4276,8 +4298,9 @@ class GameplayController:
         if feedback:
             self._record_action_result(outcome, 'feedback', self.provide_action_feedback,
                                        outcome['action_name'], success, outcome['character_name'])
-        if self.action_resolver:
-            self._record_action_result(outcome, 'history', self.action_resolver.track_action_execution,
+        resolver = getattr(self, '_runtime_resolver', None) or self.action_resolver
+        if resolver:
+            self._record_action_result(outcome, 'history', resolver.track_action_execution,
                                        action, character, success, outcome=outcome)
 
     def _increment_action_counter(self, counter):
@@ -4348,6 +4371,8 @@ class GameplayController:
 
     def process_character_turn(self, character) -> bool:
         """Compatibility entry point: observe/stage; never bypass simulation cadence."""
+        if not self._validate_live_world(actors=True):
+            return False
         self._actor_execution_record(character)
         return True
 
@@ -4578,7 +4603,11 @@ class GameplayController:
                             self.event_handler.add_event(event)
                         else:
                             remaining_events.append(event)
+                    except WorldIntegrityError:
+                        raise
                     except Exception as e:
+                        if getattr(self, '_runtime_graph', None) is not None:
+                            raise WorldIntegrityError('Event forwarding did not reach a safe boundary') from e
                         logger.warning(
                             f"Failed to forward event {getattr(event, 'name', str(event))} to handler: {e}"
                         )
@@ -4586,7 +4615,12 @@ class GameplayController:
                         remaining_events.append(event)
                 self.events = remaining_events
 
-            event_results, successful = self.event_handler.process_events_with_receipts()
+            if getattr(self, '_runtime_graph', None) is not None:
+                event_results, successful = self.event_handler.process_events_with_receipts(
+                    verify_world=self._assert_event_world,
+                )
+            else:
+                event_results, successful = self.event_handler.process_events_with_receipts()
             for event_id, name, error in getattr(self.event_handler, 'last_dispatch_failures', ()):
                 self._record_runtime_fault('events', 'event', 'Event occurrence rejected',
                                            cause=error, event_id=event_id, event_name=name)
@@ -4612,6 +4646,14 @@ class GameplayController:
             else:
                 update_errors.append(f"Event-driven strategy system failure: {error}")
 
+    def _assert_event_world(self):
+        try:
+            self._assert_live_world(actors=True)
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            raise WorldIntegrityError('Cannot verify the world during event dispatch') from error
+
     def _stage_event_requests(self, events, update_errors, *, route: str = 'handler_receipt'):
         """Admit explicit actors only, without letting one bad reference stop the rest."""
         if self.strategy_manager is None:
@@ -4630,6 +4672,8 @@ class GameplayController:
                 requests = self.strategy_manager.create_event_requests(
                     [event], on_invalid_subject=reject_actor,
                 )
+            except WorldIntegrityError:
+                raise
             except Exception as error:
                 logger.warning("Could not build strategy for event %r: %s", name, error)
                 update_errors.append("Strategy request failed")
@@ -4706,7 +4750,11 @@ class GameplayController:
                     impact_value = abs(impact) if use_abs_impact else impact
                     self.game_state[state_key] = self.game_state.get(state_key, default_value) + impact_value
 
+        except WorldIntegrityError:
+            raise
         except Exception as e:
+            if getattr(self, '_runtime_graph', None) is not None:
+                raise WorldIntegrityError('Event consequences did not reach a safe boundary') from e
             logger.warning(f"Error applying event consequences: {e}")
             update_errors.append("Event consequence application failed")
 

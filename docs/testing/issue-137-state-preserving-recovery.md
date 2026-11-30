@@ -13,7 +13,9 @@ records recovery.
 
 After construction, the controller guards its authoritative graph, event
 handler, action resolver, and registered actors. It does not substitute a
-manager or fresh villagers during play. The explicit legacy handlerless
+manager or fresh villagers during play. Admission and dispatch check the
+original strategy, registered actors, and the identity of both graph
+references used for reads and writes. The explicit legacy handlerless
 adapter is distinct from loss of the live handler. A configured empty world
 is not a fault. Native scalar writes verify both completion and restoration.
 A failed restoration survives bool-returning action and effect APIs as a

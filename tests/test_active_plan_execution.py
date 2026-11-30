@@ -257,7 +257,7 @@ except (ValueError,KeyError): pass
 else: raise AssertionError('bad explicit actor broadcast')
 ''')
 
-    def test_load_and_manager_replacement_clear_scheduling(self):
+    def test_explicit_load_clears_scheduling_but_live_strategy_swap_halts(self):
         self.run_world('''
 import tempfile, pathlib
 request = strategy.create_daily_request(character)
@@ -271,9 +271,11 @@ with tempfile.TemporaryDirectory() as directory:
 assert controller.get_plan_execution_state(character)['phase'] == 'IDLE'
 controller.update_game_state(.5)
 assert controller.game_statistics['actions_executed'] == 0
+retained = controller.get_plan_execution_state(character)
 controller.strategy_manager = type(strategy)(graph_manager=graph,use_llm=False)
 controller.update_game_state(.5)
-assert controller.get_plan_execution_state(character)['accumulator'] == .5
+assert controller.get_recovery_status()['state'] == 'halted'
+assert controller.get_plan_execution_state(character) == retained
 ''')
 
     def test_legacy_replan_returns_bool_and_executes_complete_replacement(self):

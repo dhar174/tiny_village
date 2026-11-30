@@ -165,6 +165,90 @@ assert controller.game_statistics["errors_recovered"] == 0
 assert controller.get_recovery_status()["state"] == "trusted"
 ''')
 
+    def test_same_graph_strategy_swap_cannot_clear_queued_requests(self):
+        self.run_world('''
+gain(actor)
+old_strategy = controller.strategy_manager
+retained = controller.get_plan_execution_state(actor)
+request = old_strategy.create_daily_request(actor)
+controller.strategy_manager = type(old_strategy)(graph_manager=graph, use_llm=False)
+assert not controller.process_character_turn(actor)
+assert not controller.queue_plan_request(request)
+controller.update_game_state(1)
+assert controller._planning_time == 0
+assert controller.get_plan_execution_state(actor) == retained
+assert controller.get_recovery_status()["state"] == "halted"
+''')
+
+    def test_removed_next_actor_cannot_update_or_lose_its_request(self):
+        self.run_world('''
+other = second_actor()
+gain(actor)
+gain(other)
+real_invoke = controller._invoke_action_execute
+def lose_actor(action, subject):
+    result = real_invoke(action, subject)
+    if subject is actor:
+        graph.world_state.remove_node(other)
+    return result
+with (
+    patch.object(controller, '_invoke_action_execute', side_effect=lose_actor) as invoke,
+    patch.object(controller, '_update_character', wraps=controller._update_character) as update,
+):
+    controller.update_game_state(1)
+    assert invoke.call_count == update.call_count == 1
+    assert update.call_args.args[0] is actor
+assert controller.get_plan_execution_state(other)["pending"] == ("explicit",)
+assert controller.get_recovery_status()["state"] == "halted"
+''')
+
+    def test_split_read_and_write_graphs_prevent_admission_and_execution(self):
+        self.run_world('''
+from runtime_recovery import WorldIntegrityError
+gain(actor)
+request = controller.strategy_manager.create_daily_request(actor)
+graph.world_state.graph = graph.G.copy()
+assert graph.world_state.graph is not graph.G
+assert not controller.queue_plan_request(request)
+with patch.object(controller, '_invoke_action_execute') as invoke:
+    controller.update_game_state(1)
+    invoke.assert_not_called()
+assert controller._planning_time == 0
+assert controller.get_plan_execution_state(actor)["pending"] == ("explicit",)
+try:
+    apply_attribute_change(actor, graph, 'energy', lambda energy: energy + 2)
+except WorldIntegrityError:
+    pass
+else:
+    raise AssertionError("Scalar writer accepted a split authoritative graph")
+assert actor.energy == graph.G.nodes[actor]['energy'] == graph.world_state.graph.nodes[actor]['energy'] == 20
+''')
+
+    def test_event_callback_binding_change_stops_before_the_next_occurrence(self):
+        self.run_world('''
+handler = controller.event_handler
+def occurrence(name, importance):
+    return {"name": name, "type": "custom", "importance": importance,
+            "participants": [actor], "effects": [{"type": "attribute_change",
+                "targets": ["participants"], "attribute": "energy", "change_value": 1, "operator": "add"}]}
+first, later = occurrence("Break authority", 9), occurrence("Still queued", 6)
+handler.add_event(first)
+handler.add_event(later)
+apply = handler.effect_dispatcher.apply_effect
+def split_after_effect(*args, **kwargs):
+    result = apply(*args, **kwargs)
+    graph.world_state.graph = graph.G.copy()
+    return result
+with patch.object(handler.effect_dispatcher, "apply_effect", side_effect=split_after_effect) as apply_spy:
+    controller.update_game_state(1)
+    apply_spy.assert_called_once()
+assert [event for event in handler.events if isinstance(event, dict)] == [later]
+assert actor.energy == graph.G.nodes[actor]['energy'] == 21
+fault = controller.get_recovery_status()["fatal"]
+assert fault["phase"] == "events" and fault["event_name"] == first["name"]
+assert not controller.action_resolver.execution_history
+''')
+
     def test_failed_event_restoration_stops_dispatch_without_replay(self):
         self.run_world('''
 from effect_schema import EffectType
