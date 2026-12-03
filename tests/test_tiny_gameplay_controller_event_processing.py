@@ -549,8 +549,8 @@ handler = controller.event_handler
 process = handler.process_events_with_receipts
 receipts = []
 
-def poll_at_clock():
-    summary, events = process(now)
+def poll_at_clock(**kwargs):
+    summary, events = process(now, **kwargs)
     receipts.append((summary, events))
     return summary, events
 
