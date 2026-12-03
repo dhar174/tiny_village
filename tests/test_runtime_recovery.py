@@ -224,6 +224,101 @@ else:
 assert actor.energy == graph.G.nodes[actor]['energy'] == graph.world_state.graph.nodes[actor]['energy'] == 20
 ''')
 
+    def test_fatal_scheduled_callback_stops_the_current_tick(self):
+        self.run_world('''
+from types import SimpleNamespace
+
+request = controller.strategy_manager.create_daily_request(actor)
+manager = controller.gametime_manager
+faults = []
+entered = []
+before_halt_energy = []
+
+def energy():
+    return actor.energy, graph.G.nodes[actor]['energy']
+
+def refuse_admission():
+    entered.append('first')
+    before_halt_energy.append(energy())
+    graph.world_state.graph = graph.G.copy()
+    assert not controller.queue_plan_request(request)
+    faults.append(controller.get_recovery_status()['fatal'])
+    assert faults[-1]['reason'] == 'Authoritative graph binding changed'
+
+def later_behavior():
+    entered.append('second')
+    actor.energy += 7
+
+for callback in (refuse_admission, later_behavior):
+    manager.add_scheduled_behavior(SimpleNamespace(check_calendar=callback))
+
+map_stub = SimpleNamespace(update=lambda dt: None, buildings=[{'name': 'farm'}])
+animation = SimpleNamespace(update=lambda dt: None)
+with (
+    patch.object(controller, 'map_controller', map_stub),
+    patch.object(controller, 'animation_system', animation),
+    patch.object(animation, 'update') as animate,
+    patch.object(controller.building_manager, 'process_production') as produce,
+    patch.object(controller, '_update_feature_systems') as features,
+):
+    controller.update_game_state(1)
+    assert entered == ['first'], entered
+    assert energy() == before_halt_energy[0]
+    assert controller.get_recovery_status()['fatal'] == faults[0]
+    assert controller._planning_time == 1
+    controller.update_game_state(1)
+    assert controller._planning_time == 1
+    assert entered == ['first'], entered
+    assert energy() == before_halt_energy[0]
+    assert controller.get_recovery_status()['fatal'] == faults[0]
+    animate.assert_not_called()
+    produce.assert_not_called()
+    features.assert_not_called()
+print({'callbacks': entered, 'energy_before': before_halt_energy[0], 'energy_after': energy(),
+       'fatal': faults[0]['reason'],
+       'tick_after_second_update': controller._planning_time})
+''')
+
+    def test_late_tick_dispatch_revalidates_after_normal_returns(self):
+        order = ('animation', 'first farm', 'second farm', 'weather', 'social', 'quest')
+        for phase in ('animation', 'first farm', 'weather', 'social', 'quest', None):
+            with self.subTest(phase=phase):
+                self.run_world(f'''
+from types import SimpleNamespace
+
+fault_phase = {phase!r}
+order = {order!r}
+entered = []
+
+def dispatch(name):
+    entered.append(name)
+    if name == fault_phase:
+        graph.world_state.graph = graph.G.copy()
+
+map_stub = SimpleNamespace(update=lambda dt: None, buildings=[
+    {{'name': 'first farm'}}, {{'name': 'second farm'}},
+])
+animation = SimpleNamespace(update=lambda dt: dispatch('animation'))
+with (
+    patch.object(controller, 'map_controller', map_stub),
+    patch.object(controller, 'animation_system', animation),
+    patch.object(controller.building_manager, 'process_production',
+                 side_effect=lambda name, kind, tick: dispatch(name)),
+    patch.object(controller, 'implement_weather_system', side_effect=lambda: dispatch('weather')),
+    patch.object(controller, '_update_social_relationships', side_effect=lambda dt: dispatch('social')),
+    patch.object(controller, '_update_quest_timers', side_effect=lambda dt: dispatch('quest')),
+):
+    controller.update_game_state(1)
+status = controller.get_recovery_status()
+expected = order if fault_phase is None else order[:order.index(fault_phase) + 1]
+assert tuple(entered) == expected, entered
+if fault_phase is None:
+    assert status['state'] == 'trusted', status
+else:
+    assert status['state'] == 'halted', status
+    assert status['fatal']['reason'] == 'Authoritative graph binding changed', status
+''')
+
     def test_event_callback_binding_change_stops_before_the_next_occurrence(self):
         self.run_world('''
 handler = controller.event_handler

@@ -3611,6 +3611,9 @@ class GameplayController:
                 behaviors = self.gametime_manager.get_scheduled_behaviors()
                 for behavior in behaviors:
                     behavior.check_calendar()
+                    # A callback can latch a fatal fault without raising.
+                    if not self._validate_live_world(actors=True):
+                        return
             except Exception as error:
                 self._halt_runtime('time', 'Scheduled updates did not reach a safe boundary', cause=error)
                 return
@@ -3624,6 +3627,8 @@ class GameplayController:
                 return
             except Exception as error:
                 self._record_runtime_fault('animation', 'optional', 'Animation update failed', cause=error)
+            if not self._validate_live_world(actors=True):
+                return
         
         # Update building production and resource management
         if hasattr(self, "building_manager") and self.building_manager:
@@ -3647,6 +3652,8 @@ class GameplayController:
                                 getattr(building, "type", "building"),
                             )
                         self.building_manager.process_production(building_id, building_type, current_tick)
+                        if not self._validate_live_world(actors=True):
+                            return
             except Exception as error:
                 self._halt_runtime('production', 'Production update did not reach a safe boundary', cause=error)
                 return
@@ -3660,6 +3667,8 @@ class GameplayController:
         except Exception as error:
             self._halt_runtime('features', 'A shared feature update failed', cause=error)
             return
+        if not self._validate_live_world(actors=True):
+            return
 
         # Log update errors if any occurred
         if update_errors:
@@ -3671,8 +3680,12 @@ class GameplayController:
         """Update all implemented feature systems."""
         if hasattr(self, "weather_system"):
             self.implement_weather_system()
+            if not self._validate_live_world(actors=True):
+                return
         if hasattr(self, "social_networks"):
             self._update_social_relationships(dt)
+            if not self._validate_live_world(actors=True):
+                return
         if hasattr(self, "quest_system"):
             self._update_quest_timers(dt)
 

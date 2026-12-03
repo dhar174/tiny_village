@@ -24,7 +24,10 @@ in the fault evidence, later occurrences stay queued, and no new
 consequences or actions are dispatched after the fault.
 
 A fatal latch is independent of normal pause. The active tick stops at the
-first detected integrity failure. Later ticks, action admissions,
+first detected integrity failure. Scheduled callbacks, animation, each
+building's production and feature updates recheck the live world after
+returning, so a callback that returns normally cannot hide a fatal latch or
+loss of authority from the next dispatch. Later ticks, action admissions,
 mutating input, saves, checkpoints, partial loads and legacy resets cannot
 clear it. The visual shell can still offer **D** to export failure metadata
 and **Esc** to quit. Export is not a save and does not overwrite an existing
@@ -74,6 +77,14 @@ python -B scripts/run_ci_checks.py --profile visual --artifacts .test-artifacts/
    action attempt, and the completed/undispatched events. The next actor
    and the next event do not run. Inspect the fatal diagnostic ID and the
    safe-action allowlist. Normal Save, Play and F5 are not escape hatches.
+   The scheduled-callback test covers a fatal admission refusal that returns
+   normally. At `8cfcbae` the second callback still ran. After the fix only
+   the first callback ran, actor and graph energy both stayed at 35, and
+   animation, production and features received no calls. The next tick kept
+   the original fatal diagnostic and planning time at 1.0. The adjacent
+   dispatch test also verifies loss of authority after a normal return from
+   animation, production, weather, social or quest updates, and the full
+   dispatch order when no fault occurs.
 4. **Diagnostic handoff.** Run the export and visual input tests. Export
    writes the recovery report without serializing simulation state, reports
    failure truthfully, and leaves the halt latched. Quit remains available.
