@@ -51,7 +51,7 @@ PROFILES = {
     'visual': [('lifecycle', 'unittest', ['tests.test_lightweight_runtime.TestVisualLifecycle',
                 'tests.test_runtime_units.TestVisualRuntimeUnits',
                 'tests.test_active_plan_execution.TestVisualPlanExecution',
-                'tests.test_runtime_recovery.TestVisualRecovery']),
+                'tests.test_runtime_recovery.TestVisualRecovery', 'tests.test_pixel_village.TestPixelVillage']),
                ('graph', 'unittest', ['tests.test_graph_initialization', 'tests.test_graph_ownership']),
                ('cache', 'unittest', ['tests.test_model_cache']),
                ('capture', 'unittest', ['tests.test_subprocess_capture'])],

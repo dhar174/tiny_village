@@ -6,7 +6,9 @@ import logging
 import os
 from typing import Dict, List, Tuple, Optional, Set
 from functools import lru_cache
+from zlib import crc32
 from tiny_locations import LocationManager, PointOfInterest
+from tiny_village_art import meadow, paint_building, villager_sprite
 
 BUILDING_INFO_METADATA_KEYS = ('capacity', 'owner', 'value', 'description')
 
@@ -205,10 +207,12 @@ class ContextMenu:
 
 
 class MapController:
-    def __init__(self, map_image_path, map_data):
-        # Load map image with comprehensive error handling
-        self.map_image = self._load_map_image_safely(map_image_path)
-        self.map_data = map_data  # Metadata about map features
+    def __init__(self, map_image_path, map_data, *, canvas_size=(800, 600)):
+        self.map_data = map_data
+        self._canvas_size = canvas_size
+        self._name_font = None
+        self.map_image = (self._create_village_meadow() if map_image_path is None
+                          else self._load_map_image_safely(map_image_path))
         self.characters = {}  # Dictionary of characters currently on the map
         self.selected_character = None  # For user interactions
         self.pathfinder = EnhancedAStarPathfinder(self.map_data)  # Enhanced pathfinding system
@@ -249,7 +253,6 @@ class MapController:
         """
         try:
             if not map_image_path:
-                logging.warning("No map image path provided, creating default map")
                 return self._create_default_map_image()
             
             # Check if file exists
@@ -273,6 +276,16 @@ class MapController:
             logging.error(f"Critical error in map image loading: {e}")
             return self._create_default_map_image()
     
+    def _create_village_meadow(self):
+        """Generate the normal-launch art with the configured entrances."""
+        try:
+            footprints = tuple(rect for building in self.map_data.get("buildings", ())
+                               if (rect := self.get_building_rect(building)))
+            return meadow(self._canvas_size, footprints)
+        except Exception as error:
+            logging.error("Could not generate pixel meadow: %s", error)
+            return self._create_default_map_image(*self._canvas_size)
+
     def _create_default_map_image(self, width=800, height=600):
         """
         Create a default map image when the original cannot be loaded.
@@ -629,50 +642,47 @@ class MapController:
             # Draw POI center
             pygame.draw.circle(surface, (255, 255, 255), (poi.x, poi.y), 3)
 
-#         # Render buildings on the map
-#         for building in self.map_data["buildings"]:
-#             color = (150, 150, 150)
-#             if building == self.selected_building:
-#                 color = (100, 200, 100)  # Highlight selected building
-#             pygame.draw.rect(surface, color, building["rect"])
-        # Render buildings on the map using Building objects
-        for building in self.buildings:
-            location = building.get_location()
-            # Create a rect from location data
-            rect = pygame.Rect(location.x, location.y, location.width, location.height)
-            
-            # Color based on building type and properties
-            color = self._get_building_color(building)
-            pygame.draw.rect(surface, color, rect)
-            
-            # Optional: Add security/popularity indicators
-            if hasattr(building, 'get_security_level'):
-                security = building.get_security_level()
-                if security > 7:
-                    # Draw a small security indicator
-                    pygame.draw.circle(surface, (0, 255, 0), 
-                                     (rect.centerx, rect.centery), 3)
-        
-        # Fall back to legacy building rendering if no Building objects
-        if not self.buildings:
-            for building in self.map_data.get("buildings", []):
-                if "rect" in building:
-                    pygame.draw.rect(surface, (150, 150, 150), building["rect"])
+        for building in self.buildings or self.map_data.get("buildings", ()):
+            rect = self.get_building_rect(building)
+            if rect is None:
+                continue
+            paint_building(surface, rect, self._get_building_type(building))
+            if hasattr(building, 'get_security_level') and building.get_security_level() > 7:
+                pygame.draw.circle(surface, (0, 255, 0), rect.center, 3)
 
-        # Render characters on the map
-        for character in self.characters.values():
-            pygame.draw.circle(surface, character.color, character.position, 5)
+        for _, character in self._villagers_in_draw_order():
+            art, rect = self._villager_art(character)
+            x, y = rect.midbottom
+            shadow = (x - 11, y - 6, 22, 9)
+            pygame.draw.ellipse(surface, '#45613c', shadow)
+            if self.selected_character is character:
+                pygame.draw.ellipse(surface, '#f8de95', shadow, 2)
+            surface.blit(art, rect)
+            self._draw_villager_name(surface, character.name, (x, y + 4))
 
-        # Render selected character indicator
-        if self.selected_character:
-            pygame.draw.circle(
-                surface, (255, 0, 0), self.selected_character.position, 10, 2
-            )
-            
-        # Render interactive UI components
         self.context_menu.render(surface)
         self.info_panel.render(surface)
-    
+
+    def _villagers_in_draw_order(self):
+        return sorted(self.characters.items(), key=lambda item: item[1].position[1])
+
+    @staticmethod
+    def _villager_art(character):
+        color = tuple(pygame.Color(character.color))[:3]
+        variant = crc32(character.name.encode('utf-8')) % 3
+        sprite = villager_sprite(color, variant)
+        return sprite, sprite.get_rect(midbottom=tuple(character.position))
+
+    def _draw_villager_name(self, surface, name, anchor):
+        if not pygame.font.get_init():
+            return
+        if self._name_font is None:
+            self._name_font = pygame.font.Font(None, 17)
+        label = self._name_font.render(name, True, '#faefce')
+        rect = label.get_rect(midtop=anchor)
+        pygame.draw.rect(surface, '#263b31', rect.inflate(8, 4))
+        surface.blit(label, rect)
+
     def _get_building_color(self, building):
         """Get color for building based on its properties"""
         # Default building color
@@ -945,9 +955,16 @@ class MapController:
                 character.position += direction.normalize() * modified_speed * dt
 
     def is_character(self, position):
-        # Check if a character is at the clicked position
+        # Preserve the original ground hit region. A painted torso or head is
+        # also selectable, with the topmost painted actor winning overlap.
+        point = pygame.Vector2(position)
         for char_id, char_info in self.characters.items():
-            if char_info.position.distance_to(pygame.math.Vector2(position)) < 10:
+            if point.distance_to(char_info.position) < 10:
+                return char_id
+        for char_id, char_info in reversed(self._villagers_in_draw_order()):
+            art, rect = self._villager_art(char_info)
+            if rect.collidepoint(position) and art.get_at((int(point.x) - rect.x,
+                                                          int(point.y) - rect.y)).a:
                 return char_id
         return None
 
