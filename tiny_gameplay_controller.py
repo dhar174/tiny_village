@@ -5013,6 +5013,39 @@ class GameplayController:
         except Exception as e:
             logger.error(f"Error during rendering: {e}")
 
+    def _actor_recovery_notice(self, incident):
+        """Read the affected villager's matching plan without changing the journal."""
+        actor_id = incident['actor_id']
+        actor = next((villager for villager in (self.characters or {}).values()
+                      if actor_id is not None and str(villager.uuid) == actor_id), None)
+        name = optional_label(actor) or 'Villager'
+        disposition = incident['disposition']
+        if disposition in ('recovering', 'running', 'blocked'):
+            record = self._plan_records.get(actor.uuid) if actor is not None else None
+            active = record['active'] if record is not None else None
+            incident_id = incident['incident_id']
+            # A subsequent planning tick can change the phase without recording
+            # a second incident. A different request must not stand in for it.
+            if active is not None and active.get('recovery_incident') == incident_id:
+                disposition = active['phase'].lower()
+            elif record is not None and any(plan.get('recovery_incident') == incident_id
+                                            for plan in record['pending']):
+                disposition = 'queued'
+            else:
+                disposition = 'inactive'
+        outcome = {
+            'ready': 'Recovery needs a fresh plan.',
+            'running': 'Replacement planned. It has not run yet.',
+            'recovering': 'Waiting for the next chance to find a replacement.',
+            'blocked': 'Blocked until the relevant state changes.',
+            'queued': 'Recovery is queued and not running.',
+            'inactive': 'This recovery plan is no longer active.',
+            'recovered': 'Replacement action made verified progress.',
+            'complete': 'Current state already satisfies the request.',
+            'error': 'Replacement planning failed. See recovery history.',
+        }.get(disposition, 'Actor request failed. The attempt will not be replayed.')
+        return f'Recovery for {name} — {incident["incident_id"]}', outcome
+
     def _render_recovery_notice(self):
         """Use a small non-modal shell that does not inspect the faulted world."""
         journal = self._recovery
@@ -5027,15 +5060,7 @@ class GameplayController:
             lines = (f"Map display unavailable — {incident['incident_id']}",
                      'Redraw retry limit reached' if exhausted else 'F5 Retry drawing the map')
         else:
-            outcome = {
-                'running': 'Replacement planned. Waiting for its next slot.',
-                'recovering': 'Waiting for a later recovery slot.',
-                'blocked': 'Blocked until the relevant state changes.',
-                'recovered': 'Replacement action made verified progress.',
-                'complete': 'Current state already satisfies the request.',
-                'error': 'Replacement planning failed. See recovery history.',
-            }.get(incident['disposition'], 'Actor request failed. The attempt will not be replayed.')
-            lines = (f"Actor recovery — {incident['incident_id']}", outcome)
+            lines = self._actor_recovery_notice(incident)
         font = pygame.font.Font(None, 24)
         height = 24 * len(lines) + 12
         y = max(0, self.screen.get_height() - height)
