@@ -211,7 +211,7 @@ controller = GameplayController(graph, {
 
 
 class TestEventActorExecution(FreshPythonTestCase):
-    def run_village(self, source):
+    def run_village(self, source, *, visual=False):
         setup = """
 villagers = {actor.name: actor for actor in controller.characters.values()}
 emma, beta, gamma = (villagers[name] for name in ('Emma', 'Beta', 'Gamma'))
@@ -250,8 +250,11 @@ for actor in villagers.values():
     set_value(actor, 'satisfaction', 80)
     set_value(actor, 'safety', 75)
 """
+        world = MULTI_VILLAGER_SETUP
+        if visual:
+            world = world.replace("'headless': True", "'headless': False")
         return self.run_python(
-            MULTI_VILLAGER_SETUP + "\ntry:\n"
+            world + "\ntry:\n"
             + textwrap.indent(textwrap.dedent(setup + textwrap.dedent(source)), "    ")
             + "\nfinally:\n    controller.close()\n"
         )

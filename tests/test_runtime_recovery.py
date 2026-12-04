@@ -442,8 +442,101 @@ assert controller.get_recovery_status()["fatal"]["phase"] == "bindings"
 ''')
 
 
+RENDERED_NOTICE = '''
+import pygame
+
+def rendered_notice():
+    lines = []
+    real_font = pygame.font.Font
+
+    class ObservedFont:
+        def __init__(self, *args):
+            self.font = real_font(*args)
+
+        def render(self, text, *args):
+            lines.append(text)
+            return self.font.render(text, *args)
+
+    before = controller.get_recovery_status()
+    with patch.object(pygame.font, 'Font', ObservedFont):
+        controller._render_recovery_notice()
+    assert controller.get_recovery_status() == before, 'drawing changed recovery history'
+    return ' '.join(lines)
+'''
+
+
 class TestVisualRecovery(RecoveryWorld):
     visual = True
+
+    def test_actor_notice_names_beta_and_follows_the_blocked_shelter_plan(self):
+        from tests.test_tiny_gameplay_controller_event_processing import TestEventActorExecution
+
+        TestEventActorExecution.run_village(self, RENDERED_NOTICE + '''
+from actions import Condition
+from tiny_characters import Goal
+from tiny_strategy_manager import PlanRequest
+
+for villager in (beta, gamma):
+    set_value(villager, 'energy', 60)
+controller.events.append(shelter_payload('Shelter for two', participants=[beta, gamma]))
+invoke = controller._invoke_action_execute
+
+def refuse_beta(action, villager):
+    return False if villager is beta and action.name == 'Take Shelter' else invoke(action, villager)
+
+with patch.object(controller, '_invoke_action_execute', refuse_beta):
+    controller.update_game_state(1)
+assert controller.get_plan_execution_state(beta)['phase'] == 'RECOVERING'
+waiting = rendered_notice()
+assert [(row['character_name'], row['success']) for row in history] == [('Beta', False), ('Gamma', True)]
+assert controller.ui_panels['event_notifications'].notification_queue[-1]['message'] == 'Gamma completed: Take Shelter'
+controller.update_game_state(1)
+assert controller.get_plan_execution_state(beta)['phase'] == 'BLOCKED'
+blocked = rendered_notice()
+assert 'blocked' in blocked.lower() and 'waiting' not in blocked.lower(), blocked
+assert 'Beta' in waiting and 'Beta' in blocked and 'Gamma' not in blocked, (waiting, blocked)
+assert 'waiting' in waiting.lower(), waiting
+assert len(history) == 2 and not action_memories(beta)
+assert observed(gamma) == (70, 90, 70, 90)
+
+# A different, already-satisfied request must not mark the old recovery complete.
+urgent = Goal('Check energy', beta, beta, 1, 'urgent',
+              {False: [Condition('current energy', 'energy', beta, 60)]},
+              None, None, None, None, None, None, [], graph, 'Basic Needs', {'energy': 60})
+assert controller.queue_plan_request(PlanRequest(beta.uuid, urgent, source='urgent', priority=(99, 0)))
+controller.update_game_state(1)
+assert controller.get_plan_execution_state(beta)['source'] == 'urgent'
+queued = rendered_notice()
+assert 'Beta' in queued and 'queued' in queued.lower(), queued
+assert 'already satisfies' not in queued, queued
+print({'waiting': waiting, 'blocked': blocked, 'preempted': queued})
+''', visual=True)
+
+    def test_actor_notice_distinguishes_planned_recovery_from_verified_progress(self):
+        self.run_world(RENDERED_NOTICE + '''
+actions = [Action(name, [], [{'targets': ['initiator'], 'attribute': 'tokens', 'change_value': 1}],
+                  cost=cost, graph_manager=graph)
+           for name, cost in (('Primary', .1), ('Backup', .2))]
+gain(actor, actions=actions)
+invoke = controller._invoke_action_execute
+with patch.object(controller, '_invoke_action_execute',
+                  lambda action, subject: False if action is actions[0] else invoke(action, subject)):
+    controller.update_game_state(1)
+    controller.update_game_state(1)
+    assert controller.get_plan_execution_state(actor)['phase'] == 'RUNNING'
+    assert actor.tokens == 0 and controller.game_statistics['errors_recovered'] == 0
+    planned = rendered_notice()
+    assert 'planned' in planned.lower() and 'verified progress' not in planned, planned
+    assert actor.name in planned
+    controller.update_game_state(1)
+assert actor.tokens == graph.G.nodes[actor]['tokens'] == 1
+assert [(row['action_name'], row['success']) for row in controller.action_resolver.execution_history] == [
+    ('Primary', False), ('Backup', True)]
+recovered = rendered_notice()
+assert 'verified progress' in recovered and actor.name in recovered, recovered
+assert controller.game_statistics['errors_recovered'] == 1
+print({'planned': planned, 'verified': recovered})
+''')
 
     def test_draw_retry_succeeds_only_after_real_presentation(self):
         self.run_world('''

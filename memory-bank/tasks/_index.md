@@ -1,6 +1,7 @@
 ## Tasks Index
 
 ## In Progress
+- [TASK037](TASK037-h5-recovery-feedback-748.md) H5 recovery feedback (#748) — stock HUD fix and independent review verified locally. Candidate integration and Charles's H5 decision remain outstanding (Updated: 2026-12-04 America/New_York).
 - [TASK036](TASK036-prompt-context-808.md) Prompt goal-context failures (#808) — typed errors and utility fallback verified by nine focused regressions; replacement and retained #711 disposition require maintainer review (Updated: 2026-11-29 America/New_York).
 - [TASK035](TASK035-goal-catalog-821.md) Complete #821 — PR [#828](https://github.com/dhar174/tiny_village/pull/828); D042 authorized ready merge; all retained failures/parser error resolved,113 focused PASS; core256+3/dev20/visual70 PASS; final hosted merge gate/outcome on GitHub (Updated: 2026-11-25 America/New_York).
 - [TASK034](TASK034-named-targets-602.md) Named targets #602 with #816 synchronized writers first — PR [#827](https://github.com/dhar174/tiny_village/pull/827); specialist compatibility correction verified; core245+3/dev20/visual70 PASS; D040 authorizes exact-head integration after final hosted checks, outcome on PR (Updated: 2026-11-25 America/New_York).

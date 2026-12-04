@@ -42,6 +42,15 @@ presented redraw resolves the fault. Map movement and shared production
 updates are not treated as safe redraws. Headless mode does not load pygame
 to implement recovery.
 
+The actor recovery notice names the affected villager. When a recovery plan
+is still current, it reads the phase of the request linked to that specific
+incident, not the last recorded diagnostic decision. A failed shelter
+attempt can move from waiting to blocked once the planner finds no
+replacement. A replacement merely installed is displayed as planned, and
+only the verified execution is shown as progress. An unrelated request
+does not overwrite the old plan's display state. This is feedback only:
+rendering cannot advance requests or rewrite the recovery journal.
+
 Integrity checks cover live bindings, modeled actor fields, observed native
 mirrors and the supported synchronized write path. They are not a
 transaction over arbitrary callback state. An unavailable optional observer
@@ -88,6 +97,11 @@ python -B scripts/run_ci_checks.py --profile visual --artifacts .test-artifacts/
 4. **Diagnostic handoff.** Run the export and visual input tests. Export
    writes the recovery report without serializing simulation state, reports
    failure truthfully, and leaves the halt latched. Quit remains available.
+5. **Actor feedback.** Run the two actor-notice regressions in
+   `TestVisualRecovery`. In the same shared shelter tick, Gamma completes
+   shelter while Beta's refusal starts recovery. On the next tick, Beta
+   becomes blocked and the HUD names Beta without promising another try.
+   Compare the separate backup test before and after verified execution.
 
 The pre-change tests on `41912a9` demonstrated two failures. The no-op
 strategy retry reported success, and a corrupting action allowed the second
