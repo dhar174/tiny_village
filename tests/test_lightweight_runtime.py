@@ -92,7 +92,7 @@ try:
     assert not controller.ui_fonts and not controller.ui_panels
     assert not controller.initialization_errors, controller.initialization_errors
     assert controller.recovery_manager.get_system_status()['map_controller'] == 'disabled'
-    assert not controller.recovery_manager._recover_map_controller()
+    assert not controller.recovery_manager.attempt_recovery('map_controller')
     controller.add_event_notification('Real console feedback')
     controller.render()
     controller.handle_events()

@@ -676,12 +676,15 @@ assert analytics['action_breakdown'] == {'Keep me': {'count':1000, 'successes':5
 action = Action('Legacy rest', [], [{'targets':['initiator'],'attribute':'energy','change_value':5}],
                 graph_manager=graph)
 expected = graph.G.nodes[character]['energy'] + 5
-controller.graph_manager = None
-try:
-    assert controller._execute_single_action(str(character.uuid), action)
-finally:
-    controller.graph_manager = graph
-row, = controller.action_resolver.execution_history
+# Only the unbound adapter may use an action-owned graph. Losing a live
+# controller's graph is a #137 integrity fault, not that compatibility case.
+adapter = type(controller).__new__(type(controller))
+adapter.graph_manager = None
+adapter.action_resolver = controller.action_resolver
+adapter.game_statistics = {"actions_executed": 0, "actions_failed": 0}
+adapter.quest_system = controller.quest_system
+assert adapter._execute_single_action(str(character.uuid), action)
+row, = adapter.action_resolver.execution_history
 assert row['character_id'] == character.uuid and row['success']
 assert graph.G.nodes[character]['energy'] == character.energy == expected
 assert row['observed_fields']['energy']['graph']['after']['value'] == expected

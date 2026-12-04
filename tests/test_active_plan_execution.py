@@ -257,7 +257,7 @@ except (ValueError,KeyError): pass
 else: raise AssertionError('bad explicit actor broadcast')
 ''')
 
-    def test_load_and_manager_replacement_clear_scheduling(self):
+    def test_explicit_load_clears_scheduling_but_live_strategy_swap_halts(self):
         self.run_world('''
 import tempfile, pathlib
 request = strategy.create_daily_request(character)
@@ -271,9 +271,11 @@ with tempfile.TemporaryDirectory() as directory:
 assert controller.get_plan_execution_state(character)['phase'] == 'IDLE'
 controller.update_game_state(.5)
 assert controller.game_statistics['actions_executed'] == 0
+retained = controller.get_plan_execution_state(character)
 controller.strategy_manager = type(strategy)(graph_manager=graph,use_llm=False)
 controller.update_game_state(.5)
-assert controller.get_plan_execution_state(character)['accumulator'] == .5
+assert controller.get_recovery_status()['state'] == 'halted'
+assert controller.get_plan_execution_state(character) == retained
 ''')
 
     def test_legacy_replan_returns_bool_and_executes_complete_replacement(self):
@@ -469,43 +471,44 @@ assert (row['character_energy_before'], row['character_energy_after']) == (20, 3
 ''')
 
     def test_object_and_alias_divergence_fail_verification(self):
-        self.run_world('''
+        for mode in ('object', 'alias'):
+            with self.subTest(mode=mode):
+                self.run_world(f"mode = {mode!r}\n" + '''
 from tiny_strategy_manager import PlanRequest
-set_value('tokens',0)
-action = Action('Gain token',[],[{'targets':['initiator'],'attribute':'tokens','change_value':1}],graph_manager=graph)
-controller.queue_plan_request(PlanRequest(character.uuid,full_goal('tokens',1),extra_actions=(action,)))
+if mode == 'object':
+    field, expected, value, cost = 'tokens', 1, 0, 1
+else:
+    field, expected, value, cost = 'wealth_money', 25, 5, 20
+set_value(field, value)
+if mode == 'alias':
+    graph.G.nodes[character]['money'] = value
+action = Action('Gain', [], [{'targets': ['initiator'], 'attribute': field, 'change_value': cost}],
+                graph_manager=graph)
+controller.queue_plan_request(PlanRequest(character.uuid, full_goal(field, expected),
+                                          extra_actions=(action,)))
 invoke = controller._invoke_action_execute
-def corrupt_object(action, actor):
+def corrupt(action, actor):
     result = invoke(action, actor)
-    actor.tokens = 0
+    if mode == 'object':
+        actor.tokens = 0
+    else:
+        graph.G.nodes[actor]['money'] = 0
     return result
-with patch.object(controller,'_invoke_action_execute',side_effect=corrupt_object):
+with patch.object(controller, '_invoke_action_execute', side_effect=corrupt):
     controller.update_game_state(1)
 assert controller.game_statistics['actions_executed'] == 0
 assert controller.get_plan_execution_state(character)['cursor'] == 0
-controller._clear_plan_execution()
-set_value('wealth_money',5)
-graph.G.nodes[character]['money'] = 5
-action = Action('Earn',[],[{'targets':['initiator'],'attribute':'money','change_value':20}],graph_manager=graph)
-controller.queue_plan_request(PlanRequest(character.uuid,full_goal('wealth_money',25),extra_actions=(action,)))
-def corrupt_alias(action, actor):
-    result = invoke(action, actor)
-    graph.G.nodes[actor]['money'] = 0
-    return result
-with patch.object(controller,'_invoke_action_execute',side_effect=corrupt_alias):
-    controller.update_game_state(1)
-assert controller.game_statistics['actions_executed'] == 0
-assert controller.get_plan_execution_state(character)['cursor'] == 0
-obj, alias = controller.action_resolver.execution_history
-assert obj.get('failure_kind') == alias.get('failure_kind') == 'verification_mismatch'
-tokens = obj['observed_fields']['tokens']
-assert tokens['graph']['after']['value'] == 1 and tokens['object']['after']['value'] == 0
-wealth = alias['observed_fields']['wealth_money']
-assert wealth['graph']['after']['value'] == wealth['object']['after']['value'] == 25
-assert wealth['graph_aliases']['money'] == {
-    'before': {'status': 'present', 'value': 5}, 'after': {'status': 'present', 'value': 0}}
-assert 'object tokens' in obj['diagnostic'] and 'expected 1' in obj['diagnostic']
-assert 'graph alias money' in alias['diagnostic'] and 'observed 0' in alias['diagnostic']
+assert controller.get_recovery_status()['state'] == 'halted'
+row, = controller.action_resolver.execution_history
+assert row['failure_kind'] == 'verification_mismatch'
+values = row['observed_fields'][field]
+assert values['graph']['after']['value'] == expected
+if mode == 'object':
+    assert values['object']['after']['value'] == 0
+else:
+    assert values['object']['after']['value'] == expected
+    assert values['graph_aliases']['money'] == {
+        'before': {'status': 'present', 'value': 5}, 'after': {'status': 'present', 'value': 0}}
 ''')
 
     def test_nameless_legacy_sequence_steps_still_execute_at_cadence(self):
@@ -589,7 +592,8 @@ with patch.object(controller,'_invoke_action_execute',wraps=controller._invoke_a
     controller.update_game_state(1)
     assert all(call.args[1] is not character for call in invoke.call_args_list)
 assert character.energy == 35
-assert character.uuid not in controller._plan_records
+assert character.uuid in controller._plan_records  # Retain evidence while halted.
+assert controller.get_recovery_status()['state'] == 'halted'
 ''')
 
     def test_partner_goal_change_wakes_blocked_request(self):
@@ -639,7 +643,8 @@ assert controller.graph_manager is not graph
 with patch.object(controller,'_invoke_action_execute',wraps=controller._invoke_action_execute) as invoke:
     controller.update_game_state(1)
     assert invoke.call_count == 0
-assert not controller._plan_records
+assert character.uuid in controller._plan_records
+assert controller.get_recovery_status()['state'] == 'halted'
 assert character.energy == 20
 ''')
 

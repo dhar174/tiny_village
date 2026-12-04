@@ -616,7 +616,7 @@ class MapController:
 
 
         # Render locations (optional - for debugging or special visualization)
-        for location in self.location_manager.locations:
+        for location in getattr(self.location_manager, 'locations', ()):
             # Draw location boundaries with different colors based on properties
             color = self._get_location_render_color(location)
             pygame.draw.rect(surface, color, 
@@ -796,7 +796,7 @@ class MapController:
 
     def _update_location_visitors(self):
         """Update visitor tracking for all locations"""
-        for location in self.location_manager.locations:
+        for location in getattr(self.location_manager, 'locations', ()):
             # Check for missing visitors (characters that left)
             location.check_for_missing_visitors()
 

@@ -31,6 +31,7 @@ from pyparsing import Char
 # from tiny_types import GraphManager as self.graph_manager
 from tiny_types import Character, Location, ItemObject, Event
 from tiny_util_funcs import is_numeric
+from runtime_recovery import WorldIntegrityError, note_attempt_failure
 
 # from tiny_graph_manager import GraphManager
 
@@ -163,10 +164,38 @@ def _write_synchronized_attribute(target, node, manager, attribute, calculate):
             restore_object()
             raise
 
-    graph_data = manager.G.nodes[node] if node is not None else None
+    live_graph = manager.G if node is not None else None
+    world_state = getattr(manager, 'world_state', None) if live_graph is not None else None
+
+    def check_binding():
+        if live_graph is not None and (manager.G is not live_graph
+                or (world_state is not None and (
+                    manager.world_state is not world_state or world_state.graph is not live_graph))):
+            raise WorldIntegrityError(f'Authoritative graph changed during {attribute} write')
+
+    check_binding()
+    graph_data = live_graph.nodes[node] if live_graph is not None else None
     old_graph = graph_data.get(attribute, _MISSING) if graph_data is not None else _MISSING
     old_aliases = {alias: graph_data[alias] for alias, canonical in _ATTRIBUTE_ALIASES.items()
                    if canonical == attribute and graph_data is not None and alias in graph_data}
+
+    def matches(actual, expected):
+        return actual is expected or (type(actual) is type(expected)
+                                      and type(actual) in (bool, int, float, str)
+                                      and actual == expected)
+
+    def check_stores(object_value, graph_value, aliases):
+        check_binding()
+        if not matches(getattr(target, attribute, _MISSING), object_value):
+            raise RuntimeError(f'Object readback disagrees for {attribute}')
+        if graph_data is not None:
+            current_data = manager.G.nodes[node]
+            if (current_data is not graph_data
+                    or not matches(current_data.get(attribute, _MISSING), graph_value)
+                    or any(not matches(current_data.get(key, _MISSING), value)
+                           for key, value in aliases.items())):
+                raise RuntimeError(f'Graph readback disagrees for {attribute}')
+
     scope = {'key': key, 'committing': False}
     token = _ATTRIBUTE_WRITES.set((*_ATTRIBUTE_WRITES.get(), scope))
     try:
@@ -177,23 +206,33 @@ def _write_synchronized_attribute(target, node, manager, attribute, calculate):
         if value is None:
             restore_object()
             return None
+        check_binding()
         setattr(target, attribute, value)
         identifier = node if node is not None else (
             getattr(target, "uuid", None) or getattr(target, "name", None)
         )
         if manager is not None and identifier is not None:
             scope['committing'] = True
+            check_binding()
             manager.update_node_attribute(identifier, attribute, value)
             for alias in old_aliases:
                 graph_data[alias] = value
-    except Exception:
-        if graph_data is not None:
-            graph_data.update(old_aliases)
-            if old_graph is _MISSING:
-                graph_data.pop(attribute, None)
-            else:
-                graph_data[attribute] = old_graph
-        restore_object()
+            if graph_data is not None:
+                check_stores(value, value, dict.fromkeys(old_aliases, value))
+    except Exception as error:
+        try:
+            if graph_data is not None:
+                graph_data.update(old_aliases)
+                if old_graph is _MISSING:
+                    graph_data.pop(attribute, None)
+                else:
+                    graph_data[attribute] = old_graph
+            restore_object()
+            check_stores(old_object, old_graph, old_aliases)
+        except Exception as restoration_error:
+            raise WorldIntegrityError(
+                f'Cannot verify restoration of {attribute}', restoration_error=restoration_error,
+            ) from error
         raise
     finally:
         _ATTRIBUTE_WRITES.reset(token)
@@ -1125,6 +1164,7 @@ class Action:
             actor, actor_node = self._bind_live_actor(character, graph_manager)
             prepared = self._prepare_attribute_effects(actor, actor_node)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
+            note_attempt_failure(error)
             logger.warning("Cannot prepare action %s: %s", self.name, error)
             return False
 
@@ -1133,7 +1173,10 @@ class Action:
         for effect, target, node in prepared:
             try:
                 effect.apply(target, node, self.graph_manager)
+            except WorldIntegrityError:
+                raise
             except Exception as error:
+                note_attempt_failure(error)
                 logger.warning("Action %s could not synchronize %s: %s",
                                self.name, effect.attribute, error)
                 return False

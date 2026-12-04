@@ -404,6 +404,7 @@ feedback.assert_called_once_with('Beta failed: Refused for Beta', 'medium')
         self.run_village("""
 set_value(gamma, 'energy', 60)
 controller.event_handler = None
+controller._legacy_handlerless_events = True
 controller.events.append(ReadOnlyWeather('Local storm', 'Weather', 4, -5, gamma.uuid))
 controller.update_game_state(.5)
 assert controller.events == []
@@ -548,8 +549,8 @@ handler = controller.event_handler
 process = handler.process_events_with_receipts
 receipts = []
 
-def poll_at_clock():
-    summary, events = process(now)
+def poll_at_clock(**kwargs):
+    summary, events = process(now, **kwargs)
     receipts.append((summary, events))
     return summary, events
 

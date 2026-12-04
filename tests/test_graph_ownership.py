@@ -50,7 +50,7 @@ class TestGraphOwnership(FreshPythonTestCase):
             assert strategy.goap_planner.graph_manager is graph
         """)
 
-    def test_controller_composes_and_recovers_with_the_explicit_owner(self):
+    def test_controller_composes_with_the_explicit_owner_and_rejects_live_rebuild(self):
         self.run_python("""
             import tempfile
             from unittest.mock import patch
@@ -73,9 +73,11 @@ class TestGraphOwnership(FreshPythonTestCase):
                         assert controller.event_handler.graph_manager is graph
                         assert not has_global_graph_manager(), 'Explicit composition initialized global provider'
                         controller.strategy_manager = None
-                        assert controller.recovery_manager._recover_strategy_manager()
-                        assert controller.strategy_manager.graph_manager is graph
-                        assert controller.strategy_manager.goap_planner.graph_manager is graph
+                        assert not controller.recovery_manager.attempt_recovery('strategy_manager')
+                        controller.update_game_state(1)
+                        assert controller.get_recovery_status()['state'] == 'halted'
+                        assert controller.graph_manager is graph and controller.strategy_manager is None
+                        assert not has_global_graph_manager(), 'Live recovery initialized global provider'
                     finally:
                         pygame.quit()
         """)

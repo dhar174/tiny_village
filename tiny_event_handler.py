@@ -24,6 +24,7 @@ from tiny_types import GraphManager
 from effect_schema import EffectV2
 from effect_dispatcher import EffectDispatcher, resolve_event_venue
 from character_attribute_mapper import AttributeMapper
+from runtime_recovery import WorldIntegrityError, capture_attempt_failure
 
 
 DEFAULT_EVENT_TYPE = "general"
@@ -425,6 +426,7 @@ class EventHandler:
         
         # Initialize Effect Schema v2 dispatcher
         self.effect_dispatcher = EffectDispatcher(self.graph_manager)
+        self.last_dispatch_failures = []
 
     def add_event(self, event):
         """Add an event or event-like payload to the handler and register it in the graph."""
@@ -530,13 +532,13 @@ class EventHandler:
         return results
 
     def process_events_with_receipts(
-        self, current_time: Optional[datetime] = None
+        self, current_time: Optional[datetime] = None, *, verify_world=None,
     ) -> tuple[Dict[str, Any], tuple[Any, ...]]:
         """Return the legacy summary and original successful events in effect order."""
         now = _event_datetime(self._now() if current_time is None else current_time)
-        return self._dispatch_due(now, include_roots=True)
+        return self._dispatch_due(now, include_roots=True, verify_world=verify_world)
 
-    def _dispatch_due(self, now, *, include_roots):
+    def _dispatch_due(self, now, *, include_roots, verify_world=None):
         results = {
             "processed_events": [],
             "failed_events": [],
@@ -544,6 +546,8 @@ class EventHandler:
             "state_changes": {},
         }
         successful_events = []
+        settled_events = []
+        self.last_dispatch_failures.clear()
         pending = []
         for due, event in self.cascading_event_queue:
             try:
@@ -566,7 +570,10 @@ class EventHandler:
             _, ready = heappop(queue)
             event = ready.event
             event_name = self._event_name(event)
+            occurrence_id = f'{ready.sequence}:{(ready.slot or now).isoformat()}'
             try:
+                if verify_world is not None:
+                    verify_world()
                 if ready.problem is not None:
                     self._consume(ready, invalid=True)
                     raise ValueError(ready.problem)
@@ -575,23 +582,39 @@ class EventHandler:
                 if ready.cascade:
                     self.add_event(event)
                 for effect in effects:
-                    if not self.effect_dispatcher.apply_effect(effect, ready.context, require_complete=True):
-                        raise ValueError(f"Effect {effect.attribute!r} did not apply")
+                    with capture_attempt_failure() as captured:
+                        applied = self.effect_dispatcher.apply_effect(
+                            effect, ready.context, require_complete=True,
+                        )
+                    if verify_world is not None:
+                        verify_world()
+                    if not applied:
+                        raise ValueError(f"Effect {effect.attribute!r} did not apply") from (
+                            captured[0] if captured else None
+                        )
                 if isinstance(event, Event):
                     self._update_event_relationships(event, ready.context)
+                    if verify_world is not None:
+                        verify_world()
                     event.is_active = True
                     event.last_triggered = now
                     event.trigger_count += 1
                     if not any(active is event for active in self.active_events):
                         self.active_events.append(event)
                     self.processed_events.append(event)
+            except WorldIntegrityError as error:
+                error.event_id, error.event_name = occurrence_id, event_name
+                error.settled_events = tuple(settled_events)
+                raise
             except Exception as error:
                 logging.warning("Event %s failed: %s", event_name, error)
                 results["failed_events"].append(event_name)
+                self.last_dispatch_failures.append((occurrence_id, event_name, error))
                 continue
 
             results["processed_events"].append(event_name)
             successful_events.append(event)
+            settled_events.append({'event_id': occurrence_id, 'name': event_name})
             if ready.cascade:
                 results["cascading_events"].append(event_name)
             elif isinstance(event, Event):

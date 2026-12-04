@@ -10,6 +10,7 @@ import logging
 
 from effect_schema import EffectV2, EffectType, OperatorType
 from character_attribute_mapper import AttributeMapper
+from runtime_recovery import WorldIntegrityError, note_attempt_failure
 from actions import (
     apply_attribute_change, clamp_need_value, resolve_registered_actor,
     _resolve_action_entity, _validate_numeric_change,
@@ -94,7 +95,10 @@ class EffectDispatcher:
                 logging.error(f"Unknown effect type: {effect.type}")
                 return False
                 
+        except WorldIntegrityError:
+            raise
         except Exception as e:
+            note_attempt_failure(e)
             logging.error(f"Error applying effect {effect.attribute}: {e}")
             return False
 
@@ -183,7 +187,10 @@ class EffectDispatcher:
                         logging.debug(
                             f"No relationship edge between {entity1} and {entity2}"
                         )
+                except WorldIntegrityError:
+                    raise
                 except Exception as e:
+                    note_attempt_failure(e)
                     logging.error(
                         f"Error updating relationship between {entity1} and {entity2}: {e}"
                     )
@@ -401,8 +408,11 @@ class EffectDispatcher:
             
             return success
             
+        except WorldIntegrityError:
+            raise
         except Exception as e:
-            logging.error(f"Error modifying attribute {attribute} on {entity}: {e}")
+            note_attempt_failure(e)
+            logging.error("Error modifying attribute %s: %s", attribute, e)
             return False
     
     def _log_effect_application(
