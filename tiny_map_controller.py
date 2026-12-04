@@ -277,7 +277,7 @@ class MapController:
             return self._create_default_map_image()
     
     def _create_village_meadow(self):
-        """Generate the normal-launch art with the configured entrances."""
+        """Generate the normal-launch art with paths to the painted doors."""
         try:
             footprints = tuple(rect for building in self.map_data.get("buildings", ())
                                if (rect := self.get_building_rect(building)))
@@ -955,16 +955,16 @@ class MapController:
                 character.position += direction.normalize() * modified_speed * dt
 
     def is_character(self, position):
-        # Preserve the original ground hit region. A painted torso or head is
-        # also selectable, with the topmost painted actor winning overlap.
+        # Let the actor that paints the visible pixel win over any foot radius.
+        x, y = map(int, position)
+        for char_id, char_info in reversed(self._villagers_in_draw_order()):
+            art, rect = self._villager_art(char_info)
+            if rect.collidepoint(x, y) and art.get_at((x - rect.x, y - rect.y)).a:
+                return char_id
+
         point = pygame.Vector2(position)
         for char_id, char_info in self.characters.items():
             if point.distance_to(char_info.position) < 10:
-                return char_id
-        for char_id, char_info in reversed(self._villagers_in_draw_order()):
-            art, rect = self._villager_art(char_info)
-            if rect.collidepoint(position) and art.get_at((int(point.x) - rect.x,
-                                                          int(point.y) - rect.y)).a:
                 return char_id
         return None
 

@@ -10,17 +10,36 @@ class TestPixelVillage(FreshPythonTestCase):
 
     def test_default_map_has_textured_ground_connected_to_real_buildings(self):
         self.run_world("""
+from collections import deque
 import pygame
 village = controller.map_controller
 background = village.map_image
 assert background.get_size() == controller.screen.get_size()
 grass = {background.get_at((x, y))[:3] for x in range(680, 736) for y in range(65, 121)}
 assert len(grass) >= 4, 'default meadow is still a flat placeholder'
-hall = next(building for building in village.buildings if building.name == 'Town Hall')
+buildings = {building.name: building for building in village.buildings}
+hall = buildings['Town Hall']
 footprint = village.get_building_rect(hall)
 assert footprint == pygame.Rect(100, 150, 50, 50)
-assert background.get_at((footprint.centerx, footprint.bottom + 12)) != background.get_at(
-    (footprint.right + 22, footprint.bottom + 12)), 'the real entrance has no path'
+assert village.get_building_rect(buildings['Farm']) == pygame.Rect(400, 350, 60, 40)
+# Follow only the sand palette outside the lots, not two arbitrary grass shades.
+sand = {(157, 136, 86), (189, 165, 108), (203, 181, 130), (179, 155, 105)}
+paths = background.copy()
+for building in buildings.values():
+    paths.fill((0, 0, 0), village.get_building_rect(building))
+hall_front, farm_front = (125, 212), (430, 398)
+assert paths.get_at(hall_front)[:3] in sand, 'Town Hall door has no painted path'
+assert paths.get_at(farm_front)[:3] in sand, 'Farm doorstep has no painted path'
+pending, visited = deque([farm_front]), {farm_front}
+bounds = paths.get_rect()
+while pending and hall_front not in visited:
+    x, y = pending.popleft()
+    for point in ((x+1, y), (x-1, y), (x, y+1), (x, y-1)):
+        if (point not in visited and bounds.collidepoint(point)
+                and paths.get_at(point)[:3] in sand):
+            visited.add(point)
+            pending.append(point)
+assert hall_front in visited, 'Farm path does not reach the road outside buildings'
 
 map_frame = pygame.Surface(background.get_size())
 village.render(map_frame)
@@ -66,6 +85,33 @@ controller.handle_events()
 assert controller.paused and village.selected_character is beta
 """)
 
+    def test_overlapping_villagers_select_the_sprite_that_paints_the_clicked_pixel(self):
+        self.run_world("""
+import pygame
+village = controller.map_controller
+emma.position.update(720, 480)
+for top, behind, foot_top, foot_behind, click in (
+    (beta, gamma, (340, 321), (340, 305), (340, 305)),
+    (gamma, beta, (340, 320), (340, 300), (340, 294)),
+):
+    behind.position.update(foot_behind)
+    top.position.update(600, 500)
+    frame = pygame.Surface(village.map_image.get_size())
+    village.render(frame)
+    without_top = frame.get_at(click)
+    top.position.update(foot_top)
+    village.render(frame)
+    assert frame.get_at(click) != without_top, 'fixture does not hit the painted sprite'
+    pygame.event.post(pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=click))
+    controller.handle_events()
+    assert village.selected_character is top, 'ground radius stole the visible sprite click'
+    village.hide_ui_elements()
+
+beta.position.update(340, 321)
+gamma.position.update(540, 270)
+assert village.is_character((340, 327)) == beta.uuid, 'empty ground lost its foot-radius fallback'
+""")
+
     def test_explicit_map_image_keeps_its_own_terrain(self):
         self.run_python("""
 from pathlib import Path
@@ -98,4 +144,59 @@ x, y = panel.position
 card = pygame.Rect(x + 1, y + 1, 160, 26)
 assert pygame.image.tobytes(frames[0].subsurface(card), 'RGB') == pygame.image.tobytes(
     frames[1].subsurface(card), 'RGB'), 'event feedback still floats on the terrain'
+""")
+
+    def test_long_major_event_stays_in_its_lane_and_marks_overflow(self):
+        self.run_world("""
+import pygame
+panel = controller.ui_panels['event_notifications']
+controller.render()
+controller.notify_major_event('Unexpected rain',
+    'A delivery reached the market. The crew will wait for the paths to dry before opening. ' * 5)
+
+class RecordingFont:
+    def __init__(self, font):
+        self.font = font
+        self.lines = []
+    def __getattr__(self, attr):
+        return getattr(self.font, attr)
+    def render(self, text, *args):
+        self.lines.append(text)
+        return self.font.render(text, *args)
+
+x, y = panel.position
+for width, height in ((800, 600), (1024, 768), (1280, 720)):
+    frame = pygame.Surface((width, height))
+    frame.fill((196, 210, 180))
+    frame.blit(controller.screen, (0, 0))
+    left = pygame.Rect(0, 0, x, 160)
+    before = pygame.image.tobytes(frame.subsurface(left), 'RGB')
+    spy = RecordingFont(controller.ui_fonts['small'])
+    rendered_height = panel.render(frame, controller, {'small': spy})
+    assert pygame.image.tobytes(frame.subsurface(left), 'RGB') == before, 'event card covered status'
+    assert len(spy.lines) == 3 and spy.lines[1].startswith('• Unexpected rain:')
+    assert spy.lines[2].endswith('…'), 'clipped detail lacked a continuation marker'
+    assert all(spy.size(line)[0] <= width - x - 16 for line in spy.lines)
+    assert rendered_height <= 12 + 3 * (spy.get_linesize() + 2), 'card height is not bounded'
+""")
+
+    def test_event_priority_colors_contrast_with_the_drawn_backplate(self):
+        self.run_world("""
+import pygame
+panel = controller.ui_panels['event_notifications']
+frame = pygame.Surface(controller.screen.get_size())
+controller.add_event_notification('Contrast check', 'normal')
+panel.render(frame, controller, controller.ui_fonts)
+x, y = panel.position
+backing = frame.get_at((x + 1, y + 1))[:3]
+
+def luminance(color):
+    rgb = [channel / 255 for channel in color]
+    linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+for priority in ('high', 'low', 'normal', 'medium'):
+    fg, bg = sorted((luminance(panel._get_priority_color(priority)), luminance(backing)))
+    ratio = (bg + 0.05) / (fg + 0.05)
+    assert ratio >= 4.5, (priority, ratio)
 """)

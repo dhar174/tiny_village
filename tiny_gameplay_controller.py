@@ -659,6 +659,37 @@ class EventNotificationPanel(UIPanel):
             'low': (150, 150, 150)      # Gray
         }
         return colors.get(priority, colors['normal'])
+
+    @staticmethod
+    def _fitting_prefix(font, text, max_width):
+        """Find a fitting prefix in font pixels, even for a single long word."""
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.size(text[:mid])[0] <= max_width:
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def _message_lines(self, font, message, width):
+        text = '• ' + ' '.join(str(message).split())
+        if font.size(text)[0] <= width:
+            return (text,)
+        cut = self._fitting_prefix(font, text, width)
+        space = text.rfind(' ', 0, cut + 1)
+        if space > 2:
+            cut = space
+        first, rest = text[:cut].rstrip(), text[cut:].lstrip()
+        if font.size(rest)[0] <= width:
+            return first, rest
+
+        marker = '…'
+        cut = self._fitting_prefix(font, rest, width - font.size(marker)[0])
+        tail = rest[:cut].rstrip()
+        while tail and font.size(tail + marker)[0] > width:
+            tail = tail[:-1].rstrip()
+        return first, tail + marker
     
     def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         import pygame
@@ -675,19 +706,23 @@ class EventNotificationPanel(UIPanel):
         if not self.notification_queue:
             return 0
 
-        # The map is now textured. Give outcomes a stable contrast surface.
+        # Keep a two-line budget per notice inside its assigned lane.
+        x = max(0, x)
+        content_width = screen.get_width() - x - 16
+        if content_width < font.size("Events")[0]:
+            return 0
         lines = [font.render("Events", True, (255, 205, 127))]
-        lines.extend(font.render(f"• {row['message']}", True, row['color'])
-                     for row in self.notification_queue)
-        width = min(screen.get_width(), max(line.get_width() for line in lines) + 16)
+        for row in self.notification_queue:
+            lines.extend(font.render(text, True, row['color'])
+                         for text in self._message_lines(font, row['message'], content_width))
+        width = max(line.get_width() for line in lines) + 16
         height = 12 + sum(line.get_height() + 2 for line in lines)
-        x = min(x, screen.get_width() - width)
         panel = pygame.Rect(x, y, width, height)
-        pygame.draw.rect(screen, '#243730', panel)
+        pygame.draw.rect(screen, '#1b2b25', panel)
         pygame.draw.rect(screen, '#7b967a', panel, 1)
         current_y = y + 6
         for line in lines:
-            screen.blit(line, (x + 8, current_y), area=(0, 0, max(0, width - 16), line.get_height()))
+            screen.blit(line, (x + 8, current_y))
             current_y += line.get_height() + 2
         return height
 

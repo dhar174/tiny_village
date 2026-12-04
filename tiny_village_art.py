@@ -16,6 +16,36 @@ def _double(image, size=None):
     return enlarged if size is None else enlarged.subsurface((0, 0, *size))
 
 
+def _painted_door(footprint):
+    """Bottom-facing facade anchor, independent of the simulation entrance."""
+    return footprint.midbottom
+
+
+def _road_height_at(road, x):
+    for (left, start_y), (right, end_y) in zip(road, road[1:]):
+        if left <= x < right:
+            return round(start_y + (end_y - start_y) * (x - left) / (right - left))
+    return road[-1][1]
+
+
+def _door_path(footprint, road, width, height):
+    x, y = (coord // 2 for coord in _painted_door(footprint))
+    road_y = _road_height_at(road, x)
+    if y <= road_y:
+        return [(x, y), (x, road_y)]
+
+    # Leave the doorstep toward the foreground. If the road is behind the
+    # facade, go around the lot rather than hiding the connection beneath it.
+    front_y = min(y + 10, height - 1)
+    route = [(x, y), (x, front_y)]
+    sides = [side for side in (footprint.left // 2 - 10, (footprint.right + 1) // 2 + 10)
+             if 8 <= side < width - 8]
+    if sides:
+        side = min(sides, key=lambda point: abs(x - point))
+        route.extend(((side, front_y), (side, _road_height_at(road, side))))
+    return route
+
+
 def meadow(size, footprints):
     """Paint the base once. Paths are art, not walkability or POI metadata."""
     width, height = ((length + 1) // 2 for length in size)
@@ -33,12 +63,13 @@ def meadow(size, footprints):
         pygame.draw.line(field, color, (x, y), (x + rng.randrange(3), y))
 
     road_y = height * 46 // 100
-    routes = [[(0, road_y + 7), (width // 5, road_y),
-               (3 * width // 5, road_y + 5), (width, road_y - 8)]]
+    road = [(0, road_y + 7), (width // 5, road_y),
+            (3 * width // 5, road_y + 5), (width, road_y - 8)]
+    routes = [road]
     for footprint in footprints:
-        door_x, door_y = footprint.centerx // 2, footprint.bottom // 2
-        # Tie the decorative verge to the existing lot entrance.
-        routes.append([(door_x, door_y), (door_x, road_y + 1)])
+        door_x, door_y = _painted_door(footprint)
+        if 0 <= door_x < size[0] and 0 <= door_y < size[1]:
+            routes.append(_door_path(footprint, road, width, height))
     for color, stroke in (('#9d8856', 16), ('#bda56c', 12), ('#cbb582', 9)):
         for route in routes:
             pygame.draw.lines(field, color, False, route, stroke)
@@ -93,9 +124,11 @@ def _facade(size, kind):
     draw.line(stamp, '#513d30', (0, eave), (w - 1, eave))
 
     # Doors and contrasting lit windows anchor the same ground footprint.
-    door = max(0, w // 2 - 2)
+    door_x, door_y = _painted_door(pygame.Rect((0, 0), size))
+    door = door_x // 2 - 2
     draw.rect(stamp, '#50382c', (door, h - 8, 5, 7))
     draw.rect(stamp, '#9d7148', (door + 1, h - 7, 3, 5))
+    draw.rect(stamp, '#b4a17a', (door - 1, (door_y - 1) // 2, 7, 1))
     for x in (4, w - 7):
         draw.rect(stamp, '#674938', (x, eave + 2, 3, 4))
         draw.rect(stamp, '#e6ba76', (x + 1, eave + 3, 1, 2))
