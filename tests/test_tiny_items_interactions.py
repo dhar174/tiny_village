@@ -55,6 +55,43 @@ assert not EatAction('food', graph_manager=graph).execute(character, graph)
 assert inventory.count_food_items_total() == 0 and node['hunger_level'] == 7
 ''')
 
+    def test_atomic_item_action_entry_point_still_requires_stock(self):
+        self.world('''
+inventory = own()
+action = EatAction('Bread', graph_manager=graph)
+assert not action.execute_atomic_for_actor(character, graph)
+assert node['hunger_level'] == 14 and node['energy'] == 20
+inventory.add_item(food())
+assert action.execute_atomic_for_actor(character, graph)
+assert inventory.count_food_items_total() == 0
+assert node['hunger_level'] == 12 and node['energy'] == 21
+''')
+
+    def test_default_food_interaction_refresh_preserves_custom_and_empty_lists(self):
+        self.world('''
+from uuid import uuid4
+stack = food()
+interactions = stack.get_possible_interactions()
+original = interactions[0]
+custom = Action('Inspect', [], [])
+interactions.insert(0, custom)
+stack.set_id(uuid4())
+assert interactions[1].food_id == stack.uuid
+stack.set_calories(50)
+assert stack.get_possible_interactions() is interactions
+assert interactions[0] is custom and interactions[1] is not original
+inventory = own(food_items=[stack])
+assert invoke_action(interactions[1], character, graph)
+assert inventory.count_food_items_total() == 0 and node['hunger_level'] == 9
+interactions[:] = [custom]
+stack.set_calories(30)
+assert stack.get_possible_interactions() is interactions and interactions == [custom]
+interactions.clear()
+stack.set_id(uuid4())
+stack.set_calories(70)
+assert stack.get_possible_interactions() is interactions and not interactions
+''')
+
     def test_equip_and_wear_discovery_never_changes_stock(self):
         self.world('''
 tool = ToolItem('Hammer', '', 1, 1, 2, action_system=system)
@@ -147,6 +184,23 @@ assert inventory.count_food_items_total() == 0 and node['hunger_level'] == 9
 assert controller._last_action_result['verified_success']
 ''')
 
+    def test_controller_planning_can_select_food_beyond_daily_ranking_limit(self):
+        self.world('''
+from tiny_strategy_manager import PlanRequest
+first, second = food(calories=10), food(calories=10)
+third = FoodItem('Roast', '', 1, True, 1, 1, system, calories=100)
+inventory = own(food_items=[first, second, third])
+goal = Goal('Eat to target', character, character, 1, 'eat',
+            {False: [Condition('hunger', 'hunger_level', character, 4, '<=')]},
+            None, None, None, None, None, None, [], graph, 'basic', {'hunger_level': -4})
+assert controller.queue_plan_request(PlanRequest(character.uuid, goal))
+controller.update_game_state(1)
+status = controller.get_plan_execution_state(character)
+assert status['phase'] == 'COMPLETE' and status['cursor'] == 1, status
+assert inventory.count_food_items_total() == 2 and third.quantity == 0
+assert first.quantity == second.quantity == 1 and node['hunger_level'] == 4
+''')
+
     def test_interpreter_craft_route_rejects_unknown_recipe_and_crafts_default(self):
         self.world('''
 from tiny_output_interpreter import OutputInterpreter
@@ -173,6 +227,48 @@ action = interpreter.interpret(parsed, character.uuid)
 assert invoke_action(action, character, graph)
 assert inventory.food_items == [bread] and pear.quantity == 0
 assert node['hunger_level'] == 6
+''')
+
+    def test_live_interpreter_never_substitutes_a_different_item_action(self):
+        self.world('''
+import json
+from actions import CraftItemAction
+from tiny_output_interpreter import OutputInterpreter
+bread = food()
+pear = FoodItem('Pear', '', 1, True, 1, 1, system, calories=80)
+wood = ResourceItem('Wood', '', 1, 1, 2, action_system=system, resource_type='wood')
+inventory = own(food_items=[bread, pear], resources_items=[wood])
+interpreter = OutputInterpreter(graph_manager=graph)
+choices = [bread.get_possible_interactions()[0], pear.get_possible_interactions()[0],
+           CraftItemAction(graph_manager=graph)]
+def choose(action, **parameters):
+    planned, = interpreter.interpret_response(json.dumps({'action': action, 'parameters': parameters}),
+                                              character, choices)
+    return invoke_action(planned, character, graph)
+assert choose('Eat', item_name='Pear')
+assert inventory.food_items == [bread] and node['hunger_level'] == 6
+assert not choose('Eat', item_name='missing')
+assert not choose('CraftItem', recipe_id='unrecognized')
+assert not choose('Craft Wooden Tool', recipe_id='unrecognized')
+assert bread.quantity == 1 and wood.quantity == 2 and not inventory.tools_items
+duplicate = food(calories=40)
+inventory.food_items.append(duplicate)
+assert not choose('Eat', item_name='Bread')
+choose('Eat')
+planned, = interpreter.interpret_response('???', character, choices)
+invoke_action(planned, character, graph)
+assert bread.quantity == duplicate.quantity == 1 and node['hunger_level'] == 6
+assert wood.quantity == 2 and not inventory.tools_items
+''')
+
+    def test_bound_wood_recipe_spends_selected_stack_first(self):
+        self.world('''
+first = ResourceItem('Wood', '', 1, 1, 3, action_system=system, resource_type='wood')
+selected = ResourceItem('Oak', '', 1, 1, 1, action_system=system, resource_type='wood')
+inventory = own(resources_items=[first, selected])
+assert invoke_action(selected.get_possible_interactions()[0], character, graph)
+assert selected.quantity == 0 and first.quantity == 2 and inventory.resources_items == [first]
+assert inventory.count_tools_items_total() == 1
 ''')
 
     def test_planner_does_not_allow_other_actions_to_write_projected_food(self):

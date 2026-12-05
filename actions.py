@@ -1877,6 +1877,9 @@ def is_wood_resource(item):
 class _OwnedInventoryAction(Action):
     """Live item actions stage a stock change and commit actor effects once."""
 
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
     def execute(self, character=None, graph_manager=None):
         from tiny_items import ItemInventory
 
@@ -2018,8 +2021,11 @@ class CraftItemAction(_OwnedInventoryAction):
             raise _ItemUnavailable('Unknown crafting recipe')
         woods = [item for item in inventory.get_resources_items()
                  if is_wood_resource(item) and _usable_stock(item)]
-        if self.resource_id is not None and sum(item.uuid == self.resource_id for item in woods) != 1:
-            raise _ItemUnavailable('Selected wood stack is not available')
+        if self.resource_id is not None:
+            selected = [item for item in woods if item.uuid == self.resource_id]
+            if len(selected) != 1:
+                raise _ItemUnavailable('Selected wood stack is not available')
+            woods = selected + [item for item in woods if item is not selected[0]]
         remaining, debits = 2, []
         for item in woods:
             amount = min(remaining, item.get_quantity())

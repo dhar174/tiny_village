@@ -353,7 +353,8 @@ class FoodItem(ItemObject):
         self.perishable = perishable
         self.cooked = cooked
         self.type_specific_attributes = True
-        self.possible_interactions = [self._eat_interaction()]
+        self._default_eat_interaction = self._eat_interaction()
+        self.possible_interactions = [self._default_eat_interaction]
 
     def __repr__(self):
         return f"FoodItem({self.name}, {self.description}, {self.value}, {self.weight}, {self.quantity}, {self.calories})"
@@ -417,9 +418,23 @@ class FoodItem(ItemObject):
     def get_calories(self):
         return self.calories
 
+    def _refresh_default_eat_interaction(self):
+        previous = self._default_eat_interaction
+        slots = [index for index, action in enumerate(self.possible_interactions)
+                 if action is previous]
+        if slots:
+            self._default_eat_interaction = self._eat_interaction()
+            for index in slots:
+                self.possible_interactions[index] = self._default_eat_interaction
+
+    def set_id(self, id):
+        super().set_id(id)
+        self._refresh_default_eat_interaction()
+        return self.uuid
+
     def set_calories(self, calories):
         self.calories = calories
-        self.possible_interactions = [self._eat_interaction()]
+        self._refresh_default_eat_interaction()
         return self.calories
 
     def get_type_specific_attributes(self):

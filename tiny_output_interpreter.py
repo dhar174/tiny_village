@@ -14,6 +14,8 @@ from actions import (
     OfferComplimentAction,
     EatAction,
     CraftItemAction,
+    EquipToolAction,
+    WearClothingAction,
     GoToLocationAction,
     NoOpAction,
     BuyFoodAction,
@@ -419,37 +421,47 @@ class OutputInterpreter:
         Returns:
             List of Action objects to execute
         """
+        actor_id = getattr(character, 'uuid', None) or getattr(character, 'id', character.name)
+        owned_item_types = (EatAction, CraftItemAction, EquipToolAction, WearClothingAction)
+        other_actions = [action for action in potential_actions or ()
+                         if not isinstance(action, owned_item_types)]
         try:
-            # Step 1: Parse the LLM response
             parsed_response = self.parse_llm_response(llm_response_text)
+            name = parsed_response['action'].strip()
+            params = parsed_response['parameters']
+            normalized = name.casefold()
+            canonical = {'eat': 'Eat', 'eat_food': 'Eat',
+                         'craftitem': 'CraftItem', 'craft_item': 'CraftItem'}.get(normalized)
+            if canonical is not None:
+                return [self.interpret({**parsed_response, 'action': canonical}, actor_id)]
 
-            # Step 2: Try to match with potential actions first (preferred path)
-            selected_action = self._match_with_potential_actions(
-                parsed_response, potential_actions
-            )
+            # Exact labels can preserve a known binding. Never infer an item from
+            # a fuzzy or fallback match, or disregard a supplied selector.
+            item_matches = [action for action in potential_actions or ()
+                            if isinstance(action, owned_item_types)
+                            and action.name.casefold() == normalized]
+            if item_matches:
+                if (any(isinstance(action, EatAction) for action in item_matches)
+                        and {'item_name', 'food_type'}.intersection(params)):
+                    return [self.interpret({**parsed_response, 'action': 'Eat'}, actor_id)]
+                if (any(isinstance(action, CraftItemAction) for action in item_matches)
+                        and {'recipe_id', 'item_type', 'item'}.intersection(params)):
+                    return [self.interpret({**parsed_response, 'action': 'CraftItem'}, actor_id)]
+                if len(item_matches) == 1:
+                    return item_matches
+                return [NoOpAction(initiator_id=actor_id, reason='ambiguous_item_action')]
+
+            selected_action = self._match_with_potential_actions(parsed_response, other_actions)
             if selected_action:
                 return [selected_action]
 
-            # Step 3: Fall back to general interpretation
-            interpreted_action = self.interpret(
-                parsed_response, getattr(character, "id", character.name)
-            )
+            interpreted_action = self.interpret(parsed_response, actor_id)
             if interpreted_action:
                 return [interpreted_action]
 
-            # Step 4: Ultimate fallback - return the first potential action
-            if potential_actions and len(potential_actions) > 0:
-                return [potential_actions[0]]
-
-            # Step 5: Last resort - create a NoOp action
-            return [NoOpAction(initiator_id=getattr(character, "id", character.name))]
-
         except Exception as e:
             logger.error(f"Error interpreting response for {character.name}: {e}")
-            # Return first potential action as safe fallback
-            if potential_actions and len(potential_actions) > 0:
-                return [potential_actions[0]]
-            return [NoOpAction(initiator_id=getattr(character, "id", character.name))]
+        return [other_actions[0] if other_actions else NoOpAction(initiator_id=actor_id)]
 
     def _validate_structured_output(
         self, parsed: Union[Dict[str, Any], StructuredLLMOutput], raw: Optional[str] = None
