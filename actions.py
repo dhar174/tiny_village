@@ -1920,6 +1920,7 @@ class _OwnedInventoryAction(Action):
             if not isinstance(inventory, ItemInventory) or not self.preconditions_met(State(state)):
                 return False
             debits, output, effects = self._prepare_item_use(inventory, state)
+            effects = [*effects, *self._usage_effects(state, manager)]
             if (not debits and output is None and state.get('inventory') is inventory
                     and actor.inventory is inventory
                     and all(getattr(actor, effect['attribute'], None) == effect['change_value']
@@ -1936,6 +1937,9 @@ class _OwnedInventoryAction(Action):
             logger.warning('Cannot execute item action %s: %s', self.name, error)
             return False
         return True
+
+    def _usage_effects(self, state, manager):
+        return ()
 
     def _commit_item_use(self, actor, manager, inventory, debits, output, effects):
         transaction = Action(
@@ -1984,6 +1988,17 @@ class EatAction(_OwnedInventoryAction):
             {'targets': ['initiator'], 'attribute': 'hunger_level', 'change_value': hunger_delta},
             {'targets': ['initiator'], 'attribute': 'energy', 'change_value': 1},
         ]
+
+    def _usage_effects(self, state, manager):
+        changes = {'meals_consumed': 1}
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is not None:
+            slot = economy.meal_slot
+            if state.get('last_meal_slot', -1) >= slot:
+                raise _ItemUnavailable('The actor has already eaten this interval')
+            changes['last_meal_slot'] = f'set:{slot}'
+        return [{'targets': ['initiator'], 'attribute': name, 'change_value': value}
+                for name, value in changes.items()]
 
     def _prepare_item_use(self, inventory, state):
         eligible = _eligible_food(inventory)
@@ -2133,88 +2148,89 @@ class NoOpAction(Action):
         )
 
 
-class BuyFoodAction(Action):
-    def __init__(self, food_type="food", initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+class TradeAction(Action):
+    """An explicit buyer, seller, and owned stack. No fallback mint or purchase."""
 
-        super().__init__(
-            name="BuyFood",
-            initiator=initiator_id,
-            target=food_type,
-            cost=kwargs.get("cost", 0.3),
-            preconditions=kwargs.get("preconditions", []),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "money", "change_value": -5},
-                    {
-                        "targets": ["initiator"],
-                        "attribute": "inventory",
-                        "change_value": f"add:{food_type}", # Base execute handles "add:"
-                    },
-                ],
-            ),
-            **filtered_kwargs,
-        )
-        self.food_type = food_type
-    # No execute override needed
+    def __init__(self, seller_id, item_key, initiator_id=None, *, quantity=1,
+                 unit_price=None, graph_manager=None):
+        super().__init__('Trade', [], [], cost=0.3, initiator=initiator_id,
+                         target=seller_id, graph_manager=graph_manager)
+        self.item_key = item_key
+        self.quantity = quantity
+        self.unit_price = unit_price
+        self.food_only = False
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is None or self.target is None:
+            return False
+        return economy.trade_item(self.target, identifier, self.item_key,
+                                  quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only)
+
+
+class BuyFoodAction(TradeAction):
+    def __init__(self, food_type='food', initiator_id=None, *, seller_id=None,
+                 quantity=1, unit_price=None, graph_manager=None, **kwargs):
+        super().__init__(seller_id, food_type, initiator_id, quantity=quantity,
+                         unit_price=unit_price, graph_manager=graph_manager)
+        self.name, self.food_type, self.food_only = 'BuyFood', food_type, True
 
 
 class WorkAction(Action):
-    def __init__(self, job_type="current_job", initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-            "graph_manager",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+    """Select a real shift; the job manager owns its settlement and receipt."""
 
-        super().__init__(
-            name="Work",
-            initiator=initiator_id,
-            target=job_type,
-            cost=kwargs.get("cost", 0.4),
-            preconditions=kwargs.get("preconditions", [Condition("HasEnergyToWork", "energy", None, 2)]),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "wealth_money", "change_value": 20},
-                    {"targets": ["initiator"], "attribute": "energy", "change_value": -2},
-                    {
-                        "targets": ["initiator"],
-                        "attribute": "job_performance",
-                        "change_value": 1,
-                    },
-                ],
-            ),
-            **filtered_kwargs,
-        )
+    def __init__(self, job_type='current_job', initiator_id=None, *, occurrence=None,
+                 graph_manager=None, **kwargs):
+        super().__init__('Work', [], [], cost=0.4, initiator=initiator_id,
+                         graph_manager=graph_manager)
         self.job_type = job_type
-    # No execute override needed
+        self.occurrence = occurrence
+        self.planning_shift = False
+
+    @classmethod
+    def for_actor(cls, character, graph_manager):
+        economy = getattr(graph_manager, 'economic_simulation', None)
+        if economy is None:
+            return None
+        try:
+            role, shift, wages = economy.jobs.shift_offer(character)
+        except ValueError:
+            return None
+        action = cls(role.job_name, occurrence=economy.work_slot, graph_manager=graph_manager)
+        action.name = f'Work as {role.job_name}'
+        action.planning_shift = True
+        action.preconditions = [Condition('Enough energy', 'energy', None, shift.energy_cost),
+                                Condition('New work slot', 'last_work_slot', None, action.occurrence, 'lt')]
+        action.effects = [{'targets': ['initiator'], 'attribute': field, 'change_value': value}
+                          for field, value in (('wealth_money', wages), ('energy', -shift.energy_cost),
+                                               ('hunger_level', shift.hunger_cost),
+                                               ('job_performance', shift.performance_gain),
+                                               ('last_work_slot', f'set:{action.occurrence}'))]
+        return action
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        from tiny_jobs import JobManager
+
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        try:
+            actor = resolve_registered_actor(manager, identifier)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is not None and self.occurrence is None:
+            self.occurrence = economy.work_slot
+        jobs = economy.jobs if economy is not None else JobManager()
+        job = None if self.job_type == 'current_job' else self.job_type
+        return jobs.perform_job(actor, job=job, occurrence=self.occurrence)['success']
 
 
 class SleepAction(Action):

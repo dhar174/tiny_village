@@ -3,6 +3,7 @@ import logging
 import math
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
@@ -550,6 +551,8 @@ class JobManager:
 
     def get_character_job(self, character):
         job = self._actor_state(character)['job']
+        if isinstance(job, str):
+            job = self.get_job_role_details(job)
         if isinstance(job, JobRoles) and job.get_job_name() != 'Unemployed':
             return job
         return None
@@ -731,21 +734,40 @@ class JobManager:
     def _shift_wages(cls, role, hours):
         return float(round(cls._annual_salary(role) * hours / WORK_HOURS_PER_YEAR, 2))
 
-    def perform_job(self, character, job=None, action_name=None, hours_worked=None):
-        """Execute one supported shift without routing through legacy Work effects."""
+    def shift_offer(self, character):
+        active = self.get_character_job(character)
+        if active is None:
+            raise ValueError('Character has no assigned job')
+        role = self._work_role(active)
+        shift = _WORK_SHIFTS.get(role.job_name)
+        if shift is None:
+            raise ValueError('Requested work action is unavailable for this role')
+        return role, shift, self._shift_wages(role, shift.hours)
+
+    def perform_job(self, character, job=None, action_name=None, hours_worked=None, *, occurrence=None):
+        """Settle the actor's work slot and inventory, or leave the slot retryable."""
         from actions import Action, Condition
+        from runtime_recovery import WorldIntegrityError, note_attempt_failure
         from tiny_characters import CharacterSkills
+        from tiny_economic_simulation import credit_cents, credits
+        from tiny_items import FoodItem, ItemInventory
 
         state = self._actor_state(character)
-        active_job = self.get_character_job(character)
-        if active_job is None:
-            return {'success': False, 'reason': 'Character has no assigned job'}
+        economy = getattr(character.graph_manager, 'economic_simulation', None)
         try:
-            role = self._work_role(active_job)
+            if economy is not None:
+                slot = economy.work_slot
+                if occurrence is None:
+                    occurrence = slot
+                if occurrence != slot:
+                    raise ValueError('Work occurrence is not in the current slot')
+            if occurrence is not None and (type(occurrence) is not int or occurrence < 0
+                                           or state.get('last_work_slot', -1) >= occurrence):
+                raise ValueError('Work occurrence has already settled or is invalid')
+            role, shift, wages = self.shift_offer(character)
             if job is not None and self._work_role(job).job_name != role.job_name:
                 raise ValueError('Requested job role does not match the assignment')
-            shift = _WORK_SHIFTS.get(role.job_name)
-            if shift is None or (action_name is not None and action_name != shift.name):
+            if action_name is not None and action_name != shift.name:
                 raise ValueError('Requested work action is unavailable for this role')
             if hours_worked is not None and (
                 type(hours_worked) not in (int, float) or hours_worked != shift.hours
@@ -753,8 +775,13 @@ class JobManager:
                 raise ValueError(f'{shift.name} requires a {shift.hours}-hour shift')
             if not math.isfinite(state['energy']) or state['energy'] < shift.energy_cost:
                 raise ValueError('Not enough energy for this work shift')
-            wages = self._shift_wages(role, shift.hours)
             experience = normalize_job_experience_hours(state.get('job_experience_hours', {}))
+            balance = credits(credit_cents(state['wealth_money']) + credit_cents(wages))
+            issued = credits(credit_cents(state.get('work_wages_credited', 0)) + credit_cents(wages))
+            inventory = state.get('inventory')
+            if shift.goods and (not isinstance(inventory, ItemInventory)
+                                or any(name != 'food' for name, _ in shift.goods)):
+                raise ValueError('Work cannot deposit its goods in a native inventory')
         except (TypeError, ValueError) as error:
             return {'success': False, 'reason': str(error)}
 
@@ -767,16 +794,25 @@ class JobManager:
         role_key = _credential_key(role.job_name)
         experience_after = {name: hours for name, hours in experience.items() if _credential_key(name) != role_key}
         experience_after[role.job_name] = _experience_for(experience, (role.job_name,)) + shift.hours
-        changes = {
-            'wealth_money': f"set:{round(state['wealth_money'] + wages, 2)}",
+        changes = {'last_work_slot': f'set:{occurrence}'} if occurrence is not None else {}
+        changes.update({
+            'wealth_money': f'set:{balance}',
+            'work_wages_credited': f'set:{issued}',
             'energy': -shift.energy_cost,
             'hunger_level': shift.hunger_cost,
             'job_performance': shift.performance_gain,
             'job_experience_hours': experience_after,
             'work_shifts_completed': 1,
-        }
+        })
+        inventory_change = nullcontext()
         if shift.goods:
             changes['work_goods'] = increments('work_goods', shift.goods)
+            changes['inventory'] = inventory
+            name = 'Farm Produce' if shift is _FARM_SHIFT else 'Prepared Meal'
+            stack = FoodItem(name, 'Produced by a settled shift', 3, True, 1,
+                             dict(shift.goods)['food'], character.action_system, calories=200,
+                             cooked=shift is _MEAL_SHIFT)
+            inventory_change = inventory._item_action_change((), stack)
         if shift.services:
             changes['work_services'] = increments('work_services', shift.services)
         current_skills = state.get('skills', character.skills)
@@ -792,8 +828,15 @@ class JobManager:
                         [{'targets': ['initiator'], 'attribute': field, 'change_value': value}
                          for field, value in changes.items()], cost=shift.hours,
                         initiator=character, graph_manager=character.graph_manager)
-        if not action.execute_atomic_for_actor(character, character.graph_manager):
-            return {'success': False, 'reason': 'Work effects did not settle'}
+        try:
+            with inventory_change:
+                if not action.execute_atomic_for_actor(character, character.graph_manager):
+                    raise ValueError('Work effects did not settle')
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            note_attempt_failure(error)
+            return {'success': False, 'reason': str(error)}
         return {'success': True, 'job_name': role.job_name, 'action': shift.name,
                 'income': wages, 'hours_worked': shift.hours, 'energy_spent': shift.energy_cost,
                 'resource_output': dict(shift.goods), 'service_output': dict(shift.services)}

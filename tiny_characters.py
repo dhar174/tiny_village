@@ -2121,6 +2121,7 @@ class Character:
         self._updating = False  # Flag to prevent recursion
         self._initialized = False  # Flag to prevent recursion
         self.work_action_count = 0 # Added to track work actions
+        self.last_work_slot = -1
 
 
         ActionSystem = importlib.import_module("actions").ActionSystem

@@ -83,6 +83,7 @@ EVENT_CONSEQUENCE_DISPATCH = {
 from typing import Dict, List, Any, Union, Optional
 from tiny_strategy_manager import StrategyManager, PlanRequest, PlanProposal
 from tiny_event_handler import DEFAULT_EVENT_TYPE, EventHandler, Event, event_priority_key, normalize_event
+from tiny_economic_simulation import EconomicSimulation
 from tiny_types import GraphManager
 
 class UIPanel:
@@ -1867,6 +1868,8 @@ class GameplayController:
         self._runtime_actors = {character.uuid: character for character in self.characters.values()}
         self._runtime_map = self.map_controller
         self._runtime_time_manager = self.gametime_manager
+        self.economic_simulation = self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
+        self._runtime_economy = self.economic_simulation
 
         # Log initialization status
         if self.initialization_errors:
@@ -2262,7 +2265,7 @@ class GameplayController:
             try:
                 from tiny_building_manager import BuildingManager
                 
-                self.building_manager = BuildingManager()
+                self.building_manager = BuildingManager(passive_food=False)
                 logger.info("Building management system initialized")
                 
                 # Register existing buildings with the manager
@@ -3534,6 +3537,9 @@ class GameplayController:
         if (self.gametime_manager is not self._runtime_time_manager
                 or (not self.headless and self.map_controller is not self._runtime_map)):
             raise WorldIntegrityError('A required live simulation service binding changed')
+        if (self.economic_simulation is not self._runtime_economy
+                or graph.economic_simulation is not self._runtime_economy):
+            raise WorldIntegrityError('Live economy binding changed')
         if self.characters is None:
             raise WorldIntegrityError('Live Character registry is unavailable')
         if actors:
@@ -3599,6 +3605,11 @@ class GameplayController:
             return
         self._sync_execution_bindings()
         self._planning_time += dt
+        try:
+            self.economic_simulation.advance(self._planning_time)
+        except WorldIntegrityError as error:
+            self._halt_runtime('economy', str(error), cause=error)
+            return
         update_errors = []
 
         # Robust event-driven strategy update using EventHandler
@@ -3666,7 +3677,7 @@ class GameplayController:
         # Update building production and resource management
         if hasattr(self, "building_manager") and self.building_manager:
             try:
-                current_tick = _ticks_ms()
+                current_tick = self._planning_time
                 
                 # Process production for all buildings
                 if self.map_controller and hasattr(self.map_controller, 'buildings'):
@@ -3690,6 +3701,17 @@ class GameplayController:
             except Exception as error:
                 self._halt_runtime('production', 'Production update did not reach a safe boundary', cause=error)
                 return
+
+        try:
+            for character in self.characters.values():
+                meal = self.economic_simulation.due_meal(character)
+                if meal is not None:
+                    self._run_selected_action(meal, character, context=ActionAttemptContext('economy:meal'))
+                    if not self._validate_live_world(actors=True):
+                        return
+        except WorldIntegrityError as error:
+            self._halt_runtime('economy', str(error), cause=error)
+            return
 
         # Note: Event processing and strategy update is now handled above in _process_events_and_drive_strategy
         # No need for separate event processing calls
@@ -4459,24 +4481,7 @@ class GameplayController:
             logger.warning(f"Error updating social networks from event: {e}")
 
     def _update_economic_state_from_event(self, event_name):
-        """Update economic state based on economic events."""
-        try:
-            # Update character wealth and village economic activity
-            for character in self.characters.values():
-                if hasattr(character, 'wealth_money'):
-                    if 'market' in event_name.lower():
-                        # Market events boost everyone's wealth slightly
-                        reward = random.randint(1, 5)
-                        apply_attribute_change(character, self.graph_manager, 'wealth_money',
-                                               lambda current: current + reward)
-                    elif 'trade' in event_name.lower():
-                        # Trade events have bigger economic impact
-                        reward = random.randint(5, 15)
-                        apply_attribute_change(character, self.graph_manager, 'wealth_money',
-                                               lambda current: current + reward)
-                        
-        except Exception as e:
-            logger.warning(f"Error updating economic state from event: {e}")
+        """Compatibility notification hook. Event names do not settle transactions."""
 
     def _apply_strategy_to_character(self, character, strategy):
         """Stage legacy sequences while preserving typed decision dispatch/order."""
@@ -5697,7 +5702,7 @@ class GameplayController:
             "quest_system": "STUB_IMPLEMENTED",
             "skill_progression": "BASIC_IMPLEMENTED",
             "reputation_system": "BASIC_IMPLEMENTED",
-            "economic_simulation": "STUB_IMPLEMENTED",
+            "economic_simulation": "BASIC_IMPLEMENTED",
             "event_driven_storytelling": "BASIC_IMPLEMENTED",
             "character_status_display": "FULLY_IMPLEMENTED",  # NEW: Enhanced character needs tracking
             "village_overview": "FULLY_IMPLEMENTED",  # NEW: Village-wide information panel

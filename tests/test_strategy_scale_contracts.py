@@ -36,32 +36,32 @@ for energy_value, offered in ((29, True), (30, False)):
 print({"sleep_gate": [29, 30]})
 """)
 
-    def test_work_requires_native_30_energy_and_raw_credits(self):
+    def test_work_requires_shift_energy_and_catalog_credits(self):
         self.run_world("""
 from unittest.mock import patch
 from tiny_strategy_manager import StrategyManager
+from tiny_jobs import JobManager
 strategy = StrategyManager(graph_manager=graph)
 node = graph.G.nodes[character]
 class _Home:
     name = "Home"
 character.location = _Home()
-character.job = "Baker"
-node.update(energy=29)
-character.energy = 29
-# #818 review: blocked Work is excluded from daily selection entirely
+JobManager().assign_character_to_job(character, 'Baker')
+node.update(energy=19)
+character.energy = 19
 names_low = [a.name for a in strategy.get_daily_actions(character)]
 assert not any(n.startswith("Work as") for n in names_low), names_low
-node.update(energy=30)
-character.energy = 30
+node.update(energy=20)
+character.energy = 20
 work = next(a for a in strategy.get_daily_actions(character) if a.name.startswith("Work as"))
-assert [(e.get("attribute"), e.get("change_value")) for e in work.effects if isinstance(e, dict)] == [
-    ("money", 20.0), ("energy", -30)]
+assert dict((e['attribute'], e['change_value']) for e in work.effects)['wealth_money'] == 173.08
 start_credits = character.wealth_money
 with patch.object(graph, "update_node_attribute", wraps=graph.update_node_attribute) as writes:
     assert work.execute(str(character.uuid))
-assert node["wealth_money"] == character.wealth_money == start_credits + 20
+assert node["wealth_money"] == character.wealth_money == round(start_credits + 173.08, 2)
 assert node["energy"] == character.energy == 0
-print({"work_gate": [29, 30], "energy": [30, 0]})
+assert node['work_shifts_completed'] == 1
+print({"work_gate": [19, 20], "energy": [20, 0]})
 """)
 
     def test_native_snapshot_parity(self):

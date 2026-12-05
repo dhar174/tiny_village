@@ -26,7 +26,8 @@ from tiny_utility_functions import (
     normalize_job_name,
     Goal,
 )  # evaluate_utility seems to be for plans
-from actions import (Action, EatAction as OwnedEatAction, State, Condition, owned_eat_actions,
+from actions import (Action, EatAction as OwnedEatAction, WorkAction as ShiftAction,
+                     State, Condition, owned_eat_actions,
                      _resolve_action_entity, resolve_registered_actor)
 import logging
 import time
@@ -954,18 +955,12 @@ class StrategyManager:
         # Location and job determine which concrete candidates exist; current
         # energy is a precondition, not a reason to remove a future action.
         char_location_name = "Unknown"  # Default value
-        char_job = "unemployed"  # Default value
 
         if hasattr(character, 'location'):
             char_location_name = getattr(character.location, "name", "Unknown") if character.location else "Unknown"
         elif isinstance(character, dict):
             char_location_name = character.get("location", "Unknown")
             
-        if hasattr(character, 'job'):
-            char_job = character.job
-        elif isinstance(character, dict):
-            char_job = character.get("job", "unemployed")
-
         LOW_ENERGY_THRESHOLD = 30  # Native 0-100 energy (0-1 constants × 100, #740)
 
         # Add actions that can improve satisfaction and energy to match common goals (native 0-100, #740)
@@ -1021,27 +1016,9 @@ class StrategyManager:
                                                      LOW_ENERGY_THRESHOLD, '<')])
             )  # Sleep itself has no direct cost other than time
 
-        # Work Action
-        if char_job and char_job != "unemployed":
-            job_name = char_job
-            if hasattr(char_job, "job_title"):
-                job_name = char_job.job_title
-            elif not isinstance(char_job, str):
-                job_name = str(char_job)
-                
-            work_effects = [
-                {"targets": ["initiator"], "attribute": "money", "change_value": 20.0},  # Credits are unscaled (#740)
-                {"targets": ["initiator"], "attribute": "energy", "change_value": -30},  # 0-1 fraction × 100 (#740)
-            ]
-            potential_actions.append(
-                WorkAction(
-                    name=f"Work as {job_name}",
-                    preconditions=[Condition("HasEnergyToWork", "energy", None, LOW_ENERGY_THRESHOLD)],
-                    effects=work_effects,
-                    cost=0.2,
-                    graph_manager=self.graph_manager,
-                )
-            )  # Requires native energy >= 30 (#740); cost unchanged
+        work = ShiftAction.for_actor(character, self.graph_manager)
+        if work is not None:
+            potential_actions.append(work)
 
 
         return potential_actions
@@ -1317,7 +1294,13 @@ class StrategyManager:
                 tuple(self.action_key(action, request.actor_uuid) for action in request.extra_actions))
 
     def request_candidates(self, request):
-        return self._get_planning_actions(self.resolve_actor(request.actor_uuid), request.extra_actions)
+        candidates = self._get_planning_actions(self.resolve_actor(request.actor_uuid), request.extra_actions)
+        if request.source.startswith('event:'):
+            # A notification can request a project response, but it does not
+            # authorize new wages. Scheduled shifts carry their own slot.
+            candidates = [action for action in candidates if not isinstance(action, ShiftAction)
+                          or any(action is explicit for explicit in request.extra_actions)]
+        return candidates
 
     def candidate_keys(self, request):
         keys = set()

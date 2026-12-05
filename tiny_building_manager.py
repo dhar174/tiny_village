@@ -347,11 +347,12 @@ class BuildingManager:
         },
     }
     
-    def __init__(self):
+    def __init__(self, *, passive_food=True):
         """Initialize the building manager."""
         self.building_resources: Dict[str, ResourcePool] = {}
         self.last_production_tick: Dict[str, int] = {}
         self.service_history: List[Dict[str, Any]] = []
+        self.passive_food = passive_food
         
     def register_building(self, building_id: str, building_type: str) -> None:
         """
@@ -408,6 +409,9 @@ class BuildingManager:
         prod_config = self.BUILDING_PRODUCTION.get(building_type)
         if not prod_config:
             return False
+        if not self.passive_food and ResourceType.FOOD in prod_config.get('produces', {}):
+            # In the live economy staffed shifts own new food production.
+            return False
         
         # Check if it's time to produce
         last_tick = self.last_production_tick.get(building_id, 0)
@@ -416,6 +420,9 @@ class BuildingManager:
         
         # Process consumption first
         resources = self.building_resources[building_id]
+        if any(resources.get(resource_type) < amount
+               for resource_type, amount in prod_config.get('consumes', {}).items()):
+            return False
         for resource_type, amount in prod_config.get("consumes", {}).items():
             if not resources.consume(resource_type, amount):
                 logger.debug(f"Building {building_id} cannot produce - insufficient {resource_type.value}")
