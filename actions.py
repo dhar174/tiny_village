@@ -1182,6 +1182,57 @@ class Action:
                 return False
         return True
 
+    def execute_atomic_for_actor(self, character, graph_manager):
+        """Commit a batch of declarative initiator effects or restore its fields.
+
+        This opt-in path does not support callbacks or effects on other targets.
+        Ordinary actions retain their existing failure and recovery semantics.
+        """
+        actor = resolve_registered_actor(graph_manager, character)
+        node = graph_manager.resolve_node(actor, 'character')
+        graph = graph_manager.G
+        world = graph_manager.world_state
+        data = graph.nodes[node]
+        fields = set()
+        for descriptor in self.effects:
+            effect = _AttributeEffect(descriptor)
+            if list(effect.targets) != ['initiator'] or effect.is_dynamic(actor):
+                raise ValueError('Atomic actor effects must be declarative initiator effects')
+            fields.add(effect.attribute)
+        aliases = {alias for alias, field in _ATTRIBUTE_ALIASES.items() if field in fields}
+        prior_object = {field: vars(actor).get(field, _MISSING) for field in fields}
+        prior_graph = {field: data.get(field, _MISSING) for field in fields | aliases}
+
+        def restore():
+            if (graph_manager.G is not graph or graph_manager.world_state is not world
+                    or world.graph is not graph or graph.nodes[node] is not data):
+                raise WorldIntegrityError('Atomic actor effect lost its graph binding')
+            for store, before in ((vars(actor), prior_object), (data, prior_graph)):
+                for field, value in before.items():
+                    if value is _MISSING:
+                        store.pop(field, None)
+                    else:
+                        store[field] = value
+                if any(store.get(field, _MISSING) is not value for field, value in before.items()):
+                    raise WorldIntegrityError('Cannot verify atomic actor effect restoration')
+
+        try:
+            success = Action.execute(self, character=actor, graph_manager=graph_manager)
+        except Exception as error:
+            try:
+                restore()
+            except Exception as restore_error:
+                raise WorldIntegrityError('Atomic actor effect restoration failed',
+                                          restoration_error=restore_error) from error
+            raise
+        if not success:
+            try:
+                restore()
+            except Exception as error:
+                raise WorldIntegrityError('Atomic actor effect restoration failed',
+                                          restoration_error=error) from error
+        return success
+
     def _prepare_attribute_effects(self, actor, actor_node):
         prepared = []
         projected = {}

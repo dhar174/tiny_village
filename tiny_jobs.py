@@ -1,5 +1,36 @@
 import json
 import logging
+import math
+import re
+from copy import copy
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+
+JOB_ROLE_CATALOG = Path(__file__).resolve().with_name('job_roles.json')
+
+
+@dataclass(frozen=True)
+class JobShift:
+    name: str
+    goods: tuple[tuple[str, int], ...] = ()
+    services: tuple[tuple[str, int], ...] = ()
+    hours: int = 8
+    energy_cost: int = 20  # Native need units (0–100).
+    hunger_cost: int = 20
+    performance_gain: int = 4
+
+
+_FARM_SHIFT = JobShift('WorkAtFarm', goods=(('food', 6),))
+_MEAL_SHIFT = JobShift('PrepareMeals', goods=(('food', 4),), services=(('hospitality', 2),))
+_WORK_SHIFTS = {
+    'Farmer': _FARM_SHIFT,
+    'Gardener': _FARM_SHIFT,
+    'Chef': _MEAL_SHIFT,
+    'Baker': _MEAL_SHIFT,
+    'Teacher': JobShift('TeachVillagers', services=(('education', 4),)),
+}
 
 
 class JobRoles:
@@ -161,7 +192,7 @@ class JobRoles:
 
 class JobRules:
     def __init__(self):
-        with open("job_roles.json") as source:
+        with JOB_ROLE_CATALOG.open(encoding='utf-8') as source:
             job_roles = json.load(source)
         # Use exactly the parser's accepted matches for diagnostics, too.
         # E.g. Customer Service legitimately contains Customer Service Representative.
@@ -172,7 +203,11 @@ class JobRules:
             if isinstance(data, dict)
             and (role.lower() in key.lower() or key.lower() in role.lower())
         ]
-        self.ValidJobRoles = [JobRoles(key, *data.values()) for _, key, data in entries]
+        self.ValidJobRoles = [
+            JobRoles(key, data['title'], data['description'], data['salary'], data['skills'],
+                     data['education'], data['experience'], data['associated character motives'])
+            for _, key, data in entries
+        ]
         job_count = len(job_roles["jobs"])
         if job_count != len(entries):
             logging.error(
@@ -416,13 +451,154 @@ class JobManager:
         return self.job_rules
 
     def get_job_role(self, job_name: str):
-        return self.job_rules.check_job_name_validity(job_name)
+        try:
+            self.get_job_role_details(job_name)
+        except ValueError:
+            return False
+        return True
 
     def get_job_role_details(self, job_name: str):
-        for job_role in self.job_rules.ValidJobRoles:
-            if job_role.get_job_name() == job_name:
-                return job_role
-        return self.job_rules.ValidJobRoles[0]
+        if not isinstance(job_name, str) or not (key := job_name.strip().casefold()):
+            raise ValueError(f'Invalid job role: {job_name!r}')
+        roles = self.job_rules.ValidJobRoles
+        matches = [role for role in roles if role.get_job_name().casefold() == key]
+        if not matches:
+            matches = [role for role in roles if role.job_title.casefold() == key]
+        if len(matches) != 1:
+            raise ValueError(f'Unknown or ambiguous job role: {job_name!r}')
+        return matches[0]
+
+    @staticmethod
+    def _actor_state(character):
+        from actions import resolve_registered_actor
+
+        manager = character.graph_manager
+        resolve_registered_actor(manager, character)
+        return manager.G.nodes[manager.resolve_node(character, 'character')]
+
+    def get_character_job(self, character):
+        job = self._actor_state(character)['job']
+        if isinstance(job, JobRoles) and job.get_job_name() != 'Unemployed':
+            return job
+        return None
+
+    def _work_role(self, job):
+        if isinstance(job, Job) and not job.available:
+            raise ValueError(f'Job role is unavailable: {job.get_job_name()}')
+        role = self.get_job_role_details(job.get_job_name() if isinstance(job, JobRoles) else job)
+        if role.get_job_name() == 'Unemployed':
+            raise ValueError('Unemployed is not an assignable job role')
+        return role
+
+    @staticmethod
+    def _matching_skills(skills, role):
+        actual = {name.casefold() for name, level in skills.items() if level > 0}
+        return [name for name in role.job_skills if name.casefold() in actual]
+
+    def apply_for_job(self, character, job, *, auto_accept=True):
+        state = self._actor_state(character)
+        try:
+            role = self._work_role(job)
+        except ValueError as error:
+            return {'accepted': False, 'qualified': False, 'job': None, 'reason': str(error)}
+        # Freshly registered characters may not yet have a graph skills field.
+        matching = self._matching_skills(state.get('skills', character.skills), role)
+        # The catalog expresses education and prior experience as free text.
+        # The starter can evaluate known skills without inventing credentials.
+        qualified = not role.job_skills or bool(matching)
+        assigned = self.assign_character_to_job(character, role) if qualified and auto_accept else None
+        return {'accepted': assigned is not None, 'qualified': qualified, 'job': assigned,
+                'matching_skills': matching,
+                'missing_skills': [name for name in role.job_skills if name not in matching]}
+
+    def assign_character_to_job(self, character, job):
+        """Assign a catalog role explicitly, bypassing application screening."""
+        role = self._work_role(job)
+        current = self.get_character_job(character)
+        if isinstance(current, Job) and current.available and current.job_name == role.job_name:
+            return current
+        assigned = Job(role.job_name, role.job_description, role.job_salary, list(role.job_skills),
+                       role.job_education, role.req_job_experience, list(role.job_motives),
+                       job_title=role.job_title, location=role.location)
+        return character.set_job(assigned)
+
+    def leave_job(self, character):
+        current = self.get_character_job(character)
+        if current is not None:
+            character.set_job(self.get_job_role_details('Unemployed'))
+        return current
+
+    @staticmethod
+    def _shift_wages(role, hours):
+        # The catalog uses annual salaries, including a labeled unpaid role.
+        salary = re.fullmatch(r'\$([\d,]+)(?: \(unpaid position\))?', str(role.job_salary))
+        if not salary:
+            raise ValueError(f'Invalid salary for job role {role.job_name}')
+        annual = Decimal(salary[1].replace(',', ''))
+        return float(round(annual * hours / (8 * 260), 2))
+
+    def perform_job(self, character, job=None, action_name=None, hours_worked=None):
+        """Execute one supported shift without routing through legacy Work effects."""
+        from actions import Action, Condition
+        from tiny_characters import CharacterSkills
+
+        state = self._actor_state(character)
+        active_job = self.get_character_job(character)
+        if active_job is None:
+            return {'success': False, 'reason': 'Character has no assigned job'}
+        try:
+            role = self._work_role(active_job)
+            if job is not None and self._work_role(job).job_name != role.job_name:
+                raise ValueError('Requested job role does not match the assignment')
+            shift = _WORK_SHIFTS.get(role.job_name)
+            if shift is None or (action_name is not None and action_name != shift.name):
+                raise ValueError('Requested work action is unavailable for this role')
+            if hours_worked is not None and (
+                type(hours_worked) not in (int, float) or hours_worked != shift.hours
+            ):
+                raise ValueError(f'{shift.name} requires a {shift.hours}-hour shift')
+            if not math.isfinite(state['energy']) or state['energy'] < shift.energy_cost:
+                raise ValueError('Not enough energy for this work shift')
+            wages = self._shift_wages(role, shift.hours)
+        except (TypeError, ValueError) as error:
+            return {'success': False, 'reason': str(error)}
+
+        def increments(field, entries):
+            totals = dict(state.get(field, {}))
+            for name, quantity in entries:
+                totals[name] = totals.get(name, 0) + quantity
+            return totals
+
+        changes = {
+            'wealth_money': f"set:{round(state['wealth_money'] + wages, 2)}",
+            'energy': -shift.energy_cost,
+            'hunger_level': shift.hunger_cost,
+            'job_performance': shift.performance_gain,
+            'job_experience_hours': increments('job_experience_hours', ((role.job_name, shift.hours),)),
+            'work_shifts_completed': 1,
+        }
+        if shift.goods:
+            changes['work_goods'] = increments('work_goods', shift.goods)
+        if shift.services:
+            changes['work_services'] = increments('work_services', shift.services)
+        current_skills = state.get('skills', character.skills)
+        matching = {name.casefold() for name in self._matching_skills(current_skills, role)}
+        if matching:
+            skills = [copy(skill) for skill in current_skills.get_skills()]
+            for skill in skills:
+                if skill.name.casefold() in matching:
+                    skill.level += 1
+            changes['skills'] = CharacterSkills(skills)
+        action = Action(shift.name, [Condition('Enough energy', 'energy', character,
+                                                shift.energy_cost, 'ge')],
+                        [{'targets': ['initiator'], 'attribute': field, 'change_value': value}
+                         for field, value in changes.items()], cost=shift.hours,
+                        initiator=character, graph_manager=character.graph_manager)
+        if not action.execute_atomic_for_actor(character, character.graph_manager):
+            return {'success': False, 'reason': 'Work effects did not settle'}
+        return {'success': True, 'job_name': role.job_name, 'action': shift.name,
+                'income': wages, 'hours_worked': shift.hours, 'energy_spent': shift.energy_cost,
+                'resource_output': dict(shift.goods), 'service_output': dict(shift.services)}
 
     def get_job_role_skills(self, job_name: str):
         job_role = self.get_job_role_details(job_name)
