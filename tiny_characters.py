@@ -30,7 +30,7 @@ from actions import (
 from tiny_event_handler import Event
 import tiny_utility_functions as goap_planner
 from tiny_goap_system import GOAPPlanner
-from tiny_jobs import JobRoles, JobRules, Job
+from tiny_jobs import JobRoles, JobRules, Job, normalize_education_credentials, normalize_job_experience_hours
 
 
 from tiny_util_funcs import ClampedIntScore, tweener
@@ -2114,6 +2114,8 @@ class Character:
         physical_beauty: int = random.randint(0, 100),
         *,
         memory_mode: str = "full",
+        education_credentials=(),
+        job_experience_hours=None,
     ):
         GraphManager = importlib.import_module("tiny_graph_manager").GraphManager
         self._updating = False  # Flag to prevent recursion
@@ -2294,6 +2296,9 @@ class Character:
         self.current_mood = 50
         self.current_activity = None
         self.skills = CharacterSkills([])
+        self.education_credentials = normalize_education_credentials(education_credentials)
+        self.job_experience_hours = normalize_job_experience_hours(
+            {} if job_experience_hours is None else job_experience_hours)
         self.career_goals = career_goals
         self.short_term_goals = []
         self._uuid = uuid.uuid4()
@@ -3916,6 +3921,8 @@ class Character:
             "romantic_relationships": self.romantic_relationships,
             "exclusive_relationship": self.exclusive_relationship,
             "skills": self.skills,
+            "education_credentials": self.education_credentials,
+            "job_experience_hours": self.job_experience_hours,
             "career_goals": self.career_goals,
             "short_term_goals": self.short_term_goals,
             "location": self.location,

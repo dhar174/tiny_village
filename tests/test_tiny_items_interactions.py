@@ -57,9 +57,13 @@ assert inventory.count_food_items_total() == 0 and node['hunger_level'] == 7
 
     def test_atomic_item_action_entry_point_still_requires_stock(self):
         self.world('''
+from unittest import TestCase
 inventory = own()
 action = EatAction('Bread', graph_manager=graph)
 assert not action.execute_atomic_for_actor(character, graph)
+assert node['hunger_level'] == 14 and node['energy'] == 20
+with TestCase().assertRaisesRegex(ValueError, 'custom atomic'):
+    Action.execute_atomic_actor_batch(((character, action),), graph)
 assert node['hunger_level'] == 14 and node['energy'] == 20
 inventory.add_item(food())
 assert action.execute_atomic_for_actor(character, graph)

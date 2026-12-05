@@ -2717,6 +2717,8 @@ class GameplayController:
                 "age": char_data.get("age", random.randint(18, 65)),
                 "pronouns": char_data.get("pronouns", "they/them"),
                 "job": char_data.get("job", "Unemployed"),
+                "education_credentials": char_data.get("education_credentials", ()),
+                "job_experience_hours": char_data.get("job_experience_hours"),
                 "health_status": char_data.get(
                     "health_status", random.randint(80, 100)
                 ),
@@ -5346,19 +5348,23 @@ class GameplayController:
         finally:
             logger.info("Tiny Village shutting down...")
 
+    @staticmethod
+    def _checkpoint_quest_keys(quests, key_for):
+        return {**quests, **{field: {key_for(key): value for key, value in quests[field].items()}
+                             for field in ('active_quests', 'completed_quests') if field in quests}}
+
     def save_game_state(self, filepath: str) -> bool:
         """Save current game state to file."""
         if not self._validate_live_world(actors=True):
             return False
         try:
-            import json
-            import os
-            
-            # Create saves directory if it doesn't exist
-            save_dir = os.path.dirname(filepath)
-            if save_dir and not os.path.exists(save_dir):
-                os.makedirs(save_dir)
-            
+            from tiny_jobs import JobManager
+
+            social = self.get_social_networks()
+            social = {**social, 'relationships': {
+                str(actor_id): {str(other_id): score for other_id, score in neighbors.items()}
+                for actor_id, neighbors in social.get('relationships', {}).items()
+            }}
             # Collect saveable game state
             game_state = {
                 "timestamp": _ticks_ms(),
@@ -5366,31 +5372,27 @@ class GameplayController:
                 "achievements": self.global_achievements,
                 "statistics": self.game_statistics,
                 "weather": getattr(self, "weather_system", {}),
-                "quest_system": getattr(self, "quest_system", {}),
+                "quest_system": self._checkpoint_quest_keys(getattr(self, "quest_system", {}), str),
                 # Social networks are now managed by GraphManager
-                "social_networks": self.get_social_networks()
+                "social_networks": social
             }
-            
-            # Save character data
-            for char_id, character in self.characters.items():
-                try:
-                    char_data = {
-                        "name": getattr(character, "name", "Unknown"),
-                        "energy": getattr(character, "energy", 50),
-                        "health_status": getattr(character, "health_status", 75),
-                        "position": {
-                            "x": character.position.x if hasattr(character, "position") else 0,
-                            "y": character.position.y if hasattr(character, "position") else 0
-                        },
-                        "job": getattr(character, "job", "Villager")
-                    }
-                    game_state["characters"][char_id] = char_data
-                except Exception as e:
-                    logger.warning(f"Error saving character {char_id}: {e}")
-            
-            # Write to file
-            with open(filepath, 'w') as f:
-                json.dump(game_state, f, indent=2)
+            jobs = JobManager()
+            for character in self.characters.values():
+                career = jobs.career_checkpoint(character)
+                position = getattr(character, 'position', (0, 0))
+                x, y = (position.x, position.y) if hasattr(position, 'x') else position
+                game_state['characters'][str(character.uuid)] = {
+                    'name': character.name, 'energy': character.energy,
+                    'health_status': character.health_status, 'position': {'x': x, 'y': y},
+                    'job': career['role'], 'career': career,
+                }
+
+            # Serialize before opening the destination so invalid data cannot
+            # truncate a previously valid checkpoint.
+            data = json.dumps(game_state, indent=2, allow_nan=False)
+            path = Path(filepath)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(data, encoding='utf-8')
             
             logger.info(f"Game state saved to {filepath}")
             return True
@@ -5413,6 +5415,27 @@ class GameplayController:
             
             with open(filepath, 'r') as f:
                 game_state = json.load(f)
+
+            for name in ('characters', 'achievements', 'statistics'):
+                if not isinstance(game_state.get(name, {}), dict):
+                    raise ValueError(f'Invalid checkpoint {name}')
+            quests = None
+            if 'quest_system' in game_state:
+                actor_keys = {str(actor.uuid): actor.uuid for actor in self.characters.values()}
+                quests = self._checkpoint_quest_keys(game_state['quest_system'],
+                                                     lambda key: actor_keys.get(key, key))
+
+            # Career restores only onto the same registered actors. Legacy
+            # checkpoints without career records retain their prior behavior.
+            from tiny_jobs import JobManager
+            saved_characters = game_state.get('characters', {})
+            careers = [(character, saved['career']) for character in self.characters.values()
+                       if 'career' in (saved := saved_characters.get(str(character.uuid), {}))]
+            if careers:
+                jobs = JobManager()
+                prepared = [(actor, jobs.prepare_career_restore(actor, record)) for actor, record in careers]
+                if not Action.execute_atomic_actor_batch(prepared, self.graph_manager):
+                    raise ValueError('Career checkpoint did not restore')
             
             # Restore achievements
             if "achievements" in game_state:
@@ -5427,8 +5450,8 @@ class GameplayController:
                 self.weather_system = game_state["weather"]
                 
             # Restore quest system
-            if "quest_system" in game_state:
-                self.quest_system = game_state["quest_system"]
+            if quests is not None:
+                self.quest_system = quests
                 
             # Restore social networks
             if "social_networks" in game_state:
@@ -5436,9 +5459,7 @@ class GameplayController:
                 # The saved data will be used to restore relationships in GraphManager if needed
                 logger.info("Social network data found in save file - managed by GraphManager")
             
-            # Note: Character restoration is more complex and would require
-            # full character recreation, which is beyond basic save/load
-            
+            # Recreating a roster or restoring the rest of an actor is outside this checkpoint path.
             self._clear_plan_execution()
             logger.info(f"Game state loaded from {filepath}")
             return True

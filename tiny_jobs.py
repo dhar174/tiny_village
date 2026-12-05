@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
@@ -9,6 +10,77 @@ from pathlib import Path
 
 
 JOB_ROLE_CATALOG = Path(__file__).resolve().with_name('job_roles.json')
+WORK_HOURS_PER_YEAR = 8 * 260
+
+# Directed catalog career paths, not a search for arbitrary higher salaries.
+_PROMOTION_TARGETS = {'Gardener': 'Farmer', 'Tutor': 'Teacher'}
+_PROMOTION_PERFORMANCE = 70
+_PROMOTION_ROLE_HOURS = 40
+
+
+def _credential_key(value):
+    value = re.sub(r"['’\".]", '', value.casefold())
+    value = re.sub(r'\b(bachelor|master|associate)s\b', r'\1', value)
+    return ' '.join(re.sub(r'[^a-z0-9]+', ' ', value).split())
+
+
+# Simple catalog requirements match a credential by name. These compound
+# requirements use explicit alternatives rather than guessing equivalency.
+_EDUCATION_OPTIONS = {
+    'high school diploma or equivalent': (('high school diploma',), ('ged',)),
+    'high school diploma or culinary degree': (('high school diploma',), ('culinary degree',)),
+    'culinary degree or equivalent experience': (('culinary degree',),),
+    'high school diploma and commercial pilot license': (('high school diploma', 'commercial pilot license'),),
+    'high school diploma or associate degree': (('high school diploma',), ('associate degree',)),
+    'associate degree or apprenticeship': (('associate degree',), ('apprenticeship',)),
+    'apprenticeship or vocational training': (('apprenticeship',), ('vocational training',)),
+    'vocational training or apprenticeship': (('vocational training',), ('apprenticeship',)),
+    'master degree or phd': (('master degree',), ('phd',)),
+    'professional degree in architecture barch or march': (('barch',), ('march',), ('professional degree in architecture',)),
+    'medical degree md or doctor of osteopathic medicine do': (('md',), ('do',), ('medical degree',), ('doctor of osteopathic medicine',)),
+    'juris doctor jd degree': (('jd',), ('juris doctor',)),
+    'bachelor of science in nursing bsn': (('bsn',), ('bachelor of science in nursing',)),
+    'bachelor degree in business marketing': (('bachelor degree in business',), ('bachelor degree in marketing',)),
+    'bachelor degree in journalism or communications': (('bachelor degree in journalism',), ('bachelor degree in communications',)),
+    'bachelor degree in english journalism or communications': tuple(
+        (f'bachelor degree in {field}',) for field in ('english', 'journalism', 'communications')),
+}
+
+
+def normalize_education_credentials(credentials):
+    if not isinstance(credentials, (list, tuple)) or any(
+            not isinstance(item, str) or not _credential_key(item) for item in credentials):
+        raise ValueError('Education credentials must be a list of non-empty credential names')
+    return tuple(credentials)
+
+
+def normalize_job_experience_hours(experience):
+    if not isinstance(experience, Mapping) or any(
+            not isinstance(key, str) or not key.strip() or type(hours) not in (int, float)
+            or not 0 <= hours < math.inf for key, hours in experience.items()):
+        raise ValueError('Job experience must map role or work-area names to finite non-negative hours')
+    return dict(experience)
+
+
+def _experience_requirement(role):
+    """Use the lower bound of the catalog range, in the same hours as shifts."""
+    requirement = role.req_job_experience.strip().casefold()
+    if requirement.startswith(('varies', 'variable')):
+        return 0, ()
+    match = re.fullmatch(r'(\d+)(?:\s*-\s*\d+|\+)?\s+years?(?:\s+(?:in|of)\s+(.+))?', requirement)
+    if not match:
+        return None, ()
+    context = re.sub(r'\s+or equivalent$', '', match[2] or '')
+    areas = tuple(re.sub(r'\s+experience$', '', area) for area in context.split(' or ') if area)
+    return int(match[1]) * WORK_HOURS_PER_YEAR, areas
+
+
+def _experience_for(experience, keys):
+    by_key = {}
+    for name, hours in experience.items():
+        key = _credential_key(name)
+        by_key[key] = max(hours, by_key.get(key, 0))
+    return sum(by_key.get(key, 0) for key in {_credential_key(name) for name in keys})
 
 
 @dataclass(frozen=True)
@@ -495,21 +567,46 @@ class JobManager:
         actual = {name.casefold() for name, level in skills.items() if level > 0}
         return [name for name in role.job_skills if name.casefold() in actual]
 
+    def _job_fit(self, character, state, role):
+        matching = self._matching_skills(state.get('skills', character.skills), role)
+        minimum, areas = _experience_requirement(role)
+        transfer = (source for source, target in _PROMOTION_TARGETS.items() if target == role.job_name)
+        try:
+            experience = normalize_job_experience_hours(state.get('job_experience_hours', {}))
+            relevant_hours = _experience_for(experience, (role.job_name, *areas, *transfer))
+            enough_experience = minimum is not None and relevant_hours >= minimum
+        except ValueError:
+            relevant_hours, enough_experience = 0, False
+
+        education = _credential_key(role.job_education)
+        minimum_education = education.removesuffix(' or related field')
+        options = _EDUCATION_OPTIONS.get(minimum_education, ((minimum_education,),))
+        try:
+            credentials = {_credential_key(item) for item in
+                           normalize_education_credentials(state.get('education_credentials', ()))}
+            enough_education = (education == 'varies' or any(credentials.issuperset(option) for option in options)
+                                or (education == 'culinary degree or equivalent experience' and enough_experience))
+        except ValueError:
+            enough_education = False
+        return {
+            'qualified': (not role.job_skills or bool(matching)) and enough_education and enough_experience,
+            'matching_skills': matching,
+            'missing_skills': [name for name in role.job_skills if name not in matching],
+            'missing_education': None if enough_education else role.job_education,
+            'missing_experience': None if enough_experience else role.req_job_experience,
+            'relevant_experience_hours': relevant_hours,
+            'minimum_experience_hours': minimum,
+        }
+
     def apply_for_job(self, character, job, *, auto_accept=True):
         state = self._actor_state(character)
         try:
             role = self._work_role(job)
         except ValueError as error:
             return {'accepted': False, 'qualified': False, 'job': None, 'reason': str(error)}
-        # Freshly registered characters may not yet have a graph skills field.
-        matching = self._matching_skills(state.get('skills', character.skills), role)
-        # The catalog expresses education and prior experience as free text.
-        # The starter can evaluate known skills without inventing credentials.
-        qualified = not role.job_skills or bool(matching)
-        assigned = self.assign_character_to_job(character, role) if qualified and auto_accept else None
-        return {'accepted': assigned is not None, 'qualified': qualified, 'job': assigned,
-                'matching_skills': matching,
-                'missing_skills': [name for name in role.job_skills if name not in matching]}
+        fit = self._job_fit(character, state, role)
+        assigned = self.assign_character_to_job(character, role) if fit['qualified'] and auto_accept else None
+        return {'accepted': assigned is not None, 'job': assigned, **fit}
 
     def assign_character_to_job(self, character, job):
         """Assign a catalog role explicitly, bypassing application screening."""
@@ -517,10 +614,13 @@ class JobManager:
         current = self.get_character_job(character)
         if isinstance(current, Job) and current.available and current.job_name == role.job_name:
             return current
-        assigned = Job(role.job_name, role.job_description, role.job_salary, list(role.job_skills),
-                       role.job_education, role.req_job_experience, list(role.job_motives),
-                       job_title=role.job_title, location=role.location)
-        return character.set_job(assigned)
+        return character.set_job(self._job_instance(role))
+
+    @staticmethod
+    def _job_instance(role):
+        return Job(role.job_name, role.job_description, role.job_salary, list(role.job_skills),
+                   role.job_education, role.req_job_experience, list(role.job_motives),
+                   job_title=role.job_title, location=role.location)
 
     def leave_job(self, character):
         current = self.get_character_job(character)
@@ -528,14 +628,108 @@ class JobManager:
             character.set_job(self.get_job_role_details('Unemployed'))
         return current
 
+    def progress_career(self, character, *, auto_promote=True):
+        """Preview or accept a catalog promotion without settling another shift."""
+        state = self._actor_state(character)
+        current = self.get_character_job(character)
+        if current is None:
+            return {'promoted': False, 'reason': 'Character has no assigned job'}
+        try:
+            source = self._work_role(current)
+            target_name = _PROMOTION_TARGETS.get(source.job_name)
+            if target_name is None:
+                return {'promoted': False, 'reason': 'No promotion path for this role'}
+            target = self._work_role(target_name)
+            history = normalize_job_experience_hours(state.get('job_experience_hours', {}))
+            salary_increase = self._annual_salary(target) - self._annual_salary(source)
+        except ValueError as error:
+            return {'promoted': False, 'reason': str(error)}
+        performance = state['job_performance']
+        if (type(performance) not in (int, float) or not _PROMOTION_PERFORMANCE <= performance <= 100
+                or _experience_for(history, (source.job_name,)) < _PROMOTION_ROLE_HOURS
+                or salary_increase <= 0):
+            return {'promoted': False, 'reason': 'Promotion requires stronger performance, role experience, and higher pay'}
+        fit = self._job_fit(character, state, target)
+        if not fit['qualified']:
+            return {'promoted': False, 'reason': 'Promotion requirements not met', **fit}
+        job = self.assign_character_to_job(character, target) if auto_promote else None
+        return {'promoted': job is not None, 'previous_job': source.job_name,
+                'next_role': target.job_name, 'job': job, 'salary_increase': float(salary_increase)}
+
+    def career_checkpoint(self, character):
+        from actions import ActionSkill, JobSkill
+
+        state = self._actor_state(character)
+        job = self.get_character_job(character)
+        skills = []
+        for skill in state.get('skills', character.skills).get_skills():
+            record = {'name': skill.name, 'level': skill.level}
+            if isinstance(skill, JobSkill):
+                record['job'] = skill.job.get_job_name() if isinstance(skill.job, JobRoles) else skill.job
+            elif isinstance(skill, ActionSkill):
+                record['action'] = getattr(skill.action, 'name', skill.action)
+            skills.append(record)
+        return {'version': 1, 'role': job.job_name if job else 'Unemployed',
+                'available': getattr(job, 'available', True), 'skills': skills,
+                'education_credentials': state.get('education_credentials', ()),
+                'job_experience_hours': state.get('job_experience_hours', {}),
+                'job_performance': state['job_performance']}
+
+    def prepare_career_restore(self, character, record):
+        """Validate a checkpoint and prepare an atomic replacement for this actor."""
+        from actions import Action, ActionSkill, JobSkill, Skill
+        from tiny_characters import CharacterSkills
+
+        if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 1:
+            raise ValueError('Unsupported career checkpoint')
+        role = self.get_job_role_details(record['role'])
+        if type(record['available']) is not bool:
+            raise ValueError('Invalid career availability flag')
+        job = role if role.job_name == 'Unemployed' else self._job_instance(role)
+        if isinstance(job, Job):
+            job.available = record['available']
+        performance = record['job_performance']
+        if type(performance) not in (int, float) or not 0 <= performance <= 100:
+            raise ValueError('Invalid checkpoint job performance')
+        changes = {
+            'job': job, 'job_performance': f'set:{performance}',
+            'education_credentials': normalize_education_credentials(record['education_credentials']),
+            'job_experience_hours': normalize_job_experience_hours(record['job_experience_hours']),
+        }
+        if not isinstance(record['skills'], list):
+            raise ValueError('Invalid checkpoint skills')
+        skills = []
+        for skill in record['skills']:
+            name, level = skill['name'], skill['level']
+            if (not isinstance(name, str) or not name.strip() or type(level) not in (int, float)
+                    or not 0 <= level < math.inf):
+                raise ValueError('Invalid checkpoint skill')
+            contexts = [key for key in ('job', 'action') if key in skill]
+            if len(contexts) > 1 or any(not isinstance(skill[key], str) for key in contexts):
+                raise ValueError('Invalid checkpoint skill context')
+            if 'job' in contexts:
+                skills.append(JobSkill(name, level, skill['job']))
+            elif 'action' in contexts:
+                skills.append(ActionSkill(name, level, skill['action']))
+            else:
+                skills.append(Skill(name, level))
+        changes['skills'] = CharacterSkills(skills)
+        return Action('Restore Career', [], [
+            {'targets': ['initiator'], 'attribute': field, 'change_value': value}
+            for field, value in changes.items()
+        ], initiator=character, graph_manager=character.graph_manager)
+
     @staticmethod
-    def _shift_wages(role, hours):
+    def _annual_salary(role):
         # The catalog uses annual salaries, including a labeled unpaid role.
         salary = re.fullmatch(r'\$([\d,]+)(?: \(unpaid position\))?', str(role.job_salary))
         if not salary:
             raise ValueError(f'Invalid salary for job role {role.job_name}')
-        annual = Decimal(salary[1].replace(',', ''))
-        return float(round(annual * hours / (8 * 260), 2))
+        return Decimal(salary[1].replace(',', ''))
+
+    @classmethod
+    def _shift_wages(cls, role, hours):
+        return float(round(cls._annual_salary(role) * hours / WORK_HOURS_PER_YEAR, 2))
 
     def perform_job(self, character, job=None, action_name=None, hours_worked=None):
         """Execute one supported shift without routing through legacy Work effects."""
@@ -560,6 +754,7 @@ class JobManager:
             if not math.isfinite(state['energy']) or state['energy'] < shift.energy_cost:
                 raise ValueError('Not enough energy for this work shift')
             wages = self._shift_wages(role, shift.hours)
+            experience = normalize_job_experience_hours(state.get('job_experience_hours', {}))
         except (TypeError, ValueError) as error:
             return {'success': False, 'reason': str(error)}
 
@@ -569,12 +764,15 @@ class JobManager:
                 totals[name] = totals.get(name, 0) + quantity
             return totals
 
+        role_key = _credential_key(role.job_name)
+        experience_after = {name: hours for name, hours in experience.items() if _credential_key(name) != role_key}
+        experience_after[role.job_name] = _experience_for(experience, (role.job_name,)) + shift.hours
         changes = {
             'wealth_money': f"set:{round(state['wealth_money'] + wages, 2)}",
             'energy': -shift.energy_cost,
             'hunger_level': shift.hunger_cost,
             'job_performance': shift.performance_gain,
-            'job_experience_hours': increments('job_experience_hours', ((role.job_name, shift.hours),)),
+            'job_experience_hours': experience_after,
             'work_shifts_completed': 1,
         }
         if shift.goods:
