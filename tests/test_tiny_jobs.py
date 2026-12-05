@@ -110,6 +110,40 @@ with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attrib
 assert manager.perform_job(character, hours_worked=8)['success'] is False
 ''')
 
+    def test_application_reads_the_authoritative_graph_skills(self):
+        self.run_world('''
+from actions import JobSkill
+from tiny_characters import CharacterSkills
+from tiny_jobs import JobManager
+manager = JobManager()
+manager.leave_job(character)
+character.skills = CharacterSkills([])
+skills = CharacterSkills([JobSkill('Crop management', 9, 'Farmer')])
+graph.update_node_attribute(character, 'skills', skills)
+outcome = manager.apply_for_job(character, 'Farmer', auto_accept=False)
+assert outcome['qualified'] and outcome['matching_skills'] == ['Crop management'], outcome
+assert manager.get_character_job(character) is None
+assert graph.G.nodes[character]['skills'] is skills
+''')
+
+    def test_work_advances_graph_skills_without_overwriting_progress(self):
+        self.run_world('''
+from actions import JobSkill
+from tiny_characters import CharacterSkills
+from tiny_jobs import JobManager
+manager = JobManager()
+manager.assign_character_to_job(character, 'Farmer')
+character._mutate_scalar('energy', lambda _: 60)
+character.skills = CharacterSkills([JobSkill('Crop management', 1, 'Farmer')])
+prior = CharacterSkills([JobSkill('Crop management', 9, 'Farmer')])
+graph.update_node_attribute(character, 'skills', prior)
+outcome = manager.perform_job(character)
+assert outcome['success'], outcome
+assert prior.get('Crop management') == 9
+assert character.skills is graph.G.nodes[character]['skills']
+assert character.skills.get('Crop management') == 10, character.skills.items()
+''')
+
     def test_write_failure_rolls_back_the_whole_work_attempt(self):
         self.run_world('''
 from actions import JobSkill

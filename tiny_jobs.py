@@ -491,17 +491,18 @@ class JobManager:
         return role
 
     @staticmethod
-    def _matching_skills(character, role):
-        actual = {name.casefold() for name, level in character.skills.items() if level > 0}
+    def _matching_skills(skills, role):
+        actual = {name.casefold() for name, level in skills.items() if level > 0}
         return [name for name in role.job_skills if name.casefold() in actual]
 
     def apply_for_job(self, character, job, *, auto_accept=True):
-        self._actor_state(character)
+        state = self._actor_state(character)
         try:
             role = self._work_role(job)
         except ValueError as error:
             return {'accepted': False, 'qualified': False, 'job': None, 'reason': str(error)}
-        matching = self._matching_skills(character, role)
+        # Freshly registered characters may not yet have a graph skills field.
+        matching = self._matching_skills(state.get('skills', character.skills), role)
         # The catalog expresses education and prior experience as free text.
         # The starter can evaluate known skills without inventing credentials.
         qualified = not role.job_skills or bool(matching)
@@ -580,12 +581,13 @@ class JobManager:
             changes['work_goods'] = increments('work_goods', shift.goods)
         if shift.services:
             changes['work_services'] = increments('work_services', shift.services)
-        skills = [copy(skill) for skill in character.skills.get_skills()]
-        matching = {name.casefold() for name in self._matching_skills(character, role)}
-        for skill in skills:
-            if skill.name.casefold() in matching:
-                skill.level += 1
+        current_skills = state.get('skills', character.skills)
+        matching = {name.casefold() for name in self._matching_skills(current_skills, role)}
         if matching:
+            skills = [copy(skill) for skill in current_skills.get_skills()]
+            for skill in skills:
+                if skill.name.casefold() in matching:
+                    skill.level += 1
             changes['skills'] = CharacterSkills(skills)
         action = Action(shift.name, [Condition('Enough energy', 'energy', character,
                                                 shift.energy_cost, 'ge')],
