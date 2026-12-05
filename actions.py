@@ -1805,45 +1805,238 @@ class ActionSystem:
             return {cond.attribute: cond for cond in conditions_list}
 
 
-class EatAction(Action):
-    def __init__(self, item_name, initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-            "graph_manager",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+class _ItemUnavailable(ValueError):
+    pass
 
-        super().__init__(
-            name="Eat",
-            initiator=initiator_id,
-            target=item_name,
-            cost=kwargs.get("cost", 0.1),
-            preconditions=kwargs.get("preconditions", [
-                Condition("NeedsFood", "hunger_level", None, 1),
-                Condition("HasEnergyToEat", "energy", None, 1),
-            ]),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "hunger_level", "change_value": -2},
-                    {"targets": ["initiator"], "attribute": "energy", "change_value": 1},
-                ],
-            ),
-            **filtered_kwargs,
+
+def _usable_stock(item):
+    quantity = item.get_quantity()
+    return (item.usability and type(quantity) in (int, float)
+            and 1 <= quantity < float('inf'))
+
+
+def _food_hunger_delta(item):
+    calories = item.get_calories()
+    if type(calories) not in (int, float) or not 0 <= calories < float('inf'):
+        return None
+    return -0.1 * calories
+
+
+def _eligible_food(inventory):
+    from tiny_items import FoodItem, ItemInventory
+
+    if not isinstance(inventory, ItemInventory):
+        return []
+    return [item for item in inventory.get_food_items()
+            if isinstance(item, FoodItem) and _usable_stock(item)
+            and _food_hunger_delta(item) is not None]
+
+
+FOOD_STOCK_PREFIX = 'owned_food_units_'
+
+
+def food_stock_key(item_id):
+    return f'{FOOD_STOCK_PREFIX}{item_id.hex}'
+
+
+def owned_food_balances(inventory):
+    """Project live stock to data-only planner fields, excluding ambiguous IDs."""
+    from tiny_items import FoodItem, ItemInventory
+
+    if not isinstance(inventory, ItemInventory):
+        return {}
+    balances, ambiguous = {}, set()
+    for item in inventory.get_food_items():
+        if not isinstance(item, FoodItem) or not isinstance(item.uuid, UUID):
+            continue
+        quantity = item.get_quantity()
+        if (not item.usability or _food_hunger_delta(item) is None
+                or type(quantity) not in (int, float) or not 0 <= quantity < float('inf')):
+            continue
+        key = food_stock_key(item.uuid)
+        if key in balances:
+            ambiguous.add(key)
+        balances[key] = quantity
+    return {key: quantity for key, quantity in balances.items() if key not in ambiguous}
+
+
+def owned_eat_actions(inventory, graph_manager, *, cost=0.05):
+    balances = owned_food_balances(inventory)
+    return [EatAction.for_item(item, graph_manager=graph_manager, cost=cost)
+            for item in _eligible_food(inventory)
+            if isinstance(item.uuid, UUID) and food_stock_key(item.uuid) in balances]
+
+
+def is_wood_resource(item):
+    from tiny_items import ResourceItem
+
+    return (isinstance(item, ResourceItem) and isinstance(item.resource_type, str)
+            and item.resource_type.strip().casefold() == 'wood')
+
+
+class _OwnedInventoryAction(Action):
+    """Live item actions stage a stock change and commit actor effects once."""
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        from tiny_items import ItemInventory
+
+        identifier = self.initiator if character is None else character
+        manager = graph_manager if graph_manager is not None else (
+            getattr(identifier, 'graph_manager', None) or self.graph_manager)
+        try:
+            actor = resolve_registered_actor(manager, identifier)
+            if getattr(actor, 'graph_manager', None) is not manager:
+                return False
+            state = manager.G.nodes[manager.resolve_node(actor, 'character')]
+            inventory = state.get('inventory', getattr(actor, 'inventory', None))
+            if not isinstance(inventory, ItemInventory) or not self.preconditions_met(State(state)):
+                return False
+            debits, output, effects = self._prepare_item_use(inventory, state)
+            if (not debits and output is None and state.get('inventory') is inventory
+                    and actor.inventory is inventory
+                    and all(getattr(actor, effect['attribute'], None) == effect['change_value']
+                            and state.get(effect['attribute']) == effect['change_value']
+                            for effect in effects)):
+                return True
+            self._commit_item_use(actor, manager, inventory, debits, output, effects)
+        except _ItemUnavailable:
+            return False
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            note_attempt_failure(error)
+            logger.warning('Cannot execute item action %s: %s', self.name, error)
+            return False
+        return True
+
+    def _commit_item_use(self, actor, manager, inventory, debits, output, effects):
+        transaction = Action(
+            self.name, [], [
+                {'targets': ['initiator'], 'attribute': 'inventory', 'change_value': inventory},
+                *effects,
+            ], cost=self.cost, initiator=actor, graph_manager=manager,
         )
+        with inventory._item_action_change(debits, output):
+            if not transaction.execute_atomic_for_actor(actor, manager):
+                raise _ItemUnavailable('Item effects did not settle')
+
+
+class EatAction(_OwnedInventoryAction):
+    def __init__(self, item_name, initiator_id=None, *, food_item=None, **kwargs):
+        base_action_params = {
+            'related_skills', 'default_target_is_initiator', 'impact_rating_on_target',
+            'impact_rating_on_initiator', 'impact_rating_on_other', 'action_id',
+            'created_at', 'expires_at', 'completed_at', 'priority', 'related_goal',
+            'graph_manager',
+        }
         self.item_name = item_name
-    # No execute override needed if effects are correctly handled by base class
+        self.food_id = food_item.uuid if food_item is not None else None
+        self.expected_hunger_delta = (
+            _food_hunger_delta(food_item) if food_item is not None else None)
+        super().__init__(
+            name=kwargs.get('name', 'Eat'), initiator=initiator_id, target=item_name,
+            cost=kwargs.get('cost', 0.1),
+            preconditions=kwargs.get('preconditions', [
+                Condition('NeedsFood', 'hunger_level', None, 1),
+                Condition('HasEnergyToEat', 'energy', None, 1),
+            ]),
+            effects=self._need_effects(
+                self.expected_hunger_delta if self.expected_hunger_delta is not None else -2),
+            **{key: value for key, value in kwargs.items() if key in base_action_params},
+        )
+
+    @classmethod
+    def for_item(cls, item, *, graph_manager=None, cost=0.1, name=None):
+        return cls(item.name, food_item=item, graph_manager=graph_manager,
+                   cost=cost, name=name or f'Eat {item.name}')
+
+    @staticmethod
+    def _need_effects(hunger_delta):
+        return [
+            {'targets': ['initiator'], 'attribute': 'hunger_level', 'change_value': hunger_delta},
+            {'targets': ['initiator'], 'attribute': 'energy', 'change_value': 1},
+        ]
+
+    def _prepare_item_use(self, inventory, state):
+        eligible = _eligible_food(inventory)
+        if self.food_id is not None:
+            matches = [item for item in eligible if item.uuid == self.food_id]
+        elif isinstance(self.item_name, UUID):
+            matches = [item for item in eligible if item.uuid == self.item_name]
+        elif isinstance(self.item_name, str):
+            name = self.item_name.strip().casefold()
+            matches = (eligible[:1] if name == 'food' else
+                       [item for item in eligible if item.name.casefold() == name])
+        else:
+            matches = []
+        if len(matches) != 1:
+            raise _ItemUnavailable('Food is missing or ambiguous')
+        item = matches[0]
+        delta = _food_hunger_delta(item)
+        if self.food_id is not None and delta != self.expected_hunger_delta:
+            raise _ItemUnavailable('Food nutrition changed after selection')
+        return ((item, 1),), None, self._need_effects(delta)
+
+
+class _EquipItemAction(_OwnedInventoryAction):
+    def __init__(self, item_id, *, initiator_id=None, graph_manager=None):
+        self.item_id = item_id
+        super().__init__(self.label, [], [], cost=1, initiator=initiator_id,
+                         target=item_id, graph_manager=graph_manager)
+
+    def _prepare_item_use(self, inventory, state):
+        matches = [item for item in getattr(inventory, self.bucket)
+                   if item.uuid == self.item_id and inventory._category(item.item_type) == self.category
+                   and _usable_stock(item)]
+        if len(matches) != 1:
+            raise _ItemUnavailable('Equipment is missing, unusable, or ambiguous')
+        effects = [{'targets': ['initiator'], 'attribute': self.slot, 'change_value': self.item_id}]
+        return (), None, effects
+
+
+class EquipToolAction(_EquipItemAction):
+    label, category, bucket, slot = 'Equip Tool', 'tools', 'tools_items', 'equipped_tool_id'
+
+
+class WearClothingAction(_EquipItemAction):
+    label, category, bucket, slot = 'Wear Clothing', 'clothing', 'clothing_items', 'worn_clothing_id'
+
+
+class CraftItemAction(_OwnedInventoryAction):
+    def __init__(self, recipe_id='wooden_tool', *, resource_id=None, initiator_id=None,
+                 graph_manager=None):
+        super().__init__('Craft Wooden Tool', [], [], cost=0.5, initiator=initiator_id,
+                         target=resource_id, graph_manager=graph_manager)
+        self.recipe_id = recipe_id
+        self.resource_id = resource_id
+
+    def _prepare_item_use(self, inventory, state):
+        from tiny_items import ToolItem
+
+        if (not isinstance(self.recipe_id, str)
+                or self.recipe_id.strip().casefold().replace(' ', '_') != 'wooden_tool'):
+            raise _ItemUnavailable('Unknown crafting recipe')
+        woods = [item for item in inventory.get_resources_items()
+                 if is_wood_resource(item) and _usable_stock(item)]
+        if self.resource_id is not None:
+            selected = [item for item in woods if item.uuid == self.resource_id]
+            if len(selected) != 1:
+                raise _ItemUnavailable('Selected wood stack is not available')
+            woods = selected + [item for item in woods if item is not selected[0]]
+        remaining, debits = 2, []
+        for item in woods:
+            amount = min(remaining, item.get_quantity())
+            debits.append((item, amount))
+            remaining -= amount
+            if not remaining:
+                break
+        if remaining:
+            raise _ItemUnavailable('Crafting requires two wood units')
+        return tuple(debits), ToolItem('Wooden Tool', 'A simple tool made from wood',
+                                       1, 1, 1, tool_type='wooden_tool'), []
 
 
 class GoToLocationAction(Action):

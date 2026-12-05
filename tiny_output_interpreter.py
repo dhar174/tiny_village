@@ -13,6 +13,9 @@ from actions import (
     ShareNewsAction,
     OfferComplimentAction,
     EatAction,
+    CraftItemAction,
+    EquipToolAction,
+    WearClothingAction,
     GoToLocationAction,
     NoOpAction,
     BuyFoodAction,
@@ -25,6 +28,7 @@ from actions import (
 )
 
 logger = logging.getLogger(__name__)
+_CRAFT_REQUEST_NAMES = {'craftitem', 'craft_item', 'craft wooden tool'}
 
 
 # Custom Exceptions
@@ -125,7 +129,8 @@ class OutputInterpreter:
             "trade_goods": self._create_generic_action("TradeGoods", cost=0.3),
             "gather_resource": self._create_generic_action("GatherResource", cost=0.4),
             "repair_item": self._create_generic_action("RepairItem", cost=0.3),
-            "craft_item": self._create_generic_action("CraftItem", cost=0.5),
+            "craft_item": CraftItemAction,
+            "CraftItem": CraftItemAction,
             "invest_wealth": self._create_generic_action("InvestWealth", cost=0.2),
             "buy_property": self._create_generic_action("BuyProperty", cost=1.5),
             "sell_property": self._create_generic_action("SellProperty", cost=0.5),
@@ -417,37 +422,61 @@ class OutputInterpreter:
         Returns:
             List of Action objects to execute
         """
+        actor_id = getattr(character, 'uuid', None) or getattr(character, 'id', character.name)
+        owned_item_types = (EatAction, CraftItemAction, EquipToolAction, WearClothingAction)
+        other_actions = [action for action in potential_actions or ()
+                         if not isinstance(action, owned_item_types)]
         try:
-            # Step 1: Parse the LLM response
             parsed_response = self.parse_llm_response(llm_response_text)
+            name = parsed_response['action'].strip()
+            params = parsed_response['parameters']
+            normalized = name.casefold()
+            canonical = {'eat': 'Eat', 'eat_food': 'Eat',
+                         'craftitem': 'CraftItem', 'craft_item': 'CraftItem'}.get(normalized)
+            if canonical is not None:
+                return [self.interpret({**parsed_response, 'action': canonical}, actor_id)]
 
-            # Step 2: Try to match with potential actions first (preferred path)
-            selected_action = self._match_with_potential_actions(
-                parsed_response, potential_actions
-            )
+            # Exact labels can preserve a known binding. Never infer an item from
+            # a fuzzy or fallback match, or disregard a supplied selector.
+            item_matches = [action for action in potential_actions or ()
+                            if isinstance(action, owned_item_types)
+                            and action.name.casefold() == normalized]
+            if item_matches:
+                if (any(isinstance(action, EatAction) for action in item_matches)
+                        and {'item_name', 'food_type'}.intersection(params)):
+                    return [self.interpret({**parsed_response, 'action': 'Eat'}, actor_id)]
+                if len(item_matches) == 1:
+                    matched = item_matches[0]
+                    if isinstance(matched, CraftItemAction) and (params.keys() - {'initiator_id'}):
+                        return [self.interpret({**parsed_response, 'action': 'CraftItem'},
+                                               actor_id, craft_resource_id=matched.resource_id)]
+                    return item_matches
+                return [NoOpAction(initiator_id=actor_id, reason='ambiguous_item_action')]
+
+            selected_action = self._match_with_potential_actions(parsed_response, other_actions)
             if selected_action:
                 return [selected_action]
 
-            # Step 3: Fall back to general interpretation
-            interpreted_action = self.interpret(
-                parsed_response, getattr(character, "id", character.name)
-            )
+            interpreted_action = self.interpret(parsed_response, actor_id)
             if interpreted_action:
                 return [interpreted_action]
 
-            # Step 4: Ultimate fallback - return the first potential action
-            if potential_actions and len(potential_actions) > 0:
-                return [potential_actions[0]]
-
-            # Step 5: Last resort - create a NoOp action
-            return [NoOpAction(initiator_id=getattr(character, "id", character.name))]
-
         except Exception as e:
             logger.error(f"Error interpreting response for {character.name}: {e}")
-            # Return first potential action as safe fallback
-            if potential_actions and len(potential_actions) > 0:
-                return [potential_actions[0]]
-            return [NoOpAction(initiator_id=getattr(character, "id", character.name))]
+        return [other_actions[0] if other_actions else NoOpAction(initiator_id=actor_id)]
+
+    @staticmethod
+    def _invalid_craft_parameters(payload):
+        name = payload.get('action')
+        return (isinstance(name, str) and name.strip().casefold() in _CRAFT_REQUEST_NAMES
+                and not isinstance(payload.get('parameters'), dict))
+
+    def _recover_parameters(self, parsed):
+        # Keep malformed craft selectors for validation, without silently
+        # converting them into an explicit request for the default recipe.
+        if not self._invalid_craft_parameters(parsed) and not isinstance(parsed.get('parameters'), dict):
+            parsed['parameters'] = {}
+        return parsed
 
     def _validate_structured_output(
         self, parsed: Union[Dict[str, Any], StructuredLLMOutput], raw: Optional[str] = None
@@ -455,6 +484,8 @@ class OutputInterpreter:
         """
         Validate/normalize parsed payloads against the structured schema.
         """
+        if isinstance(parsed, dict) and self._invalid_craft_parameters(parsed):
+            return {'action': 'NoOp', 'parameters': {'reason': 'invalid_craft_parameters'}}
         try:
             payload = parsed if isinstance(parsed, StructuredLLMOutput) else parsed.copy()
             if raw:
@@ -527,11 +558,7 @@ class OutputInterpreter:
             raise InvalidLLMResponseFormatError("Recovered JSON is not an object")
         if "action" not in parsed:
             raise InvalidLLMResponseFormatError("Recovered JSON missing 'action'")
-        if "parameters" not in parsed or not isinstance(parsed["parameters"], dict):
-            parsed["parameters"] = (
-                parsed.get("parameters") if isinstance(parsed.get("parameters"), dict) else {}
-            )
-        return parsed
+        return self._recover_parameters(parsed)
 
     def _match_with_potential_actions(
         self, parsed_response: dict, potential_actions: list
@@ -661,6 +688,8 @@ class OutputInterpreter:
         # If no specific pattern matches, try to extract any recognizable action words
         # But be more careful about conflicts
         for action_name in sorted(self.action_class_map.keys(), key=len, reverse=True):
+            if self.action_class_map[action_name] is CraftItemAction:
+                continue
             if len(action_name) > 2 and action_name.lower() in response_lower:
                 # Make sure it's a word boundary match to avoid partial matches
                 word_pattern = r"\b" + re.escape(action_name.lower()) + r"\b"
@@ -685,12 +714,7 @@ class OutputInterpreter:
                     and "action" in parsed
                     and isinstance(parsed["action"], str)
                 ):
-                    # Ensure parameters dict exists
-                    if "parameters" not in parsed:
-                        parsed["parameters"] = {}
-                    elif not isinstance(parsed["parameters"], dict):
-                        parsed["parameters"] = {}
-                    return parsed
+                    return self._recover_parameters(parsed)
             except json.JSONDecodeError:
                 continue
 
@@ -701,6 +725,8 @@ class OutputInterpreter:
         # Try to find any action keywords
         response_lower = response_str.lower()
         for action_name in self.action_class_map.keys():
+            if self.action_class_map[action_name] is CraftItemAction:
+                continue
             if action_name.lower() in response_lower:
                 return {"action": action_name, "parameters": {}}
 
@@ -838,7 +864,7 @@ class OutputInterpreter:
 
         # Handle crafting parameters
         if "craft" in action_name.lower():
-            item_keys = ["item", "item_type", "object", "thing", "product"]
+            item_keys = ("recipe_id", "item_type", "item", "object", "thing", "product")
             for key in item_keys:
                 if key in parameters:
                     validated_params["item_type"] = parameters[key]
@@ -894,7 +920,7 @@ class OutputInterpreter:
 
         return validated_params
 
-    def interpret(self, parsed_response: dict, initiator_id_context=None):
+    def interpret(self, parsed_response: dict, initiator_id_context=None, *, craft_resource_id=None):
         """
         Interprets the parsed dictionary and instantiates the corresponding Action subclass.
         'initiator_id_context' provides the character ID if not in LLM params.
@@ -932,9 +958,17 @@ class OutputInterpreter:
                 clean_params.pop(
                     "initiator_id", None
                 )  # Remove to avoid duplicate parameter
+                clean_params.setdefault('graph_manager', self.graph_manager)
                 return EatAction(
                     item_name=item_name, initiator_id=initiator_id, **clean_params
                 )
+
+            elif action_class == CraftItemAction:
+                craft_params = self.parse_creative_action(action_name_str, clean_params)
+                default_recipe = 'wooden_tool' if not (clean_params.keys() - {'initiator_id'}) else None
+                recipe = craft_params.get('item_type', default_recipe)
+                return CraftItemAction(recipe, resource_id=craft_resource_id, initiator_id=initiator_id,
+                                       graph_manager=self.graph_manager)
 
             elif action_class == BuyFoodAction:
                 food_type = clean_params.pop(

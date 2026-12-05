@@ -28,8 +28,10 @@ What happens: The GOAP planner uses the graph to analyze relationships and prefe
 """
 
 from tiny_types import Goal, Character, GraphManager
-from actions import (Action, Condition, State, invoke_action, _ATTRIBUTE_ALIASES,
-                     _canonical_attribute, _AttributeEffect, _resolve_action_entity)
+from actions import (Action, Condition, EatAction, FOOD_STOCK_PREFIX, State, food_stock_key, invoke_action,
+                     owned_eat_actions, owned_food_balances, _ATTRIBUTE_ALIASES, _canonical_attribute,
+                     _AttributeEffect, _resolve_action_entity)
+from uuid import UUID
 
 # from tiny_graph_manager import GraphManager
 
@@ -565,6 +567,10 @@ class GOAPPlanner:
         if self._goal_satisfied(goal, initial):
             return []
         candidates = self.get_available_actions(actor) if actions is None else actions
+        if actions is None and self.graph_manager is not None:
+            inventory = self.get_current_world_state(actor).get('inventory')
+            candidates = ([action for action in candidates if not isinstance(action, EatAction)]
+                          + owned_eat_actions(inventory, self.graph_manager))
         models = []
         for action in candidates:
             try:
@@ -655,6 +661,10 @@ class GOAPPlanner:
                 # Native snapshots include domain references. They are not a
                 # simulated inventory/location; required reads fail explicitly.
                 continue
+        if 'inventory' in data:
+            result = {key: value for key, value in result.items()
+                      if not key.startswith(FOOD_STOCK_PREFIX)}
+            result.update(owned_food_balances(data['inventory']))
         return State(result)
 
     def _planning_actor(self, character, goal):
@@ -670,10 +680,14 @@ class GOAPPlanner:
     def _model_action(self, action, actor, actor_node):
         if not isinstance(action, Action):
             raise UnsupportedPlanningAction("A real Action is required")
+        eating = type(action) is EatAction
+        if eating and (not isinstance(action.food_id, UUID) or action.expected_hunger_delta is None):
+            raise UnsupportedPlanningAction('Planned eating requires a bound food stack')
         for method in ('execute', 'preconditions_met', '_prepare_attribute_effects',
                        '_resolve_effect_targets', '_resolve_named_targets',
                        '_iter_characters_in_initiator_location'):
-            if getattr(getattr(action, method), '__func__', None) is not getattr(Action, method):
+            expected = EatAction.execute if eating and method == 'execute' else getattr(Action, method)
+            if getattr(getattr(action, method), '__func__', None) is not expected:
                 raise UnsupportedPlanningAction(f"Unmodelled {method} override")
         conditions = action.preconditions
         if isinstance(conditions, Mapping):
@@ -686,6 +700,8 @@ class GOAPPlanner:
                     getattr(condition.check_condition, '__func__', None) is not Condition.check_condition):
                 raise UnsupportedPlanningAction("Unmodelled condition")
             attribute = _canonical_attribute(condition.attribute)
+            if attribute.startswith(FOOD_STOCK_PREFIX):
+                raise UnsupportedPlanningAction('Food projection fields are internal to the planner')
             if '(' in attribute or attribute.startswith('_'):
                 raise UnsupportedPlanningAction(f"Unmodelled condition read {attribute!r}")
             target = condition.target
@@ -701,6 +717,8 @@ class GOAPPlanner:
         effects = []
         for descriptor in action.effects:
             parsed = _AttributeEffect(descriptor)
+            if parsed.attribute.startswith(FOOD_STOCK_PREFIX):
+                raise UnsupportedPlanningAction('Only eating may change a projected food balance')
             if 'target_character_in_location' in parsed.targets:
                 raise UnsupportedPlanningAction("Named multi-entity effects are not modelled")
             effect, targets = action._resolve_effect_targets(
@@ -719,10 +737,20 @@ class GOAPPlanner:
                 raise UnsupportedPlanningAction(f"Unmodelled property write {effect.attribute!r}")
             if targets:
                 effects.append(effect)
+        if eating:
+            stock = food_stock_key(action.food_id)
+            model_conditions.append((Condition('Own a meal', stock, None, 1), stock))
+            effects.append(_AttributeEffect({'targets': ['initiator'], 'attribute': stock,
+                                             'change_value': -1}))
         return model_conditions, effects
 
     @staticmethod
     def _model_applicable(conditions, state):
+        # A caller may supply an intentionally partial state for another goal.
+        # Such a snapshot cannot establish the readiness of an owned-food action.
+        if (any(attribute.startswith(FOOD_STOCK_PREFIX) for _, attribute in conditions)
+                and any(attribute not in state.dict_or_obj for _, attribute in conditions)):
+            return False
         return all(condition.check_condition(state, attribute=attribute)
                    for condition, attribute in conditions)
 

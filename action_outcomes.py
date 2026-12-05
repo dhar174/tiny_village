@@ -5,7 +5,7 @@ from math import isfinite
 from typing import Any, TypedDict
 from uuid import UUID
 
-from actions import _ATTRIBUTE_ALIASES
+from actions import FOOD_STOCK_PREFIX, _ATTRIBUTE_ALIASES, owned_food_balances
 
 
 def optional_label(value) -> str | None:
@@ -120,6 +120,15 @@ def observe_actor_fields(actor, manager, fields) -> dict:
         node = None
     observed = {}
     for field in fields:
+        if field.startswith(FOOD_STOCK_PREFIX):
+            observed[field] = {
+                'graph': (_observe_value(lambda: owned_food_balances(node['inventory']).get(field, 0))
+                          if node is not None else {'status': 'unavailable'}),
+                'object': (_observe_value(lambda: owned_food_balances(actor.inventory).get(field, 0))
+                           if actor is not None else {'status': 'unavailable'}),
+                'graph_aliases': {},
+            }
+            continue
         aliases = {}
         if node is not None:
             for alias, canonical in _ATTRIBUTE_ALIASES.items():

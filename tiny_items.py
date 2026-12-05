@@ -1,4 +1,4 @@
-from copy import deepcopy
+from contextlib import contextmanager
 from enum import unique
 import importlib
 import logging
@@ -165,6 +165,7 @@ class ItemObject:
         self.action_system = action_system if action_system is not None else ActionSystem()
         self.location = Location(name, 0, 0, 0, 0, self.action_system)
         self.coordinates_location = coordinates_location
+        self._use_default_interactions = possible_interactions is None
         self.possible_interactions = list(possible_interactions or ())
         self.usability = True
         self.ownership_history = ["unowned"]
@@ -200,50 +201,8 @@ class ItemObject:
         )
 
     def __hash__(self):
-        def make_hashable(obj):
-            if isinstance(obj, dict):
-                return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
-            elif isinstance(obj, list):
-                return tuple(make_hashable(e) for e in obj)
-            elif isinstance(obj, set):
-                return frozenset(make_hashable(e) for e in obj)
-            elif isinstance(obj, tuple):
-                return tuple(make_hashable(e) for e in obj)
-            elif type(obj).__name__ == "Character":
-                Character = importlib.import_module("tiny_characters").Character
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-            elif type(obj).__name__ == "Location":
-                Location = importlib.import_module("tiny_locations").Location
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-
-            return obj
-
-        return hash(
-            tuple(
-                [
-                    self.name,
-                    self.description,
-                    self.value,
-                    self.weight,
-                    self.quantity,
-                    self.uuid,
-                    self.coordinates_location,
-                    self.item_type,
-                    self.item_subtype,
-                    self.status,
-                    make_hashable(self.type_specific_attributes),
-                    self.usability,
-                    make_hashable(self.ownership_history),
-                    make_hashable(self.location),
-                ]
-            )
-        )
+        # Stack quantities and metadata can change while the item is in the graph.
+        return hash(self.uuid)
 
     def get_name(self):
         return self.name
@@ -317,6 +276,26 @@ class ItemObject:
 
         return self.location.coordinates_location
 
+    def _interaction_graph(self):
+        return (getattr(self.action_system, 'graph_manager', None)
+                or getattr(getattr(self.action_system, 'action_generator', None),
+                           'graph_manager', None))
+
+    def get_possible_interactions(self):
+        if self.possible_interactions or not self._use_default_interactions:
+            return self.possible_interactions
+        from actions import CraftItemAction, EquipToolAction, WearClothingAction, is_wood_resource
+
+        category = ItemInventory._category(self.item_type)
+        manager = self._interaction_graph()
+        if category == 'tools':
+            return [EquipToolAction(self.uuid, graph_manager=manager)]
+        if category == 'clothing':
+            return [WearClothingAction(self.uuid, graph_manager=manager)]
+        if category == 'resources' and is_wood_resource(self):
+            return [CraftItemAction(resource_id=self.uuid, graph_manager=manager)]
+        return []
+
     def to_dict(self):
         return {
             "name": self.name,
@@ -329,34 +308,9 @@ class ItemObject:
         }
 
 
-effect_dict = {
-    "Eat": [
-        {"targets": ["initiator"], "attribute": "hunger"},
-        {
-            "targets": ["initiator"],
-            "method": "play_animation",
-            "method_args": ["eating"],
-        },
-    ]
-}
+effect_dict = {}  # Door's missing Open effects remain out of scope (#775).
 
 preconditions_dict = {
-    "Eat": [
-        {
-            "name": "energy",
-            "attribute": "energy",
-            "satisfy_value": 10,
-            "target": "initiator",
-            "operator": "gt",
-        },
-        {
-            "name": "extraversion",
-            "attribute": "personality_traits.extraversion",
-            "satisfy_value": 50,
-            "target": "initiator",
-            "operator": "gt",
-        },
-    ],
     "Open": [
         {
             "name": "energy",
@@ -384,28 +338,6 @@ class FoodItem(ItemObject):
         cooked=False,
         coordinates_location=(0, 0),
     ):
-        ActionSystem = importlib.import_module("actions").ActionSystem
-        Action = importlib.import_module("actions").Action
-        if action_system is None:
-            action_system = ActionSystem()
-        effect = deepcopy(effect_dict["Eat"])
-        effect[0]["change_value"] = calories
-        possible_interactions = [
-            Action(
-                "Eat Food",
-                action_system.instantiate_conditions(preconditions_dict["Eat"]),
-                effects=effect,
-                cost=1,
-                graph_manager=(
-                    getattr(action_system, "graph_manager", None)
-                    or getattr(
-                        getattr(action_system, "action_generator", None),
-                        "graph_manager",
-                        None,
-                    )
-                ),
-            ),
-        ]
         super().__init__(
             name,
             description,
@@ -414,16 +346,15 @@ class FoodItem(ItemObject):
             quantity,
             item_type="food",
             item_subtype=name,
-            possible_interactions=possible_interactions,
             coordinates_location=coordinates_location,
             action_system=action_system,
         )
         self.calories = calories
-        self.item_type = "food"
-        self.possible_interactions = possible_interactions
         self.perishable = perishable
         self.cooked = cooked
         self.type_specific_attributes = True
+        self._default_eat_interaction = self._eat_interaction()
+        self.possible_interactions = [self._default_eat_interaction]
 
     def __repr__(self):
         return f"FoodItem({self.name}, {self.description}, {self.value}, {self.weight}, {self.quantity}, {self.calories})"
@@ -472,52 +403,14 @@ class FoodItem(ItemObject):
         )
 
     def __hash__(self):
-        def make_hashable(obj):
-            if isinstance(obj, dict):
-                return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
-            elif isinstance(obj, list):
-                return tuple(make_hashable(e) for e in obj)
-            elif isinstance(obj, set):
-                return frozenset(make_hashable(e) for e in obj)
-            elif isinstance(obj, tuple):
-                return tuple(make_hashable(e) for e in obj)
-            elif type(obj).__name__ == "Character":
-                Character = importlib.import_module("tiny_characters").Character
+        # Stack quantities and metadata can change while the item is in the graph.
+        return hash(self.uuid)
 
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-            elif type(obj).__name__ == "Location":
-                Location = importlib.import_module("tiny_locations").Location
+    def _eat_interaction(self):
+        from actions import EatAction
 
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-
-            return obj
-
-        return hash(
-            tuple(
-                [
-                    self.name,
-                    self.description,
-                    self.value,
-                    self.weight,
-                    self.quantity,
-                    self.calories,
-                    self.perishable,
-                    self.cooked,
-                    self.uuid,
-                    make_hashable(self.type_specific_attributes),
-                    self.item_type,
-                    self.status,
-                    self.usability,
-                    make_hashable(self.ownership_history),
-                    make_hashable(self.location),
-                    self.coordinates_location,
-                ]
-            )
-        )
+        return EatAction.for_item(self, graph_manager=self._interaction_graph(),
+                                  name='Eat Food', cost=1)
 
     def get_possible_interactions(self):
         return self.possible_interactions
@@ -525,8 +418,23 @@ class FoodItem(ItemObject):
     def get_calories(self):
         return self.calories
 
+    def _refresh_default_eat_interaction(self):
+        previous = self._default_eat_interaction
+        slots = [index for index, action in enumerate(self.possible_interactions)
+                 if action is previous]
+        if slots:
+            self._default_eat_interaction = self._eat_interaction()
+            for index in slots:
+                self.possible_interactions[index] = self._default_eat_interaction
+
+    def set_id(self, id):
+        super().set_id(id)
+        self._refresh_default_eat_interaction()
+        return self.uuid
+
     def set_calories(self, calories):
         self.calories = calories
+        self._refresh_default_eat_interaction()
         return self.calories
 
     def get_type_specific_attributes(self):
@@ -873,6 +781,51 @@ class ItemInventory:
         return (type(item), item.get_name(), cls._category(item.item_type) or item.item_type,
                 item.item_subtype, item.get_description(), item.get_value(), item.get_weight(),
                 item.status, item.usability, attributes)
+
+    @contextmanager
+    def _item_action_change(self, debits, output):
+        """Stage exact identity-based changes and roll back on actor write failure."""
+        from runtime_recovery import WorldIntegrityError
+
+        if not debits and output is None:
+            yield
+            return
+        buckets = [(getattr(self, field), tuple(getattr(self, field)))
+                   for field in self._CATEGORY_FIELDS.values()]
+        stacks = [item for _, snapshot in buckets for item in snapshot]
+        self._distinct_stack_ids(stacks)
+        self._distinct_stack_ids(item for item, _ in debits)
+        sources = {id(item): bucket for bucket, snapshot in buckets for item in snapshot}
+        updates = []
+        for item, amount in debits:
+            quantity = self._checked_quantity(item.get_quantity())
+            if id(item) not in sources or not 0 < self._checked_quantity(amount) <= quantity:
+                raise ValueError('Item action requires the full owned quantity')
+            updates.append((item, quantity - amount))
+        quantities = [(item, item.get_quantity()) for item in stacks]
+        try:
+            for item, remaining in updates:
+                item.set_quantity(remaining)
+                if remaining == 0:
+                    bucket = sources[id(item)]
+                    del bucket[next(i for i, current in enumerate(bucket) if current is item)]
+            if output is not None:
+                self.add_item(output)
+            yield
+        except Exception as error:
+            try:
+                for item, quantity in quantities:
+                    item.quantity = quantity
+                for bucket, snapshot in buckets:
+                    bucket[:] = snapshot
+                if (any(item.get_quantity() is not quantity for item, quantity in quantities)
+                        or any(tuple(map(id, bucket)) != tuple(map(id, snapshot))
+                               for bucket, snapshot in buckets)):
+                    raise RuntimeError('Original inventory state could not be restored')
+            except Exception as restoration_error:
+                raise WorldIntegrityError('Item action could not restore its inventory',
+                                          restoration_error=restoration_error) from error
+            raise
 
     def add_item(self, item: ItemObject):
         amount = self._checked_quantity(item.get_quantity())
