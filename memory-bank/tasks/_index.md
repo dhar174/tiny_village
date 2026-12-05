@@ -1,6 +1,7 @@
 ## Tasks Index
 
 ## In Progress
+- [TASK038](TASK038-playable-pixel-village-835.md) Minimum playable pixel-art pass (#835) — PR #836 includes review corrections for topmost selection, the Farm path and Events layout. Keep #748 separate (Updated: 2026-12-04 America/New_York).
 - [TASK037](TASK037-h5-recovery-feedback-748.md) H5 recovery feedback (#748) — stock HUD fix and independent review verified locally. Candidate integration and Charles's H5 decision remain outstanding (Updated: 2026-12-04 America/New_York).
 - [TASK036](TASK036-prompt-context-808.md) Prompt goal-context failures (#808) — typed errors and utility fallback verified by nine focused regressions; replacement and retained #711 disposition require maintainer review (Updated: 2026-11-29 America/New_York).
 - [TASK035](TASK035-goal-catalog-821.md) Complete #821 — PR [#828](https://github.com/dhar174/tiny_village/pull/828); D042 authorized ready merge; all retained failures/parser error resolved,113 focused PASS; core256+3/dev20/visual70 PASS; final hosted merge gate/outcome on GitHub (Updated: 2026-11-25 America/New_York).

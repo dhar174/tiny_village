@@ -659,12 +659,42 @@ class EventNotificationPanel(UIPanel):
             'low': (150, 150, 150)      # Gray
         }
         return colors.get(priority, colors['normal'])
+
+    @staticmethod
+    def _fitting_prefix(font, text, max_width):
+        """Find a fitting prefix in font pixels, even for a single long word."""
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.size(text[:mid])[0] <= max_width:
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def _message_lines(self, font, message, width):
+        text = '• ' + ' '.join(str(message).split())
+        if font.size(text)[0] <= width:
+            return (text,)
+        cut = self._fitting_prefix(font, text, width)
+        space = text.rfind(' ', 0, cut + 1)
+        if space > 2:
+            cut = space
+        first, rest = text[:cut].rstrip(), text[cut:].lstrip()
+        if font.size(rest)[0] <= width:
+            return first, rest
+
+        marker = '…'
+        cut = self._fitting_prefix(font, rest, width - font.size(marker)[0])
+        tail = rest[:cut].rstrip()
+        while tail and font.size(tail + marker)[0] > width:
+            tail = tail[:-1].rstrip()
+        return first, tail + marker
     
     def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         import pygame
-        tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
+        font = fonts.get('small') or pygame.font.Font(None, 18)
         x, y = self.position
-        current_y = y
         
         # Remove expired notifications
         current_time = _ticks_ms()
@@ -675,27 +705,26 @@ class EventNotificationPanel(UIPanel):
         
         if not self.notification_queue:
             return 0
-        
-        # Header
-        header_text = tiny_font.render("Events", True, (255, 200, 100))
-        screen.blit(header_text, (x, current_y))
-        current_y += header_text.get_height() + 2
-        
-        # Render notifications
-        for notification in self.notification_queue:
-            # Calculate fade based on age
-            age = current_time - notification['timestamp']
-            alpha = max(100, 255 - int((age / self.notification_timeout) * 155))
-            
-            # Create surface with alpha for fade effect
-            notif_surface = pygame.Surface((300, 15), pygame.SRCALPHA)
-            color = (*notification['color'], alpha)
-            
-            notif_text = tiny_font.render(f"• {notification['message']}", True, notification['color'])
-            screen.blit(notif_text, (x, current_y))
-            current_y += notif_text.get_height() + 1
-        
-        return current_y - y
+
+        # Keep a two-line budget per notice inside its assigned lane.
+        x = max(0, x)
+        content_width = screen.get_width() - x - 16
+        if content_width < font.size("Events")[0]:
+            return 0
+        lines = [font.render("Events", True, (255, 205, 127))]
+        for row in self.notification_queue:
+            lines.extend(font.render(text, True, row['color'])
+                         for text in self._message_lines(font, row['message'], content_width))
+        width = max(line.get_width() for line in lines) + 16
+        height = 12 + sum(line.get_height() + 2 for line in lines)
+        panel = pygame.Rect(x, y, width, height)
+        pygame.draw.rect(screen, '#1b2b25', panel)
+        pygame.draw.rect(screen, '#7b967a', panel, 1)
+        current_y = y + 6
+        for line in lines:
+            screen.blit(line, (x + 8, current_y))
+            current_y += line.get_height() + 2
+        return height
 
 
 class TimeControlPanel(UIPanel):
@@ -1870,10 +1899,11 @@ class GameplayController:
             self.clock = pygame.time.Clock()
             map_config = self.config.get("map", {})
             self.map_controller = MapController(
-                map_config.get("image_path", "assets/default_map.png"),
+                map_config.get("image_path"),
                 map_data={"width": map_config.get("width", 100),
                           "height": map_config.get("height", 100),
                           "buildings": self._get_default_buildings(map_config)},
+                canvas_size=self.screen.get_size(),
             )
         except Exception:
             self.close()
