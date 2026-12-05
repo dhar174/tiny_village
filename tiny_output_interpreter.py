@@ -445,12 +445,11 @@ class OutputInterpreter:
                 if (any(isinstance(action, EatAction) for action in item_matches)
                         and {'item_name', 'food_type'}.intersection(params)):
                     return [self.interpret({**parsed_response, 'action': 'Eat'}, actor_id)]
-                if (any(isinstance(action, CraftItemAction) for action in item_matches)
-                        and {'recipe_id', 'item_type', 'item'}.intersection(params)):
-                    if len(item_matches) == 1:
-                        return [self.interpret({**parsed_response, 'action': 'CraftItem'},
-                                               actor_id, craft_resource_id=item_matches[0].resource_id)]
                 if len(item_matches) == 1:
+                    matched = item_matches[0]
+                    if isinstance(matched, CraftItemAction) and (params.keys() - {'initiator_id'}):
+                        return [self.interpret({**parsed_response, 'action': 'CraftItem'},
+                                               actor_id, craft_resource_id=matched.resource_id)]
                     return item_matches
                 return [NoOpAction(initiator_id=actor_id, reason='ambiguous_item_action')]
 
@@ -865,7 +864,7 @@ class OutputInterpreter:
 
         # Handle crafting parameters
         if "craft" in action_name.lower():
-            item_keys = ["item", "item_type", "object", "thing", "product"]
+            item_keys = ("recipe_id", "item_type", "item", "object", "thing", "product")
             for key in item_keys:
                 if key in parameters:
                     validated_params["item_type"] = parameters[key]
@@ -965,8 +964,9 @@ class OutputInterpreter:
                 )
 
             elif action_class == CraftItemAction:
-                recipe = clean_params.get('recipe_id', clean_params.get(
-                    'item_type', clean_params.get('item', 'wooden_tool')))
+                craft_params = self.parse_creative_action(action_name_str, clean_params)
+                default_recipe = 'wooden_tool' if not (clean_params.keys() - {'initiator_id'}) else None
+                recipe = craft_params.get('item_type', default_recipe)
                 return CraftItemAction(recipe, resource_id=craft_resource_id, initiator_id=initiator_id,
                                        graph_manager=self.graph_manager)
 

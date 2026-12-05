@@ -288,7 +288,11 @@ for bad in ('{"action":"craft_item","parameters":"gold"}',
             '{"action":"craft_item"}', 'incomplete craft_item request'):
     execute(bad)
     assert first.quantity == 3 and selected.quantity == 1 and not inventory.tools_items, bad
-assert execute('{"action":"Craft Wooden Tool","parameters":{"recipe_id":"wooden_tool"}}')
+for label in ('craft_item', 'CraftItem', 'Craft Wooden Tool'):
+    for selector in ('recipe_id', 'item_type', 'item', 'object', 'thing', 'product', 'typo'):
+        assert not execute({'action': label, 'parameters': {selector: 'gold'}}), (label, selector)
+        assert first.quantity == 3 and selected.quantity == 1 and not inventory.tools_items
+assert execute('{"action":"Craft Wooden Tool","parameters":{"product":"wooden_tool"}}')
 assert selected.quantity == 0 and first.quantity == 2
 assert execute('{"action":"craft_item","parameters":{}}')
 assert first.quantity == 0 and inventory.count_tools_items_total() == 2
