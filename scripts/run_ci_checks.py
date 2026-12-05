@@ -25,7 +25,7 @@ LIGHTWEIGHT_EXTRAS = {'pygame', 'faiss-cpu', 'spacy', 'nltk', 'torch', 'transfor
                       'sentence-transformers', 'pandas', 'scipy', 'scikit-learn',
                       'rake-nltk', 'textblob', 'matplotlib', 'seaborn'}
 PROFILES = {
-    'core': [('components', 'unittest', ['tests.test_tiny_util_funcs', 'tests.test_actions', 'tests.test_action_named_target_resolution',
+    'core': [('components', 'unittest', ['tests.test_item_types', 'tests.test_tiny_util_funcs', 'tests.test_actions', 'tests.test_action_named_target_resolution',
               'tests.test_action_contracts', 'tests.test_utility_contracts', 'tests.test_goap_graph_contracts',
               'tests.test_production_goal_contract',
               'tests.test_goal_catalog_contracts',
