@@ -347,12 +347,12 @@ class BuildingManager:
         },
     }
     
-    def __init__(self, *, passive_food=True):
+    def __init__(self, *, live_economy=False):
         """Initialize the building manager."""
         self.building_resources: Dict[str, ResourcePool] = {}
         self.last_production_tick: Dict[str, int] = {}
         self.service_history: List[Dict[str, Any]] = []
-        self.passive_food = passive_food
+        self.live_economy = live_economy
         
     def register_building(self, building_id: str, building_type: str) -> None:
         """
@@ -406,11 +406,8 @@ class BuildingManager:
             return False
         
         # Get production config for this building type
-        prod_config = self.BUILDING_PRODUCTION.get(building_type)
+        prod_config = self._production_config(building_type)
         if not prod_config:
-            return False
-        if not self.passive_food and ResourceType.FOOD in prod_config.get('produces', {}):
-            # In the live economy staffed shifts own new food production.
             return False
         
         # Check if it's time to produce
@@ -436,6 +433,21 @@ class BuildingManager:
         logger.debug(f"Building {building_id} produced resources at tick {current_tick}")
         return True
     
+    def _production_config(self, building_type):
+        config = self.BUILDING_PRODUCTION.get(building_type, {})
+        # In the live economy staffed shifts own new food production.
+        return {} if self.live_economy and ResourceType.FOOD in config.get('produces', {}) else config
+
+    def _offer_service(self, service, character):
+        graph = getattr(character, 'graph_manager', None)
+        if not self.live_economy and getattr(graph, 'economic_simulation', None) is None:
+            return True
+        # Legacy services have no funded counterparty or owned-food debit.
+        return (service.cost == 0 and ResourceType.FOOD not in service.resource_requirements
+                and ResourceType.FOOD not in service.resource_outputs
+                and not any(effect.get('attribute') in {'hunger_level', 'hunger', 'money', 'wealth_money'}
+                            for effect in service.effects))
+
     def get_available_services(self, building_type: str, character) -> List[BuildingService]:
         """
         Get list of services available at a building type for a character.
@@ -448,7 +460,7 @@ class BuildingManager:
             List of available services
         """
         services_config = self.BUILDING_SERVICES.get(building_type, {})
-        return list(services_config.values())
+        return [service for service in services_config.values() if self._offer_service(service, character)]
     
     def provide_service(
         self,
@@ -473,7 +485,7 @@ class BuildingManager:
         services = self.BUILDING_SERVICES.get(building_type, {})
         service = services.get(service_name.lower().replace(" ", "_"))
         
-        if not service:
+        if not service or not self._offer_service(service, character):
             return False, f"Service '{service_name}' not available at {building_type}"
         
         # Get building resources
@@ -621,7 +633,7 @@ class BuildingManager:
         resources = self.get_building_resources(building_id)
         services = [service.name for service in self.get_available_services(building_type, None)]
         
-        prod_config = self.BUILDING_PRODUCTION.get(building_type, {})
+        prod_config = self._production_config(building_type)
         
         return {
             "building_id": building_id,

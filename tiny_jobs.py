@@ -550,7 +550,7 @@ class JobManager:
         return manager.G.nodes[manager.resolve_node(character, 'character')]
 
     def get_character_job(self, character):
-        job = self._actor_state(character)['job']
+        job = self._actor_state(character).get('job')
         if isinstance(job, str):
             job = self.get_job_role_details(job)
         if isinstance(job, JobRoles) and job.get_job_name() != 'Unemployed':

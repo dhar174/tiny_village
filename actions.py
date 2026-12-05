@@ -2148,6 +2148,19 @@ class NoOpAction(Action):
         )
 
 
+class LegacyEconomicAction(Action):
+    """Standalone descriptor that cannot mutate a live economy."""
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        manager = graph_manager or getattr(character, 'graph_manager', None) or self.graph_manager
+        if getattr(manager, 'economic_simulation', None) is not None:
+            return False
+        return super().execute(character, manager)
+
+
 class TradeAction(Action):
     """An explicit buyer, seller, and owned stack. No fallback mint or purchase."""
 
@@ -2225,6 +2238,8 @@ class WorkAction(Action):
             actor = resolve_registered_actor(manager, identifier)
         except (AttributeError, KeyError, TypeError, ValueError):
             return False
+        if getattr(actor, 'graph_manager', None) is not manager:
+            raise WorldIntegrityError('Work actor lost its authoritative graph binding')
         economy = getattr(manager, 'economic_simulation', None)
         if economy is not None and self.occurrence is None:
             self.occurrence = economy.work_slot

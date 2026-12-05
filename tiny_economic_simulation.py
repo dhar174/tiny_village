@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from actions import Action, owned_eat_actions, resolve_registered_actor
 from runtime_recovery import WorldIntegrityError, note_attempt_failure
-from tiny_items import ItemInventory, ItemObject
+from tiny_items import FoodItem, ItemInventory, ItemObject
 from tiny_jobs import JobManager
 
 
@@ -63,6 +63,8 @@ class EconomicSimulation:
 
     def _actor_state(self, identifier):
         graph = self.graph_manager
+        if getattr(graph, 'economic_simulation', None) is not self:
+            raise WorldIntegrityError('The economy is not bound to the authoritative graph')
         actor = resolve_registered_actor(graph, identifier)
         if getattr(actor, 'graph_manager', None) is not graph:
             raise WorldIntegrityError('Economic actor lost its authoritative graph binding')
@@ -93,7 +95,7 @@ class EconomicSimulation:
         return totals
 
     def trade_item(self, seller_id, buyer_id, item_key, *, quantity=1, unit_price=None, food_only=False):
-        """Commit one actor-to-actor transfer, or restore both original stocks and balances."""
+        """Commit a new explicit trade, or restore both original stocks and balances."""
         graph = self.graph_manager
         try:
             seller, seller_state = self._actor_state(seller_id)
@@ -108,7 +110,8 @@ class EconomicSimulation:
             if any(item.uuid in source_ids for item in destination.get_all_items()):
                 return False
             items = source.get_food_items() if food_only else source.get_all_items()
-            matches = [item for item in items if isinstance(item, ItemObject) and (
+            item_class = FoodItem if food_only else ItemObject
+            matches = [item for item in items if isinstance(item, item_class) and (
                 isinstance(item_key, UUID) and item.uuid == item_key
                 or isinstance(item_key, str) and item.get_name().casefold() == item_key.strip().casefold())]
             if len(matches) != 1:

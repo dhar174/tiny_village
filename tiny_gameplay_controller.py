@@ -2265,7 +2265,7 @@ class GameplayController:
             try:
                 from tiny_building_manager import BuildingManager
                 
-                self.building_manager = BuildingManager(passive_food=False)
+                self.building_manager = BuildingManager(live_economy=True)
                 logger.info("Building management system initialized")
                 
                 # Register existing buildings with the manager

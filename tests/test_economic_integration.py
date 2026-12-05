@@ -11,6 +11,9 @@ class TestEconomicIntegration(FreshPythonTestCase):
 from actions import WorkAction
 from tiny_items import ItemInventory
 from tiny_jobs import JobManager
+from tiny_economic_simulation import EconomicSimulation
+from runtime_recovery import WorldIntegrityError
+from unittest import TestCase
 jobs = JobManager()
 jobs.assign_character_to_job(character, 'Farmer')
 node = graph.G.nodes[character]
@@ -25,6 +28,9 @@ def balance():
             inventory.count_food_items_total(), node.get('work_shifts_completed', 0),
             node.get('work_wages_credited', 0), node.get('work_goods', {}))
 
+assert balance() == (10, 80, 20, 0, 0, 0, {})
+with TestCase().assertRaises(WorldIntegrityError):
+    EconomicSimulation(graph).work(character)
 assert balance() == (10, 80, 20, 0, 0, 0, {})
 work = WorkAction('Farmer', graph_manager=graph)
 controller._stage_action_sequence(character, (work,))
@@ -156,6 +162,30 @@ controller.update_game_state(.5)
 second = (stack.quantity, node['hunger_level'], node['energy'], node['meals_consumed'])
 assert second == (1, 75, 52, 2), second
 print({'meal_before': (3,95,50,0), 'meal_first': first, 'same_slot': first, 'meal_next': second})
+''')
+
+    def test_legacy_building_and_character_economic_shortcuts_are_not_live(self):
+        self.run_world('''
+from tiny_building_manager import BuildingManager
+from tiny_items import ItemInventory
+set_value('inventory', ItemInventory()); set_value('wealth_money', 10)
+set_value('energy', 80); set_value('hunger_level', 80)
+node = graph.G.nodes[character]
+market = controller.building_manager
+standalone = BuildingManager()
+assert not market.get_available_services('market', character)
+assert not market.get_building_info('market', 'market')['available_services']
+for manager in (market, standalone):
+    for place, service in (('market', 'sell_goods'), ('tavern', 'buy_meal'), ('farm', 'buy_food')):
+        assert not manager.provide_service(place, place, service, character)[0]
+    assert not manager.service_history and not manager.building_resources
+disabled = {'Gather', 'Trade', 'Build', 'Give Item', 'Receive Item'}
+assert not (disabled & {action.name for action in character.get_possible_interactions()})
+for action in character.character_actions:
+    if action.name in disabled:
+        assert not controller._execute_single_action(character, action), action.name
+assert node['wealth_money'] == 10 and node['energy'] == 80 and node['hunger_level'] == 80
+assert node['inventory'].get_all_items() == [] and not node.get('meals_consumed')
 ''')
 
     def test_stock_restore_integrity_fault_halts_the_tick(self):
