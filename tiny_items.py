@@ -836,31 +836,51 @@ class ItemInventory:
             raise ValueError('Inventory quantity must be finite and non-negative')
         return amount
 
+    @classmethod
+    def _stack_signature(cls, item):
+        """Match interchangeable units, without merging distinct gameplay data."""
+        attributes = (item.get_type_specific_attributes()
+                      if isinstance(item, (FoodItem, _TypedItem)) else {})
+        return (type(item), item.get_name(), cls._category(item.item_type) or item.item_type,
+                item.item_subtype, item.get_description(), item.get_value(), item.get_weight(),
+                item.status, item.usability, attributes)
+
     def add_item(self, item: ItemObject):
         amount = self._checked_quantity(item.get_quantity())
         if not amount:
             return item
         collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
+        signature = self._stack_signature(item)
         for stack in collection:
-            if stack.get_name() == item.get_name():
-                stack.set_quantity(self._checked_quantity(stack.get_quantity() + amount))
+            if self._stack_signature(stack) == signature:
+                current = self._checked_quantity(stack.get_quantity())
+                stack.set_quantity(self._checked_quantity(current + amount))
                 break
         else:
             collection.append(item)
         return item
 
     def remove_item(self, item: ItemObject):
+        """Drain up to the requested amount from compatible stacks in the item's category."""
         amount = self._checked_quantity(item.get_quantity())
         if not amount:
             return item
         collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
+        signature = self._stack_signature(item)
+        updates = []
         for index, stack in enumerate(collection):
-            if stack.get_name() == item.get_name():
-                remaining = max(0, stack.get_quantity() - amount)
-                stack.set_quantity(remaining)
-                if not remaining:
-                    del collection[index]
+            if self._stack_signature(stack) != signature:
+                continue
+            current = self._checked_quantity(stack.get_quantity())
+            taken = min(current, amount)
+            updates.append((index, current - taken))
+            amount -= taken
+            if not amount:
                 break
+        for index, remaining in reversed(updates):
+            collection[index].set_quantity(remaining)
+            if not remaining:
+                del collection[index]
         return item
 
     def get_food_items(self):
@@ -972,6 +992,7 @@ class ItemInventory:
         return self.ops[oper](item.get_quantity(), amount)
 
     def check_has_item_by_name(self, name, amount=1, oper="ge"):
+        """Query the total by name across variants and categories, not removal eligibility."""
         matches = [item.get_quantity() for item in self.all_items if item.get_name() == name]
         return bool(matches) and self.ops[self.symb_map.get(oper, oper)](sum(matches), amount)
 

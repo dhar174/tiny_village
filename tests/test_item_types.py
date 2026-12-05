@@ -23,6 +23,9 @@ class TestItemTypes(unittest.TestCase):
                 self.assertEqual(item.item_type, category)
                 self.assertEqual(item.get_type_specific_attributes(), metadata)
                 self.assertEqual(item.get_quantity(), 3)
+                serialized = item.to_dict()
+                self.assertEqual(serialized['item_type'], category)
+                self.assertEqual({key: serialized[key] for key in metadata}, metadata)
         apple = FoodItem('Apple', '', 2, True, 1, 3, actions, calories=4)
         pear = FoodItem('Pear', '', 2, True, 1, 3, actions, calories=7)
         self.assertEqual(apple.item_type, 'food')
@@ -84,9 +87,58 @@ class TestItemTypes(unittest.TestCase):
         inventory = ItemInventory(resources_items=[ResourceItem('Ore', '', 2, 1, 3)])
         for change in (inventory.add_item, inventory.remove_item):
             for name in ('Ore', 'New stack'):
-                for amount in (-1, float('inf'), float('nan')):
+                for amount in (-1, True, float('inf'), float('nan')):
                     with self.subTest(change=change.__name__, name=name, amount=amount):
                         with self.assertRaises(ValueError):
                             change(ResourceItem(name, '', 2, 1, amount))
                         self.assertEqual(inventory.count_total_items_by_name('Ore'), 3)
                         self.assertFalse(inventory.check_has_item_by_name('New stack'))
+
+    def test_remove_drains_compatible_preloaded_stacks_only(self):
+        from tiny_items import ItemInventory, ResourceItem, ToolItem
+
+        def ore(quantity):
+            return ResourceItem('Ore', '', 5, 2, quantity, resource_type='metal', quality=3)
+
+        first, second = ore(2), ore(3)
+        tool = ToolItem('Ore', '', 5, 2, 1)
+        inventory = ItemInventory(resources_items=[first, second], tools_items=[tool])
+        self.assertTrue(inventory.check_has_item_by_name('Ore', 6))
+        inventory.remove_item(ore(4))
+        self.assertEqual(inventory.get_resources_items(), [second])
+        self.assertEqual(second.get_quantity(), 1)
+        self.assertEqual(first.get_quantity(), 0)
+        inventory.remove_item(ore(3))
+        inventory.remove_item(ore(3))
+        self.assertEqual(inventory.get_all_items(), [tool])
+        self.assertEqual(tool.get_quantity(), 1)
+
+    def test_same_name_stacks_keep_distinct_gameplay_metadata(self):
+        from tiny_items import ItemInventory, ToolItem
+
+        def wrench(quantity, durability):
+            return ToolItem('Wrench', '', 10, 2, quantity, durability=durability)
+
+        fresh, worn = wrench(1, 100), wrench(2, 10)
+        inventory = ItemInventory()
+        inventory.add_item(fresh)
+        inventory.add_item(worn)
+        inventory.add_item(wrench(1, 10))
+        self.assertEqual([(tool.durability, tool.quantity) for tool in inventory.get_tools_items()],
+                         [(100, 1), (10, 3)])
+        inventory.remove_item(wrench(2, 10))
+        self.assertEqual([(tool.durability, tool.quantity) for tool in inventory.get_tools_items()],
+                         [(100, 1), (10, 1)])
+
+    def test_zero_and_overflow_leave_inventory_unchanged(self):
+        from tiny_items import ItemInventory, ResourceItem
+
+        stack = ResourceItem('Ore', '', 2, 1, 1e308)
+        inventory = ItemInventory(resources_items=[stack])
+        inventory.add_item(ResourceItem('Ore', '', 2, 1, 0))
+        inventory.add_item(ResourceItem('Empty', '', 2, 1, 0))
+        inventory.remove_item(ResourceItem('Ore', '', 2, 1, 0))
+        with self.assertRaises(ValueError):
+            inventory.add_item(ResourceItem('Ore', '', 2, 1, 1e308))
+        self.assertEqual(stack.get_quantity(), 1e308)
+        self.assertEqual(inventory.get_all_items(), [stack])
