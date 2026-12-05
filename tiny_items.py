@@ -786,6 +786,7 @@ class ItemInventory:
         self.misc_items = list(misc_items or ())
         self.resources_items = list(resources_items or ())
         self.quest_items = list(quest_items or ())
+        self._distinct_stack_ids(self.all_items)
         self.ops = {
             "gt": operator.gt, "lt": operator.lt, "eq": operator.eq,
             "ge": operator.ge, "le": operator.le, "ne": operator.ne,
@@ -836,6 +837,25 @@ class ItemInventory:
             raise ValueError('Inventory quantity must be finite and non-negative')
         return amount
 
+    @staticmethod
+    def _distinct_stack_ids(stacks):
+        """A quantity belongs to its stack object, which can occupy only one slot."""
+        identities = set()
+        for stack in stacks:
+            identity = id(stack)
+            if identity in identities:
+                raise ValueError('The same stack object cannot occupy multiple inventory slots')
+            identities.add(identity)
+        return identities
+
+    def _replace_bucket(self, field, items):
+        replacement = list(items)
+        other_items = [stack for other in self._CATEGORY_FIELDS.values() if other != field
+                       for stack in getattr(self, other)]
+        self._distinct_stack_ids(replacement + other_items)
+        setattr(self, field, replacement)
+        return replacement
+
     @classmethod
     def _stack_signature(cls, item):
         """Match interchangeable units, without merging distinct gameplay data."""
@@ -849,6 +869,8 @@ class ItemInventory:
         amount = self._checked_quantity(item.get_quantity())
         if not amount:
             return item
+        if id(item) in self._distinct_stack_ids(self.all_items):
+            raise ValueError('The same stack object is already in this inventory')
         collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
         signature = self._stack_signature(item)
         for stack in collection:
@@ -865,6 +887,7 @@ class ItemInventory:
         amount = self._checked_quantity(item.get_quantity())
         if not amount:
             return item
+        self._distinct_stack_ids(self.all_items)
         collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
         signature = self._stack_signature(item)
         updates = []
@@ -887,8 +910,7 @@ class ItemInventory:
         return self.food_items
 
     def set_food_items(self, food_items: List[FoodItem]):
-        self.food_items = list(food_items)
-        return self.food_items
+        return self._replace_bucket('food_items', food_items)
 
     def count_food_items_total(self):
         return sum(item.get_quantity() for item in self.food_items)
@@ -897,8 +919,7 @@ class ItemInventory:
         return self.clothing_items
 
     def set_clothing_items(self, clothing_items: List[ItemObject]):
-        self.clothing_items = list(clothing_items)
-        return self.clothing_items
+        return self._replace_bucket('clothing_items', clothing_items)
 
     def count_clothing_items_total(self):
         return sum(item.get_quantity() for item in self.clothing_items)
@@ -907,8 +928,7 @@ class ItemInventory:
         return self.tools_items
 
     def set_tools_items(self, tools_items: List[ItemObject]):
-        self.tools_items = list(tools_items)
-        return self.tools_items
+        return self._replace_bucket('tools_items', tools_items)
 
     def count_tools_items_total(self):
         return sum(item.get_quantity() for item in self.tools_items)
@@ -917,8 +937,7 @@ class ItemInventory:
         return self.weapons_items
 
     def set_weapons_items(self, weapons_items: List[ItemObject]):
-        self.weapons_items = list(weapons_items)
-        return self.weapons_items
+        return self._replace_bucket('weapons_items', weapons_items)
 
     def count_weapons_items_total(self):
         return sum(item.get_quantity() for item in self.weapons_items)
@@ -927,8 +946,7 @@ class ItemInventory:
         return self.medicine_items
 
     def set_medicine_items(self, medicine_items: List[ItemObject]):
-        self.medicine_items = list(medicine_items)
-        return self.medicine_items
+        return self._replace_bucket('medicine_items', medicine_items)
 
     def count_medicine_items_total(self):
         return sum(item.get_quantity() for item in self.medicine_items)
@@ -937,8 +955,7 @@ class ItemInventory:
         return self.misc_items
 
     def set_misc_items(self, misc_items: List[ItemObject]):
-        self.misc_items = list(misc_items)
-        return self.misc_items
+        return self._replace_bucket('misc_items', misc_items)
 
     def count_misc_items_total(self):
         return sum(item.get_quantity() for item in self.misc_items)
@@ -947,8 +964,7 @@ class ItemInventory:
         return self.resources_items
 
     def set_resources_items(self, resources_items: List[ItemObject]):
-        self.resources_items = list(resources_items)
-        return self.resources_items
+        return self._replace_bucket('resources_items', resources_items)
 
     def count_resources_items_total(self):
         return sum(item.get_quantity() for item in self.resources_items)
@@ -957,8 +973,7 @@ class ItemInventory:
         return self.quest_items
 
     def set_quest_items(self, quest_items: List[ItemObject]):
-        self.quest_items = list(quest_items)
-        return self.quest_items
+        return self._replace_bucket('quest_items', quest_items)
 
     def count_quest_items_total(self):
         return sum(item.get_quantity() for item in self.quest_items)

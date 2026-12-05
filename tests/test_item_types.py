@@ -142,3 +142,28 @@ class TestItemTypes(unittest.TestCase):
             inventory.add_item(ResourceItem('Ore', '', 2, 1, 1e308))
         self.assertEqual(stack.get_quantity(), 1e308)
         self.assertEqual(inventory.get_all_items(), [stack])
+
+    def test_repeated_stack_object_is_rejected_without_writes(self):
+        from tiny_items import ItemInventory, ResourceItem
+
+        stack = ResourceItem('Ore', '', 2, 1, 2)
+        with self.assertRaisesRegex(ValueError, 'same stack object'):
+            ItemInventory(resources_items=[stack, stack])
+        inventory = ItemInventory(resources_items=[stack])
+        with self.assertRaisesRegex(ValueError, 'same stack object'):
+            inventory.set_resources_items([stack, stack])
+        with self.assertRaisesRegex(ValueError, 'same stack object'):
+            inventory.set_misc_items([stack])
+        with self.assertRaisesRegex(ValueError, 'same stack object'):
+            inventory.add_item(stack)
+        self.assertEqual(stack.get_quantity(), 2)
+        self.assertEqual(inventory.get_all_items(), [stack])
+
+        # Category getters expose their actual lists for legacy callers.
+        inventory.get_resources_items().append(stack)
+        request = ResourceItem('Ore', '', 2, 1, 3)
+        for change in (inventory.add_item, inventory.remove_item):
+            with self.assertRaisesRegex(ValueError, 'same stack object'):
+                change(request)
+            self.assertEqual(stack.get_quantity(), 2)
+            self.assertEqual(len(inventory.get_resources_items()), 2)
