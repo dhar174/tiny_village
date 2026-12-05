@@ -36,6 +36,8 @@ unqualified = manager.apply_for_job(character, 'Farmer')
 assert not unqualified['accepted'] and 'Crop management' in unqualified['missing_skills']
 assert character.job is unemployed and node['job'] is unemployed
 character.skills.add_skill(JobSkill('Crop management', 1, 'Farmer'))
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Farmer': 2080})
 preview = manager.apply_for_job(character, 'Farmer', auto_accept=False)
 assert preview['qualified'] and not preview['accepted'] and node['job'] is unemployed
 application = manager.apply_for_job(character, 'Farmer')
@@ -120,10 +122,216 @@ manager.leave_job(character)
 character.skills = CharacterSkills([])
 skills = CharacterSkills([JobSkill('Crop management', 9, 'Farmer')])
 graph.update_node_attribute(character, 'skills', skills)
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Farmer': 2080})
 outcome = manager.apply_for_job(character, 'Farmer', auto_accept=False)
 assert outcome['qualified'] and outcome['matching_skills'] == ['Crop management'], outcome
 assert manager.get_character_job(character) is None
 assert graph.G.nodes[character]['skills'] is skills
+''')
+
+    def test_application_requires_both_credentials_and_relevant_experience(self):
+        self.run_world('''
+from actions import JobSkill
+from tiny_jobs import JobManager
+manager = JobManager()
+manager.leave_job(character)
+node = graph.G.nodes[character]
+character.skills.add_skill(JobSkill('Crop management', 1, 'Farmer'))
+character.education_credentials = ('High school diploma',)
+character.job_experience_hours = {'Farmer': 2080}
+graph.update_node_attribute(character, 'education_credentials', ())
+graph.update_node_attribute(character, 'job_experience_hours', {'Baker': 10000})
+denied = manager.apply_for_job(character, 'Farmer')
+assert not denied['accepted'] and not denied['qualified'], denied
+assert denied['missing_education'] and denied['missing_experience'], denied
+assert manager.get_character_job(character) is None
+graph.update_node_attribute(character, 'education_credentials', ('High school diploma',))
+graph.update_node_attribute(character, 'job_experience_hours', {'Farmer': 2079, 'Baker': 10000})
+denied = manager.apply_for_job(character, 'Farmer')
+assert not denied['qualified'] and not denied['missing_education'] and denied['missing_experience'], denied
+graph.update_node_attribute(character, 'job_experience_hours', {'Farmer': 2080})
+accepted = manager.apply_for_job(character, 'Farmer')
+assert accepted['accepted'] and node['job'] is character.job is accepted['job']
+''')
+
+    def test_catalog_prerequisites_honor_alternatives_and_combined_credentials(self):
+        self.run_world('''
+from actions import JobSkill
+from tiny_jobs import JobManager
+manager = JobManager()
+def trial(role):
+    skill = manager.get_job_role_details(role).job_skills[0]
+    character.skills.add_skill(JobSkill(skill, 1, role))
+    return manager.apply_for_job(character, role, auto_accept=False)
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Pilot': 10400, 'Chef': 4160})
+assert not trial('Pilot')['qualified'], 'A diploma alone cannot qualify a pilot'
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma', 'Commercial pilot license'))
+assert trial('Pilot')['qualified']
+assert trial('Chef')['qualified'], 'Relevant experience can substitute for a culinary degree'
+character._mutate_scalar('education_credentials', lambda _: ('Bachelor’s degree in Marketing',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Baker': 10000, 'sales': 6239})
+denied = trial('Account Manager')
+assert not denied['qualified'] and not denied['missing_education'] and denied['missing_experience'], denied
+character._mutate_scalar('job_experience_hours', lambda _: {'sales': 6240})
+assert trial('Account Manager')['qualified']
+''')
+
+    def test_configured_prior_hours_remain_credited_after_a_shift(self):
+        self.run_python('''
+from actions import JobSkill
+from tiny_gameplay_controller import GameplayController
+from tiny_graph_manager import GraphManager
+from tiny_jobs import JobManager
+graph = GraphManager()
+controller = GameplayController(graph, {
+    'headless': True, 'memory': {'mode': 'basic'}, 'checkpoint': {'auto_enabled': False},
+    'characters': {'count': 1, 'use_llm': False, 'use_custom': True,
+        'character_data': [{'name': 'SeededWorker', 'job': 'Unemployed', 'energy': 60,
+                            'education_credentials': ['High school diploma'],
+                            'job_experience_hours': {' gardener ': 2072}}]},
+})
+try:
+    character = next(iter(controller.characters.values()))
+    character.skills.add_skill(JobSkill('Plant knowledge', 1, 'Gardener'))
+    node = graph.G.nodes[character]
+    assert node['education_credentials'] == ('High school diploma',), node['education_credentials']
+    assert node['job_experience_hours'] == {' gardener ': 2072}, node['job_experience_hours']
+    manager = JobManager()
+    assert not manager.apply_for_job(character, 'Gardener')['qualified']
+    manager.assign_character_to_job(character, 'Gardener')
+    outcome = manager.perform_job(character)
+    assert outcome['success'], outcome
+    assert node['job_experience_hours'] == {'Gardener': 2080}, node['job_experience_hours']
+    assert manager.apply_for_job(character, 'Gardener', auto_accept=False)['qualified']
+finally:
+    controller.close()
+''')
+
+    def test_gardener_shift_unlocks_and_persists_farmer_promotion(self):
+        self.run_world('''
+from actions import JobSkill
+from tiny_jobs import JobManager
+manager = JobManager()
+manager.assign_character_to_job(character, 'Gardener')
+character.skills.add_skill(JobSkill('Plant knowledge', 1, 'Gardener'))
+character.skills.add_skill(JobSkill('Crop management', 1, 'Farmer'))
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Gardener': 2072})
+character._mutate_scalar('energy', lambda _: 60)
+character.set_job_performance(66)
+assert hasattr(manager, 'progress_career'), 'No career promotion entry point'
+assert not manager.progress_career(character)['promoted']
+shift = manager.perform_job(character)
+assert shift['success'] and shift['income'] == 153.85, shift
+node = graph.G.nodes[character]
+before = dict(node)
+preview = manager.progress_career(character, auto_promote=False)
+assert not preview['promoted'] and preview['next_role'] == 'Farmer', preview
+assert node == before and character.job is before['job']
+graph.update_node_attribute(character, 'education_credentials', ())
+assert not manager.progress_career(character)['promoted']
+assert character.job is before['job']
+graph.update_node_attribute(character, 'education_credentials', ('High school diploma',))
+outcome = manager.progress_career(character)
+assert outcome['promoted'] and outcome['salary_increase'] == 5000, outcome
+assert JobManager().get_character_job(character) is node['job'] is character.job
+assert character.job.get_job_name() == 'Farmer'
+assert all(node[field] == before[field] for field in ('wealth_money', 'energy', 'job_experience_hours', 'work_goods'))
+assert not manager.progress_career(character)['promoted']
+shift = manager.perform_job(character)
+assert shift['income'] == 173.08 and node['job_experience_hours'] == {'Gardener': 2080, 'Farmer': 8}
+''')
+
+    def test_career_checkpoint_restores_role_and_eligibility_state(self):
+        self.run_world('''
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+from actions import JobSkill
+from tiny_characters import CharacterSkills
+from tiny_jobs import JobManager
+manager = JobManager()
+manager.assign_character_to_job(character, 'Farmer')
+character._mutate_scalar('education_credentials', lambda _: ('High school diploma',))
+character._mutate_scalar('job_experience_hours', lambda _: {'Gardener': 2080})
+character._mutate_scalar('skills', lambda _: CharacterSkills([JobSkill('Crop management', 1, 'Farmer')]))
+character.set_job_performance(70)
+character.set_wealth_money(10)
+character.set_hunger_level(25)
+character._mutate_scalar('energy', lambda _: 60)
+assert manager.perform_job(character)['success']
+with TemporaryDirectory() as directory:
+    path = Path(directory) / 'career.json'
+    assert controller.save_game_state(str(path)), 'The real actor career did not serialize'
+    saved = json.loads(path.read_text())
+    assert saved['characters'][str(character.uuid)]['job'] == 'Farmer'
+    assert str(character.uuid) in saved['quest_system']['active_quests']
+    saved['characters'][str(uuid4())] = {'name': character.name, 'career': {'role': 'unknown role'}}
+    path.write_text(json.dumps(saved))
+    manager.leave_job(character)
+    character._mutate_scalar('education_credentials', lambda _: ())
+    character._mutate_scalar('job_experience_hours', lambda _: {})
+    character._mutate_scalar('skills', lambda _: CharacterSkills([]))
+    character.set_job_performance(20)
+    character.set_wealth_money(0)
+    character._mutate_scalar('work_goods', lambda _: {})
+    assert controller.load_game_state(str(path)) and controller.load_game_state(str(path))
+    assert character.uuid in controller.quest_system['active_quests']
+    assert len(controller.characters) == 1 and controller.characters[character.uuid] is character
+    saved['characters'][str(character.uuid)]['career']['role'] = 'unknown role'
+    path.write_text(json.dumps(saved))
+    assert not controller.load_game_state(str(path))
+    saved['characters'][str(character.uuid)]['career']['role'] = 'Gardener'
+    saved['statistics'] = 1
+    path.write_text(json.dumps(saved))
+    assert not controller.load_game_state(str(path))
+node = graph.G.nodes[character]
+assert node['job'] is character.job and character.job.get_job_name() == 'Farmer'
+assert node['job_experience_hours'] == character.job_experience_hours == {'Gardener': 2080, 'Farmer': 8}
+assert node['education_credentials'] == character.education_credentials == ('High school diploma',)
+assert node['skills'] is character.skills and character.skills.get('Crop management') == 2
+assert node['job_performance'] == character.job_performance == 74
+assert node['wealth_money'] == character.wealth_money == 0
+assert node['work_goods'] == character.work_goods == {}
+assert node['work_shifts_completed'] == character.work_shifts_completed == 1
+''')
+
+    def test_failed_second_actor_career_restore_rolls_back_both_actors(self):
+        self.run_world('''
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from tiny_jobs import JobManager
+manager = JobManager()
+other = Character('OtherWorker', 30, job='Unemployed', graph_manager=graph,
+                  gametime_manager=controller.gametime_manager, memory_mode='basic',
+                  personality_traits=character.personality_traits.to_dict())
+controller.characters[other.uuid] = other
+actors = (character, other)
+for actor in actors:
+    manager.assign_character_to_job(actor, 'Farmer')
+with TemporaryDirectory() as directory:
+    path = str(Path(directory) / 'careers.json')
+    assert controller.save_game_state(path)
+    for actor in actors:
+        manager.leave_job(actor)
+    before = [(dict(graph.G.nodes[actor]), dict(vars(actor))) for actor in actors]
+    update = graph.update_node_attribute
+    written = []
+    def fail_on_second_actor(identifier, attribute, value):
+        written.append((identifier, attribute))
+        update(identifier, attribute, value)
+        if identifier is other and attribute == 'skills':
+            raise RuntimeError('storage failed for second actor')
+    with patch.object(graph, 'update_node_attribute', side_effect=fail_on_second_actor):
+        assert not controller.load_game_state(path)
+    assert (character, 'job') in written and (other, 'skills') in written, written
+    for actor, (node_before, actor_before) in zip(actors, before):
+        assert graph.G.nodes[actor] == node_before and vars(actor) == actor_before, actor.name
+        assert actor.job is node_before['job']
 ''')
 
     def test_work_advances_graph_skills_without_overwriting_progress(self):

@@ -91,7 +91,7 @@ class WorldState:
         planning_fields = (
             'job_performance', 'personality_traits', 'stability', 'luxury',
             'hope', 'success', 'control', 'current_mood', 'stamina',
-            'current_satisfaction',
+            'current_satisfaction', 'education_credentials', 'job_experience_hours',
         )
         for field in planning_fields:
             if hasattr(character, field):

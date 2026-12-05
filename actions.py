@@ -1188,6 +1188,9 @@ class Action:
         This opt-in path does not support callbacks or effects on other targets.
         Ordinary actions retain their existing failure and recovery semantics.
         """
+        return Action.execute_atomic_actor_batch(((character, self),), graph_manager)
+
+    def _capture_atomic_actor_effects(self, character, graph_manager):
         actor = resolve_registered_actor(graph_manager, character)
         node = graph_manager.resolve_node(actor, 'character')
         graph = graph_manager.G
@@ -1216,8 +1219,24 @@ class Action:
                 if any(store.get(field, _MISSING) is not value for field, value in before.items()):
                     raise WorldIntegrityError('Cannot verify atomic actor effect restoration')
 
+        return actor, restore
+
+    @staticmethod
+    def execute_atomic_actor_batch(attempts, graph_manager):
+        """Apply declarative actor actions together, restoring the batch on failure."""
+        prepared = [(action, *Action._capture_atomic_actor_effects(action, actor, graph_manager))
+                    for actor, action in attempts]
+
+        def restore():
+            for _, _, rollback in reversed(prepared):
+                rollback()
+
         try:
-            success = Action.execute(self, character=actor, graph_manager=graph_manager)
+            for action, actor, _ in prepared:
+                if not Action.execute(action, character=actor, graph_manager=graph_manager):
+                    break
+            else:
+                return True
         except Exception as error:
             try:
                 restore()
@@ -1225,13 +1244,12 @@ class Action:
                 raise WorldIntegrityError('Atomic actor effect restoration failed',
                                           restoration_error=restore_error) from error
             raise
-        if not success:
-            try:
-                restore()
-            except Exception as error:
-                raise WorldIntegrityError('Atomic actor effect restoration failed',
-                                          restoration_error=error) from error
-        return success
+        try:
+            restore()
+        except Exception as error:
+            raise WorldIntegrityError('Atomic actor effect restoration failed',
+                                      restoration_error=error) from error
+        return False
 
     def _prepare_attribute_effects(self, actor, actor_node):
         prepared = []
