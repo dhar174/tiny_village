@@ -1188,7 +1188,8 @@ class Action:
         This opt-in path does not support callbacks or effects on other targets.
         Ordinary actions retain their existing failure and recovery semantics.
         """
-        return Action.execute_atomic_actor_batch(((character, self),), graph_manager)
+        actor, rollback = Action._capture_atomic_actor_effects(self, character, graph_manager)
+        return Action._execute_prepared_actor_batch(((self, actor, rollback),), graph_manager)
 
     def _capture_atomic_actor_effects(self, character, graph_manager):
         actor = resolve_registered_actor(graph_manager, character)
@@ -1223,10 +1224,16 @@ class Action:
 
     @staticmethod
     def execute_atomic_actor_batch(attempts, graph_manager):
-        """Apply declarative actor actions together, restoring the batch on failure."""
-        prepared = [(action, *Action._capture_atomic_actor_effects(action, actor, graph_manager))
-                    for actor, action in attempts]
+        """Apply standard declarative actor actions together, restoring on failure."""
+        prepared = []
+        for actor, action in attempts:
+            if type(action).execute_atomic_for_actor is not Action.execute_atomic_for_actor:
+                raise ValueError('Actor batch cannot bypass a custom atomic action')
+            prepared.append((action, *Action._capture_atomic_actor_effects(action, actor, graph_manager)))
+        return Action._execute_prepared_actor_batch(prepared, graph_manager)
 
+    @staticmethod
+    def _execute_prepared_actor_batch(prepared, graph_manager):
         def restore():
             for _, _, rollback in reversed(prepared):
                 rollback()
