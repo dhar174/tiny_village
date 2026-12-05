@@ -681,6 +681,15 @@ class _TypedItem(ItemObject):
             setattr(self, field, setting)
         self.type_specific_attributes = True
 
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            return self.to_dict() == other
+        return (type(self) is type(other) and super().__eq__(other)
+                and self.get_type_specific_attributes() == other.get_type_specific_attributes())
+
+    # Keep the existing hash stable when only mutable typed metadata changes.
+    __hash__ = ItemObject.__hash__
+
     def get_type_specific_attributes(self):
         return {field: getattr(self, field) for field in self._metadata_fields}
 

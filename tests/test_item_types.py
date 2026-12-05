@@ -167,3 +167,19 @@ class TestItemTypes(unittest.TestCase):
                 change(request)
             self.assertEqual(stack.get_quantity(), 2)
             self.assertEqual(len(inventory.get_resources_items()), 2)
+
+    def test_inventory_equality_detects_typed_metadata_changes(self):
+        from copy import copy
+        from tiny_items import ItemInventory, ToolItem
+
+        original = ToolItem('Wrench', '', 2, 1, 2, durability=100)
+        snapshot = copy(original)
+        before = ItemInventory(tools_items=[original])
+        after = ItemInventory(tools_items=[snapshot])
+        self.assertEqual(before, after)
+        self.assertEqual(hash(original), hash(snapshot))
+        snapshot.durability = 10
+        self.assertEqual(original.uuid, snapshot.uuid)
+        self.assertNotEqual(original, snapshot)
+        self.assertNotEqual(before, after)
+        self.assertEqual(snapshot, snapshot.to_dict())
