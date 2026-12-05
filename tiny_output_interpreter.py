@@ -13,6 +13,7 @@ from actions import (
     ShareNewsAction,
     OfferComplimentAction,
     EatAction,
+    CraftItemAction,
     GoToLocationAction,
     NoOpAction,
     BuyFoodAction,
@@ -125,7 +126,8 @@ class OutputInterpreter:
             "trade_goods": self._create_generic_action("TradeGoods", cost=0.3),
             "gather_resource": self._create_generic_action("GatherResource", cost=0.4),
             "repair_item": self._create_generic_action("RepairItem", cost=0.3),
-            "craft_item": self._create_generic_action("CraftItem", cost=0.5),
+            "craft_item": CraftItemAction,
+            "CraftItem": CraftItemAction,
             "invest_wealth": self._create_generic_action("InvestWealth", cost=0.2),
             "buy_property": self._create_generic_action("BuyProperty", cost=1.5),
             "sell_property": self._create_generic_action("SellProperty", cost=0.5),
@@ -932,9 +934,16 @@ class OutputInterpreter:
                 clean_params.pop(
                     "initiator_id", None
                 )  # Remove to avoid duplicate parameter
+                clean_params.setdefault('graph_manager', self.graph_manager)
                 return EatAction(
                     item_name=item_name, initiator_id=initiator_id, **clean_params
                 )
+
+            elif action_class == CraftItemAction:
+                recipe = clean_params.get('recipe_id', clean_params.get(
+                    'item_type', clean_params.get('item', 'wooden_tool')))
+                return CraftItemAction(recipe, initiator_id=initiator_id,
+                                       graph_manager=self.graph_manager)
 
             elif action_class == BuyFoodAction:
                 food_type = clean_params.pop(

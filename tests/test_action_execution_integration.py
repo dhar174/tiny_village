@@ -532,8 +532,11 @@ with probe['controller'](count=2) as controller:
     def test_catalog_defaults_and_overrides(self):
         self.run_world("""
 from actions import EatAction, SleepAction, VisitDoctorAction, WorkAction
+from tiny_items import FoodItem, ItemInventory
 node = graph.G.nodes[character]
 node.update(energy=0, hunger_level=10, health_status=80, wealth_money=9, job_performance=10)
+meal = FoodItem('Meal', '', 1, True, 1, 1, character.action_system, calories=20)
+node['inventory'] = character.inventory = ItemInventory(food_items=[meal])
 eat = EatAction('food', character.name, graph_manager=graph)
 work = WorkAction(initiator_id=character.uuid, graph_manager=graph)
 doctor = VisitDoctorAction(initiator_id=str(character.uuid), graph_manager=graph)
@@ -547,6 +550,7 @@ for catalog_action in (eat, work, doctor, sleep):
 assert node['energy'] == character.energy == 5 and node['health_status'] == 81
 assert eat.execute(graph_manager=graph)
 assert node['hunger_level'] == character.hunger_level == 8
+assert node['inventory'].count_food_items_total() == 0
 assert work.execute(graph_manager=graph)
 assert node['energy'] == 4 and node['job_performance'] == 11 and node['wealth_money'] == 29
 assert doctor.execute(graph_manager=graph)

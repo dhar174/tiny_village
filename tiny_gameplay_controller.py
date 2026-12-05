@@ -20,7 +20,8 @@ from action_outcomes import (
     ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
     action_label, actor_identity, observation_status, observe_actor_fields, optional_label, pair_observations,
 )
-from actions import Action, apply_attribute_change, invoke_action, resolve_registered_actor, _ATTRIBUTE_ALIASES
+from actions import (Action, EatAction, apply_attribute_change, food_stock_key, invoke_action,
+                     owned_food_balances, resolve_registered_actor, _ATTRIBUTE_ALIASES)
 from runtime_recovery import (
     RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
 )
@@ -4082,6 +4083,7 @@ class GameplayController:
                 expected = planner._apply_action_effects(action, state, character)
                 _, effects = planner._model_action(action, character, character)
                 attributes = {effect.attribute for effect in effects}
+                food_stock = food_stock_key(action.food_id) if type(action) is EatAction else None
                 def verify():
                     current_actor = strategy.resolve_actor(character)
                     actual = planner._planning_snapshot(strategy._get_current_state_for_character(current_actor))
@@ -4095,6 +4097,14 @@ class GameplayController:
                         return VerificationMismatch(f'{source}: expected {prediction!r}, observed {value!r}')
 
                     for key in sorted(attributes):
+                        if key == food_stock:
+                            if values.get('inventory') is not current_actor.inventory:
+                                return VerificationMismatch('Graph and Character inventory bindings differ')
+                            mismatch = compare(owned_food_balances(current_actor.inventory).get(key, 0),
+                                               key, 'owned food stock')
+                            if mismatch is not None:
+                                return mismatch
+                            continue
                         mismatch = compare(actual.get(key), key, f'graph snapshot {key}')
                         if mismatch is None:
                             mismatch = compare(getattr(current_actor, key), key, f'object {key}')

@@ -26,7 +26,8 @@ from tiny_utility_functions import (
     normalize_job_name,
     Goal,
 )  # evaluate_utility seems to be for plans
-from actions import Action, State, Condition, _resolve_action_entity, resolve_registered_actor
+from actions import (Action, EatAction as OwnedEatAction, State, Condition, owned_eat_actions,
+                     _resolve_action_entity, resolve_registered_actor)
 import logging
 import time
 import random
@@ -105,16 +106,12 @@ class PlanProposal:
     reason: str = ''
 
 
-class EatAction(Action):
+class EatAction(OwnedEatAction):
+    """Compatibility constructor for callers of the old strategy helper."""
+
     def __init__(self, name="Eat", cost=0.1, effects=None, item_name="food", graph_manager=None):
-        super().__init__(
-            name=f"{name} {item_name}",
-            preconditions={},
-            effects=effects if effects else [],
-            cost=cost,
-            graph_manager=graph_manager,
-        )
-        self.item_name = item_name
+        super().__init__(item_name, name=f'{name} {item_name}', cost=cost,
+                         graph_manager=graph_manager)
 
 
 class SleepAction(Action):
@@ -1010,24 +1007,8 @@ class StrategyManager:
         )
         potential_actions.append(exercise_action)
 
-        # Eat Actions (from inventory) - simplified for now
-        if hasattr(character, "inventory") and hasattr(character.inventory, "get_food_items"):
-            food_items = character.inventory.get_food_items()
-            if food_items:
-                # Consider eating the first available food item for simplicity
-                for food_item in food_items[:2]:  # Limit to checking first 2 food items
-                    hunger_reduction_effect = -(
-                        getattr(food_item, "calories", 20) * 0.1
-                    )  # calories × 0.1 hunger points (native 0-100 hunger, #740)
-                    eat_effects = [
-                        {"targets": ["initiator"], "attribute": "hunger", "change_value": hunger_reduction_effect}
-                    ]
-                    potential_actions.append(
-                        EatAction(
-                            item_name=food_item.name, effects=eat_effects, cost=0.05,
-                            graph_manager=self.graph_manager,
-                        )
-                    )
+        inventory = self.get_character_planning_state(character).get('inventory')
+        potential_actions.extend(owned_eat_actions(inventory, self.graph_manager)[:2])
 
         # Sleep Action
         if char_location_name == "Home":
@@ -1618,8 +1599,9 @@ class StrategyManager:
         actor, _ = _resolve_action_entity(self.graph_manager, character, 'character')
         candidates = self._build_daily_action_candidates(actor)
         if self.graph_manager is not None:
-            candidates.extend(self._convert_actions_to_objects(
-                self.graph_manager.get_possible_actions(actor)))
+            candidates.extend(action for action in self._convert_actions_to_objects(
+                self.graph_manager.get_possible_actions(actor))
+                if not isinstance(action, OwnedEatAction))
         candidates.extend(extra_actions)
         result, seen = [], set()
         for action in candidates:
