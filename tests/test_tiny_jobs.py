@@ -240,6 +240,9 @@ assert JobManager().get_character_job(character) is node['job'] is character.job
 assert character.job.get_job_name() == 'Farmer'
 assert all(node[field] == before[field] for field in ('wealth_money', 'energy', 'job_experience_hours', 'work_goods'))
 assert not manager.progress_career(character)['promoted']
+assert not manager.perform_job(character)['success'], 'Promotion does not open another slot'
+controller._stage_action_sequence(character, (Action('Wait', [], [], graph_manager=graph),))
+controller.update_game_state(8)
 shift = manager.perform_job(character)
 assert shift['income'] == 173.08 and node['job_experience_hours'] == {'Gardener': 2080, 'Farmer': 8}
 ''')
@@ -375,8 +378,13 @@ with patch.object(graph, 'update_node_attribute', side_effect=interrupted):
 assert not outcome['success'], outcome
 assert 'wealth_money' in attempts and 'work_goods' in attempts, attempts
 assert node == before_node and vars(character) == before_character
+assert not any(stack.name == 'Farm Produce' for stack in character.inventory.food_items)
+assert node['last_work_slot'] == -1
 assert manager.perform_job(character)['success']
 assert node['work_shifts_completed'] == 1 and node['work_goods'] == {'food': 6}
+assert not manager.perform_job(character)['success']
+controller._stage_action_sequence(character, (Action('Wait', [], [], graph_manager=graph),))
+controller.update_game_state(8)
 assert manager.perform_job(character)['success']
 assert node['work_shifts_completed'] == 2 and node['work_goods'] == {'food': 12}
 ''')

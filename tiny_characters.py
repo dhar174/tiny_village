@@ -24,6 +24,7 @@ from actions import (
     Condition,
     Skill,
     JobSkill,
+    LegacyEconomicAction,
     ActionSkill,
     State,
 )
@@ -2121,6 +2122,7 @@ class Character:
         self._updating = False  # Flag to prevent recursion
         self._initialized = False  # Flag to prevent recursion
         self.work_action_count = 0 # Added to track work actions
+        self.last_work_slot = -1
 
 
         ActionSystem = importlib.import_module("actions").ActionSystem
@@ -2151,7 +2153,7 @@ class Character:
                 cost=1,
                 graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Trade",
                 self.action_system.instantiate_conditions(preconditions_dict["Trade"]),
                 effects=effect_dict["Trade"],
@@ -2202,21 +2204,21 @@ class Character:
                 cost=2,
                 graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Gather",
                 self.action_system.instantiate_conditions(preconditions_dict["Gather"]),
                 effects=effect_dict["Gather"],
                 cost=1,
                 graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Build",
                 self.action_system.instantiate_conditions(preconditions_dict["Build"]),
                 effects=effect_dict["Build"],
                 cost=2,
                 graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Give Item",
                 self.action_system.instantiate_conditions(
                     preconditions_dict["Give Item"]
@@ -2225,7 +2227,7 @@ class Character:
                 cost=1,
                 graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Receive Item",
                 self.action_system.instantiate_conditions(
                     preconditions_dict["Receive Item"]
@@ -2791,6 +2793,8 @@ class Character:
         return self.uuid == other.uuid
 
     def get_possible_interactions(self):
+        if getattr(self.graph_manager, 'economic_simulation', None) is not None:
+            return [action for action in self.possible_interactions if not isinstance(action, LegacyEconomicAction)]
         return self.possible_interactions
 
     def play_animation(self, animation):

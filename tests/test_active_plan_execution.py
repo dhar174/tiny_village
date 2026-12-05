@@ -33,6 +33,7 @@ assert character.energy == graph.G.nodes[character]['energy'] == 20
         self.run_world('''
 set_value('job', 'Baker')
 set_value('wealth_money', 5)
+set_value('energy', 10)
 from tiny_gameplay_controller import _ticks_ms
 quest = {'name':'Baker practice', 'type':'skill', 'progress':0, 'target':100,
          'assigned_time':_ticks_ms()}
@@ -46,7 +47,7 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     controller.update_game_state(.5)
     first = controller.get_plan_execution_state(character)
     assert first['cursor'] == 1 and first['phase'] == 'RUNNING', first
-    assert character.energy == graph.G.nodes[character]['energy'] == 35
+    assert character.energy == graph.G.nodes[character]['energy'] == 25
     assert character.wealth_money == 5
     assert quest['progress'] == 0
     controller.update_game_state(1)
@@ -54,7 +55,7 @@ with patch.object(strategy, 'plan_for_goal', wraps=strategy.plan_for_goal) as pl
     assert final['phase'] == 'COMPLETE' and final['cursor'] == 2, final
     assert final['goal'] is not None and planning.call_count == 1
 assert character.energy == graph.G.nodes[character]['energy'] == 5
-assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 25
+assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 178.08
 assert request.goal.check_completion()
 assert quest['progress'] == 5
 controller.update_game_state(.25)
@@ -141,9 +142,9 @@ for value in (-1, float('nan'), float('inf')):
     def test_priority_preempts_and_resumes_with_fresh_plan(self):
         self.run_world('''
 from tiny_strategy_manager import PlanRequest
-set_value('job', 'Baker'); set_value('wealth_money', 5)
+set_value('job', 'Baker'); set_value('wealth_money', 5); set_value('energy', 10)
 ordinary = PlanRequest(character.uuid, full_goal('wealth_money', 25), priority=(1,0), source='ordinary')
-urgent = PlanRequest(character.uuid, full_goal('energy', 50), priority=(9,0), source='urgent')
+urgent = PlanRequest(character.uuid, full_goal('energy', 40), priority=(9,0), source='urgent')
 controller.queue_plan_request(ordinary)
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',80),priority=(1,0),source='equal'))
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',95),priority=(0,0),source='lower'))
@@ -153,20 +154,20 @@ with (
                  wraps=controller._run_selected_action) as attempts,
 ):
     controller.update_game_state(1)
-    assert character.energy == 35
+    assert character.energy == 25
     assert controller.get_plan_execution_state(character)['source'] == 'ordinary'
     controller.queue_plan_request(urgent)
     controller.update_game_state(.5)
-    assert character.energy == 35
+    assert character.energy == 25
     controller.update_game_state(.5)
-    assert character.energy == 50
+    assert character.energy == 40
     assert controller.get_plan_execution_state(character)['source'] == 'urgent'
     controller.update_game_state(1)
     status = controller.get_plan_execution_state(character)
     assert status['source'] == 'ordinary' and status['phase'] == 'COMPLETE', status
     assert planning.call_count == 3
     assert status['pending'] == ('equal', 'lower')
-assert character.wealth_money == 25
+assert character.wealth_money == 178.08
 first, _, resumed = [call.kwargs.get('context') for call in attempts.call_args_list]
 assert first is not None and resumed is not None
 assert first.request_id == resumed.request_id == ordinary.request_id
@@ -177,7 +178,7 @@ assert (first.revision, first.cursor, resumed.revision, resumed.cursor) == (1, 0
     def test_failed_generated_action_gets_real_multistep_replacement(self):
         self.run_world('''
 from tiny_strategy_manager import PlanRequest
-set_value('job', 'Baker'); set_value('wealth_money', 5)
+set_value('job', 'Baker'); set_value('wealth_money', 5); set_value('energy', 10)
 controller.queue_plan_request(PlanRequest(character.uuid, full_goal('wealth_money',25)))
 invoke = controller._invoke_action_execute
 attempts = []
@@ -191,7 +192,7 @@ with patch.object(controller, '_invoke_action_execute', side_effect=fail_rest):
     for _ in range(3): controller.update_game_state(1)
 assert attempts == ['Rest', 'Exercise', 'Work as Baker'], attempts
 assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
-assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 25
+assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 178.08
 assert controller.game_statistics['actions_failed'] == 1
 ''')
 
@@ -339,11 +340,11 @@ assert rows[1]['success'] and rows[1]['attempt_id'] != partial_row['attempt_id']
     def test_graph_change_invalidates_tail_before_execution(self):
         self.run_world('''
 from tiny_strategy_manager import PlanRequest
-set_value('job','Baker'); set_value('wealth_money',5)
+set_value('job','Baker'); set_value('wealth_money',5); set_value('energy',10)
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('wealth_money',25)))
 controller.update_game_state(1)
 graph.G.nodes[character]['energy'] = 0
-assert character.energy == 35
+assert character.energy == 25
 before = controller.game_statistics['actions_executed']
 controller.update_game_state(1)
 assert controller.game_statistics['actions_executed'] == before
@@ -353,7 +354,7 @@ assert character.energy == graph.G.nodes[character]['energy'] == 15
 for _ in range(3):
     if controller.get_plan_execution_state(character)['phase'] == 'COMPLETE': break
     controller.update_game_state(1)
-assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 25
+assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 178.08
 assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
 ''')
 
@@ -737,18 +738,18 @@ assert 'Second' not in [item['action_name'] for item in controller.action_resolv
     def test_recovery_delay_survives_preemption(self):
         self.run_world('''
 from tiny_strategy_manager import PlanRequest
-set_value('job','Baker'); set_value('wealth_money',5)
+set_value('job','Baker'); set_value('wealth_money',5); set_value('energy',10)
 controller.queue_plan_request(PlanRequest(character.uuid,full_goal('wealth_money',25)))
 with patch.object(controller,'_invoke_action_execute',return_value=False):
     controller.update_game_state(1)
 assert controller.get_plan_execution_state(character)['phase']=='RECOVERING'
-controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',35),priority=(9,0),source='urgent'))
+controller.queue_plan_request(PlanRequest(character.uuid,full_goal('energy',25),priority=(9,0),source='urgent'))
 controller.update_game_state(1)
-assert character.energy == 35
+assert character.energy == 25
 controller.update_game_state(1)
 assert character.wealth_money == 5, 'recovery replacement executed during installation'
 controller.update_game_state(1)
-assert character.wealth_money == 25
+assert character.wealth_money == 178.08
 ''')
 
 

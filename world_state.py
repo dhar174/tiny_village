@@ -98,6 +98,8 @@ class WorldState:
                 attrs[field] = getattr(character, field)
         if 'current_satisfaction' in attrs:
             attrs['satisfaction'] = attrs['current_satisfaction']
+        if character not in self.graph:
+            attrs['last_work_slot'] = getattr(character, 'last_work_slot', -1)
         attrs.update(additional_attrs)
         self.add_node(character, "character", **attrs)
     

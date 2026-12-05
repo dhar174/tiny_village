@@ -1,6 +1,7 @@
 ## Tasks Index
 
 ## In Progress
+- [TASK040](TASK040-economic-integration-198.md) P6-04 economic integration (#198) — one graph-backed work, trade, and consumption path. #750/#751 and final integration remain separate (Updated: 2026-12-05 America/New_York).
 - [TASK039](TASK039-job-qualifications-199.md) Job qualifications and promotions (#199, #203) — implemented on `phase6/199-job-qualifications`; limits and verification commands recorded. #198 remains separate (Updated: 2026-12-05 America/New_York).
 - [TASK038](TASK038-playable-pixel-village-835.md) Minimum playable pixel-art pass (#835) — PR #836 includes review corrections for topmost selection, the Farm path and Events layout. Keep #748 separate (Updated: 2026-12-04 America/New_York).
 - [TASK037](TASK037-h5-recovery-feedback-748.md) H5 recovery feedback (#748) — stock HUD fix and independent review verified locally. Candidate integration and Charles's H5 decision remain outstanding (Updated: 2026-12-04 America/New_York).

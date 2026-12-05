@@ -1,0 +1,224 @@
+"""P6-04 transactions through real actors and the controller executor."""
+from tests import test_active_plan_execution
+from tests.test_graph_initialization import FreshPythonTestCase
+
+
+class TestEconomicIntegration(FreshPythonTestCase):
+    run_world = test_active_plan_execution.TestActivePlanExecution.run_world
+
+    def test_scheduled_shift_credits_inventory_and_never_replays(self):
+        self.run_world('''
+from actions import WorkAction
+from tiny_items import ItemInventory
+from tiny_jobs import JobManager
+from tiny_economic_simulation import EconomicSimulation
+from runtime_recovery import WorldIntegrityError
+from unittest import TestCase
+jobs = JobManager()
+jobs.assign_character_to_job(character, 'Farmer')
+node = graph.G.nodes[character]
+inventory = ItemInventory()
+set_value('inventory', inventory); set_value('energy', 80)
+set_value('hunger_level', 20); set_value('wealth_money', 10)
+
+def balance():
+    assert node['inventory'] is character.inventory is inventory
+    assert node['wealth_money'] == character.wealth_money
+    return (node['wealth_money'], node['energy'], node['hunger_level'],
+            inventory.count_food_items_total(), node.get('work_shifts_completed', 0),
+            node.get('work_wages_credited', 0), node.get('work_goods', {}))
+
+assert balance() == (10, 80, 20, 0, 0, 0, {})
+with TestCase().assertRaises(WorldIntegrityError):
+    EconomicSimulation(graph).work(character)
+assert balance() == (10, 80, 20, 0, 0, 0, {})
+work = WorkAction('Farmer', graph_manager=graph)
+controller._stage_action_sequence(character, (work,))
+controller.update_game_state(1)
+first = balance()
+assert first == (183.08, 60, 40, 6, 1, 173.08, {'food': 6}), first
+credits = controller.game_statistics['actions_executed']
+assert not jobs.perform_job(character)['success']
+assert not controller._execute_single_action(character, work)
+for _ in range(5):
+    controller.update_game_state(0)
+assert balance() == first and controller.game_statistics['actions_executed'] == credits
+controller._stage_action_sequence(character, (work,))
+controller.update_game_state(8)
+assert balance() == first, 'Delayed delivery of the completed occurrence must not pay again'
+assert not controller.economic_simulation.work(character, occurrence=work.occurrence)['success']
+controller._stage_action_sequence(character, (WorkAction('Farmer', graph_manager=graph),))
+controller.update_game_state(1)
+second = balance()
+assert second == (356.16, 40, 60, 12, 2, 346.16, {'food': 12}), second
+print({'work_before': (10, 80, 20, 0), 'after': first, 'replayed': first, 'later': second})
+''')
+
+    def test_trade_conserves_and_rolls_back_both_parties(self):
+        self.run_world('''
+from actions import TradeAction
+from tiny_items import FoodItem, ItemInventory
+buyer = Character('Buyer', 30, job='Unemployed', graph_manager=graph,
+                  gametime_manager=controller.gametime_manager, memory_mode='basic',
+                  personality_traits=character.personality_traits.to_dict())
+controller.characters[buyer.uuid] = buyer
+food = FoodItem('Produce', '', 3, True, 1, 3, character.action_system, calories=100)
+source = ItemInventory(food_items=[food]); destination = ItemInventory()
+set_value('inventory', source); set_value('wealth_money', 10)
+apply_attribute_change(buyer, graph, 'inventory', lambda _: destination)
+apply_attribute_change(buyer, graph, 'wealth_money', lambda _: 20)
+def state():
+    a,b = (graph.G.nodes[who] for who in (character,buyer))
+    assert a['inventory'] is character.inventory is source
+    assert b['inventory'] is buyer.inventory is destination
+    assert a['wealth_money'] == character.wealth_money and b['wealth_money'] == buyer.wealth_money
+    return (a['wealth_money'], b['wealth_money'], source.count_food_items_total(),
+            destination.count_food_items_total(), a.get('work_shifts_completed', 0),
+            b.get('work_shifts_completed', 0))
+def trade(quantity, price):
+    return controller._execute_single_action(buyer, TradeAction(character.uuid, food.uuid,
+                                             quantity=quantity, unit_price=price, graph_manager=graph))
+before = state()
+assert not trade(4, 1) and state() == before
+assert not trade(2, 20) and state() == before
+assert not trade(True, 1) and state() == before
+assert not trade(1, float('nan')) and not trade(1, -1) and state() == before
+shared = FoodItem('Produce', '', 3, True, 1, 1, character.action_system, calories=100)
+source.set_food_items([food, shared]); destination.set_food_items([shared])
+aliased = state()
+assert not trade(1, 3) and state() == aliased, 'An unselected shared stack is still unsafe'
+source.set_food_items([food]); destination.set_food_items([])
+huge = FoodItem('Produce', '', 3, True, 1, float(2**54), buyer.action_system, calories=100)
+destination.set_food_items([huge])
+inexact = state()
+assert not trade(1, 3) and state() == inexact, 'The receiving quantity must really increase by one'
+destination.set_food_items([])
+update = graph.update_node_attribute
+def fail_late(actor, attribute, value):
+    update(actor, attribute, value)
+    if actor is buyer and attribute == 'wealth_money':
+        assert graph.G.nodes[character]['wealth_money'] == 16 and food.quantity == 1
+        raise RuntimeError('final payment write failed')
+with patch.object(graph, 'update_node_attribute', side_effect=fail_late):
+    assert not trade(2, 3)
+assert state() == before and food.quantity == 3 and source.food_items[0] is food
+assert trade(2, 3)
+after = state()
+assert after == (16,14,1,2,0,0), after
+assert destination.food_items[0].uuid != food.uuid
+received = destination.food_items[0]
+eat = received.get_possible_interactions()[0]
+assert eat.food_id == received.uuid
+assert controller.game_statistics['actions_executed'] == 1
+print({'trade_before': before, 'refused_and_rollback': before, 'trade_after': after})
+apply_attribute_change(buyer, graph, 'hunger_level', lambda _: 30)
+assert controller._execute_single_action(buyer, eat)
+assert destination.count_food_items_total() == 1 and buyer.hunger_level == 20
+''')
+
+    def test_work_event_notification_and_farm_pool_do_not_duplicate_production(self):
+        self.run_world('''
+from datetime import datetime
+from actions import WorkAction
+from tiny_event_handler import Event
+from tiny_items import ItemInventory
+from tiny_jobs import JobManager
+jobs = JobManager()
+jobs.assign_character_to_job(character, 'Farmer')
+set_value('inventory', ItemInventory()); set_value('wealth_money', 10)
+set_value('energy', 80); set_value('hunger_level', 20)
+farm = controller.building_manager
+farm.register_building('farm-1', 'farm')
+assert controller._execute_single_action(character, WorkAction(graph_manager=graph))
+node = graph.G.nodes[character]
+due = datetime(2026, 1, 1, 12)
+notice = Event('Work Complete', due, 'work', 7, 5, participants=[character])
+controller.event_handler.add_event(notice)
+with patch.object(controller.event_handler, '_now', return_value=due):
+    controller.update_game_state(25)
+    controller.update_game_state(0)
+assert notice.trigger_count == 1
+assert node['work_shifts_completed'] == 1 and node['wealth_money'] == 183.08
+assert not farm.process_production('farm-1', 'farm', controller.economic_simulation.elapsed)
+assert farm.get_building_resources('farm-1')['food'] == 100
+assert controller.economic_simulation.item_availability() == {'Farm Produce': 6}
+''')
+
+    def test_updates_inside_meal_cadence_do_not_spend_food_again(self):
+        self.run_world('''
+from tiny_items import FoodItem, ItemInventory
+stack = FoodItem('Farm Produce', '', 3, True, 1, 3, character.action_system, calories=100)
+set_value('inventory', ItemInventory(food_items=[stack]))
+set_value('hunger_level', 95); set_value('energy', 50)
+node = graph.G.nodes[character]
+controller._stage_action_sequence(character, (Action('Wait', [], [], graph_manager=graph),))
+controller.update_game_state(0)
+first = (stack.quantity, node['hunger_level'], node['energy'], node.get('meals_consumed', 0))
+assert first == (2, 85, 51, 1), first
+for dt in (0, .25, .25, 0):
+    controller.update_game_state(dt)
+assert (stack.quantity, node['hunger_level'], node['energy'], node['meals_consumed']) == first
+controller.update_game_state(.5)
+second = (stack.quantity, node['hunger_level'], node['energy'], node['meals_consumed'])
+assert second == (1, 75, 52, 2), second
+print({'meal_before': (3,95,50,0), 'meal_first': first, 'same_slot': first, 'meal_next': second})
+''')
+
+    def test_legacy_building_and_character_economic_shortcuts_are_not_live(self):
+        self.run_world('''
+from tiny_building_manager import BuildingManager
+from tiny_items import ItemInventory
+set_value('inventory', ItemInventory()); set_value('wealth_money', 10)
+set_value('energy', 80); set_value('hunger_level', 80)
+node = graph.G.nodes[character]
+market = controller.building_manager
+standalone = BuildingManager()
+assert not market.get_available_services('market', character)
+assert not market.get_building_info('market', 'market')['available_services']
+for manager in (market, standalone):
+    for place, service in (('market', 'sell_goods'), ('tavern', 'buy_meal'), ('farm', 'buy_food')):
+        assert not manager.provide_service(place, place, service, character)[0]
+    assert not manager.service_history and not manager.building_resources
+disabled = {'Gather', 'Trade', 'Build', 'Give Item', 'Receive Item'}
+assert not (disabled & {action.name for action in character.get_possible_interactions()})
+for action in character.character_actions:
+    if action.name in disabled:
+        assert not controller._execute_single_action(character, action), action.name
+        assert not action.execute_atomic_for_actor(character, graph), action.name
+assert node['wealth_money'] == 10 and node['energy'] == 80 and node['hunger_level'] == 80
+assert node['inventory'].get_all_items() == [] and not node.get('meals_consumed')
+''')
+
+    def test_stock_restore_integrity_fault_halts_the_tick(self):
+        self.run_world('''
+from actions import TradeAction
+from tiny_items import FoodItem, ItemInventory
+buyer = Character('Buyer', 30, job='Unemployed', graph_manager=graph,
+                  gametime_manager=controller.gametime_manager, memory_mode='basic',
+                  personality_traits=character.personality_traits.to_dict())
+controller.characters[buyer.uuid] = buyer
+class DamagedStock(FoodItem):
+    def __setattr__(self, name, value):
+        if name == 'quantity' and getattr(self, 'failed_restore', False):
+            raise RuntimeError('inventory write no longer works')
+        super().__setattr__(name, value)
+stock = DamagedStock('Produce', '', 3, True, 1, 2, character.action_system, calories=100)
+set_value('inventory', ItemInventory(food_items=[stock]))
+set_value('wealth_money', 10); set_value('hunger_level', 95)
+apply_attribute_change(buyer, graph, 'inventory', lambda _: ItemInventory())
+apply_attribute_change(buyer, graph, 'wealth_money', lambda _: 20)
+controller._stage_action_sequence(character, (Action('Wait', [], [], graph_manager=graph),))
+controller._stage_action_sequence(buyer, (TradeAction(character.uuid, stock.uuid, graph_manager=graph),))
+update = graph.update_node_attribute
+def inject(actor, field, value):
+    update(actor, field, value)
+    if actor is buyer and field == 'wealth_money':
+        stock.failed_restore = True
+        raise RuntimeError('last payment write failed')
+with patch.object(graph, 'update_node_attribute', side_effect=inject):
+    controller.update_game_state(1)
+assert controller._runtime_halted()
+assert stock.quantity == 1 and graph.G.nodes[character].get('meals_consumed', 0) == 0
+assert graph.G.nodes[buyer]['wealth_money'] == 20
+print({'fault': controller._recovery.fatal['reason'], 'later_meal_writes': 0})
+''')

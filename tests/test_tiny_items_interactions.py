@@ -50,6 +50,9 @@ assert not EatAction('bReAd', graph_manager=graph).execute(character, graph)
 assert inventory.count_food_items_total() == 2 and node['hunger_level'] == 14
 assert EatAction('food', graph_manager=graph).execute(character, graph)
 assert inventory.count_food_items_total() == 1 and node['hunger_level'] == 12
+assert not EatAction('bread', graph_manager=graph).execute(character, graph)
+controller._stage_action_sequence(character, (Action('Wait', [], [], graph_manager=graph),))
+controller.update_game_state(1)
 assert EatAction('bread', graph_manager=graph).execute(character, graph)
 assert not EatAction('food', graph_manager=graph).execute(character, graph)
 assert inventory.count_food_items_total() == 0 and node['hunger_level'] == 7
