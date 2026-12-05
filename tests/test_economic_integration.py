@@ -184,6 +184,7 @@ assert not (disabled & {action.name for action in character.get_possible_interac
 for action in character.character_actions:
     if action.name in disabled:
         assert not controller._execute_single_action(character, action), action.name
+        assert not action.execute_atomic_for_actor(character, graph), action.name
 assert node['wealth_money'] == 10 and node['energy'] == 80 and node['hunger_level'] == 80
 assert node['inventory'].get_all_items() == [] and not node.get('meals_consumed')
 ''')

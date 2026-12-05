@@ -172,10 +172,19 @@ assert graph.G.nodes[other]['energy'] == other.energy == 17
 assert graph.G.nodes[other]['wealth_money'] == other.wealth_money == 23
 """)
 
-    def test_building_fees_effects_and_failures_use_authoritative_fields(self):
-        self.run_world("""
+    def test_standalone_building_fees_effects_and_failures_use_authoritative_fields(self):
+        self.run_python("""
 from unittest.mock import patch
 from tiny_building_manager import BuildingManager, BuildingService
+from tiny_characters import Character
+from tiny_graph_manager import GraphManager
+from tiny_time_manager import GameCalendar, GameTimeManager
+graph = GraphManager()
+character = Character('ClinicVisitor', 30, graph_manager=graph, memory_mode='basic',
+    gametime_manager=GameTimeManager(GameCalendar()),
+    personality_traits=dict.fromkeys(
+        ('openness', 'conscientiousness', 'extraversion', 'agreeableness', 'neuroticism'), 5))
+assert getattr(graph, 'economic_simulation', None) is None
 manager = BuildingManager()
 service = BuildingService('Recovery', cost=5,
     effects=[{'attribute': 'energy', 'change_value': 10},
