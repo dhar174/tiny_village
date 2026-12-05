@@ -271,6 +271,29 @@ assert selected.quantity == 0 and first.quantity == 2 and inventory.resources_it
 assert inventory.count_tools_items_total() == 1
 ''')
 
+    def test_live_craft_requires_valid_parameters_and_preserves_exact_binding(self):
+        self.world('''
+from tiny_output_interpreter import OutputInterpreter
+first = ResourceItem('Wood', '', 1, 1, 3, action_system=system, resource_type='wood')
+selected = ResourceItem('Oak', '', 1, 1, 1, action_system=system, resource_type='wood')
+inventory = own(resources_items=[first, selected])
+interpreter = OutputInterpreter(graph_manager=graph)
+choices = selected.get_possible_interactions()
+def execute(response):
+    action, = interpreter.interpret_response(response, character, choices)
+    return invoke_action(action, character, graph)
+for bad in ('{"action":"craft_item","parameters":"gold"}',
+            '{"action":"CraftItem","parameters":null',
+            {'parsed': {'action': 'Craft Wooden Tool', 'parameters': []}},
+            '{"action":"craft_item"}', 'incomplete craft_item request'):
+    execute(bad)
+    assert first.quantity == 3 and selected.quantity == 1 and not inventory.tools_items, bad
+assert execute('{"action":"Craft Wooden Tool","parameters":{"recipe_id":"wooden_tool"}}')
+assert selected.quantity == 0 and first.quantity == 2
+assert execute('{"action":"craft_item","parameters":{}}')
+assert first.quantity == 0 and inventory.count_tools_items_total() == 2
+''')
+
     def test_planner_does_not_allow_other_actions_to_write_projected_food(self):
         self.world('''
 from actions import food_stock_key

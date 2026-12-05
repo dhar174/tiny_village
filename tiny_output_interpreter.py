@@ -28,6 +28,7 @@ from actions import (
 )
 
 logger = logging.getLogger(__name__)
+_CRAFT_REQUEST_NAMES = {'craftitem', 'craft_item', 'craft wooden tool'}
 
 
 # Custom Exceptions
@@ -446,7 +447,9 @@ class OutputInterpreter:
                     return [self.interpret({**parsed_response, 'action': 'Eat'}, actor_id)]
                 if (any(isinstance(action, CraftItemAction) for action in item_matches)
                         and {'recipe_id', 'item_type', 'item'}.intersection(params)):
-                    return [self.interpret({**parsed_response, 'action': 'CraftItem'}, actor_id)]
+                    if len(item_matches) == 1:
+                        return [self.interpret({**parsed_response, 'action': 'CraftItem'},
+                                               actor_id, craft_resource_id=item_matches[0].resource_id)]
                 if len(item_matches) == 1:
                     return item_matches
                 return [NoOpAction(initiator_id=actor_id, reason='ambiguous_item_action')]
@@ -463,12 +466,27 @@ class OutputInterpreter:
             logger.error(f"Error interpreting response for {character.name}: {e}")
         return [other_actions[0] if other_actions else NoOpAction(initiator_id=actor_id)]
 
+    @staticmethod
+    def _invalid_craft_parameters(payload):
+        name = payload.get('action')
+        return (isinstance(name, str) and name.strip().casefold() in _CRAFT_REQUEST_NAMES
+                and not isinstance(payload.get('parameters'), dict))
+
+    def _recover_parameters(self, parsed):
+        # Keep malformed craft selectors for validation, without silently
+        # converting them into an explicit request for the default recipe.
+        if not self._invalid_craft_parameters(parsed) and not isinstance(parsed.get('parameters'), dict):
+            parsed['parameters'] = {}
+        return parsed
+
     def _validate_structured_output(
         self, parsed: Union[Dict[str, Any], StructuredLLMOutput], raw: Optional[str] = None
     ) -> dict:
         """
         Validate/normalize parsed payloads against the structured schema.
         """
+        if isinstance(parsed, dict) and self._invalid_craft_parameters(parsed):
+            return {'action': 'NoOp', 'parameters': {'reason': 'invalid_craft_parameters'}}
         try:
             payload = parsed if isinstance(parsed, StructuredLLMOutput) else parsed.copy()
             if raw:
@@ -541,11 +559,7 @@ class OutputInterpreter:
             raise InvalidLLMResponseFormatError("Recovered JSON is not an object")
         if "action" not in parsed:
             raise InvalidLLMResponseFormatError("Recovered JSON missing 'action'")
-        if "parameters" not in parsed or not isinstance(parsed["parameters"], dict):
-            parsed["parameters"] = (
-                parsed.get("parameters") if isinstance(parsed.get("parameters"), dict) else {}
-            )
-        return parsed
+        return self._recover_parameters(parsed)
 
     def _match_with_potential_actions(
         self, parsed_response: dict, potential_actions: list
@@ -675,6 +689,8 @@ class OutputInterpreter:
         # If no specific pattern matches, try to extract any recognizable action words
         # But be more careful about conflicts
         for action_name in sorted(self.action_class_map.keys(), key=len, reverse=True):
+            if self.action_class_map[action_name] is CraftItemAction:
+                continue
             if len(action_name) > 2 and action_name.lower() in response_lower:
                 # Make sure it's a word boundary match to avoid partial matches
                 word_pattern = r"\b" + re.escape(action_name.lower()) + r"\b"
@@ -699,12 +715,7 @@ class OutputInterpreter:
                     and "action" in parsed
                     and isinstance(parsed["action"], str)
                 ):
-                    # Ensure parameters dict exists
-                    if "parameters" not in parsed:
-                        parsed["parameters"] = {}
-                    elif not isinstance(parsed["parameters"], dict):
-                        parsed["parameters"] = {}
-                    return parsed
+                    return self._recover_parameters(parsed)
             except json.JSONDecodeError:
                 continue
 
@@ -715,6 +726,8 @@ class OutputInterpreter:
         # Try to find any action keywords
         response_lower = response_str.lower()
         for action_name in self.action_class_map.keys():
+            if self.action_class_map[action_name] is CraftItemAction:
+                continue
             if action_name.lower() in response_lower:
                 return {"action": action_name, "parameters": {}}
 
@@ -908,7 +921,7 @@ class OutputInterpreter:
 
         return validated_params
 
-    def interpret(self, parsed_response: dict, initiator_id_context=None):
+    def interpret(self, parsed_response: dict, initiator_id_context=None, *, craft_resource_id=None):
         """
         Interprets the parsed dictionary and instantiates the corresponding Action subclass.
         'initiator_id_context' provides the character ID if not in LLM params.
@@ -954,7 +967,7 @@ class OutputInterpreter:
             elif action_class == CraftItemAction:
                 recipe = clean_params.get('recipe_id', clean_params.get(
                     'item_type', clean_params.get('item', 'wooden_tool')))
-                return CraftItemAction(recipe, initiator_id=initiator_id,
+                return CraftItemAction(recipe, resource_id=craft_resource_id, initiator_id=initiator_id,
                                        graph_manager=self.graph_manager)
 
             elif action_class == BuyFoodAction:
