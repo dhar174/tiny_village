@@ -1,3 +1,4 @@
+from copy import deepcopy
 from enum import unique
 import importlib
 import logging
@@ -148,12 +149,11 @@ class ItemObject:
         item_type="misc",
         item_subtype=None,
         status="new",
-        possible_interactions: List[Action] = [],
+        possible_interactions: List[Action] = None,
         action_system: ActionSystem = None,
         coordinates_location=(0, 0),
     ):
         ActionSystem = importlib.import_module("actions").ActionSystem
-        Action = importlib.import_module("actions").Action
         self.name = name
         self.description = description
         self.value = value
@@ -165,7 +165,7 @@ class ItemObject:
         self.action_system = action_system if action_system is not None else ActionSystem()
         self.location = Location(name, 0, 0, 0, 0, self.action_system)
         self.coordinates_location = coordinates_location
-        self.possible_interactions = possible_interactions
+        self.possible_interactions = list(possible_interactions or ())
         self.usability = True
         self.ownership_history = ["unowned"]
         self.status = status
@@ -386,13 +386,15 @@ class FoodItem(ItemObject):
     ):
         ActionSystem = importlib.import_module("actions").ActionSystem
         Action = importlib.import_module("actions").Action
-        effect = effect_dict["Eat"]
+        if action_system is None:
+            action_system = ActionSystem()
+        effect = deepcopy(effect_dict["Eat"])
         effect[0]["change_value"] = calories
         possible_interactions = [
             Action(
                 "Eat Food",
                 action_system.instantiate_conditions(preconditions_dict["Eat"]),
-                effects=effect_dict["Eat"],
+                effects=effect,
                 cost=1,
                 graph_manager=(
                     getattr(action_system, "graph_manager", None)
@@ -666,500 +668,340 @@ class Door(ItemObject):
         }
 
 
+class _TypedItem(ItemObject):
+    """Specialized item data. Executable use interactions are defined separately."""
+
+    def __init__(self, name, description, value, weight, quantity, *,
+                 item_type, subtype, action_system, coordinates_location, **metadata):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type=item_type, item_subtype=subtype,
+                         action_system=action_system, coordinates_location=coordinates_location)
+        self._metadata_fields = tuple(metadata)
+        for field, setting in metadata.items():
+            setattr(self, field, setting)
+        self.type_specific_attributes = True
+
+    def get_type_specific_attributes(self):
+        return {field: getattr(self, field) for field in self._metadata_fields}
+
+    def to_dict(self):
+        return {**super().to_dict(), "item_type": self.item_type,
+                "item_subtype": self.item_subtype, **self.get_type_specific_attributes()}
+
+
+class ClothingItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 clothing_type="general", insulation=0, durability=100,
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="clothing", subtype=clothing_type, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         clothing_type=clothing_type, insulation=insulation, durability=durability)
+
+
+class ToolItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 tool_type="general", durability=100, efficiency=1.0,
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="tools", subtype=tool_type, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         tool_type=tool_type, durability=durability, efficiency=efficiency)
+
+
+class ResourceItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 resource_type="material", renewable=False, quality=1,
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="resources", subtype=resource_type, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         resource_type=resource_type, renewable=renewable, quality=quality)
+
+
+class MedicineItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 potency=0, cure_type="general",
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="medicine", subtype=cure_type, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         potency=potency, cure_type=cure_type)
+
+
+class WeaponItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 damage=0, weapon_type="general", durability=100,
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="weapons", subtype=weapon_type, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         damage=damage, weapon_type=weapon_type, durability=durability)
+
+
+class QuestItem(_TypedItem):
+    def __init__(self, name, description, value, weight, quantity, action_system=None,
+                 quest_name=None, objective=None, key_item=False,
+                 coordinates_location=(0, 0)):
+        super().__init__(name, description, value, weight, quantity,
+                         item_type="quest", subtype=quest_name or name, action_system=action_system,
+                         coordinates_location=coordinates_location,
+                         quest_name=quest_name, objective=objective, key_item=key_item)
+
+
 class ItemInventory:
+    _CATEGORY_FIELDS = {
+        "food": "food_items",
+        "clothing": "clothing_items",
+        "tools": "tools_items",
+        "weapons": "weapons_items",
+        "medicine": "medicine_items",
+        "misc": "misc_items",
+        "resources": "resources_items",
+        "quest": "quest_items",
+    }
+    ITEM_TYPE_ALIASES = {
+        "clothes": "clothing", "armor": "clothing", "tool": "tools",
+        "weapon": "weapons", "medical": "medicine", "resource": "resources",
+        "material": "resources", "materials": "resources", "quest_item": "quest",
+        "quest_items": "quest", "miscellaneous": "misc", "door": "misc",
+    }
+
     def __init__(
         self,
-        food_items: List[FoodItem] = [],
-        clothing_items: List[ItemObject] = [],
-        tools_items: List[ItemObject] = [],
-        weapons_items: List[ItemObject] = [],
-        medicine_items: List[ItemObject] = [],
-        misc_items: List[ItemObject] = [],
+        food_items: List[FoodItem] = None,
+        clothing_items: List[ItemObject] = None,
+        tools_items: List[ItemObject] = None,
+        weapons_items: List[ItemObject] = None,
+        medicine_items: List[ItemObject] = None,
+        misc_items: List[ItemObject] = None,
+        resources_items: List[ItemObject] = None,
+        quest_items: List[ItemObject] = None,
     ):
-        self.all_items = []
-        self.food_items = []
-        self.clothing_items = []
-        self.tools_items = []
-        self.weapons_items = []
-        self.medicine_items = []
-        self.misc_items = []
-        if food_items is not None:
-            self.food_items = self.set_food_items(food_items)
-        if clothing_items is not None:
-            self.clothing_items = self.set_clothing_items(clothing_items)
-        if tools_items is not None:
-            self.tools_items = self.set_tools_items(tools_items)
-        if weapons_items is not None:
-            self.weapons_items = self.set_weapons_items(weapons_items)
-        if medicine_items is not None:
-            self.medicine_items = self.set_medicine_items(medicine_items)
-        if misc_items is not None:
-            self.misc_items = self.set_misc_items(misc_items)
-        # make one list of all items
-        if self.all_items == [] and (
-            self.food_items
-            or self.clothing_items
-            or self.tools_items
-            or self.weapons_items
-            or self.medicine_items
-            or self.misc_items
-        ):
-            self.all_items = (
-                self.food_items
-                + self.clothing_items
-                + self.tools_items
-                + self.weapons_items
-                + self.medicine_items
-                + self.misc_items
-            )
-
+        self.food_items = list(food_items or ())
+        self.clothing_items = list(clothing_items or ())
+        self.tools_items = list(tools_items or ())
+        self.weapons_items = list(weapons_items or ())
+        self.medicine_items = list(medicine_items or ())
+        self.misc_items = list(misc_items or ())
+        self.resources_items = list(resources_items or ())
+        self.quest_items = list(quest_items or ())
         self.ops = {
-            "gt": operator.gt,
-            "lt": operator.lt,
-            "eq": operator.eq,
-            "ge": operator.ge,
-            "le": operator.le,
-            "ne": operator.ne,
+            "gt": operator.gt, "lt": operator.lt, "eq": operator.eq,
+            "ge": operator.ge, "le": operator.le, "ne": operator.ne,
         }
-        self.symb_map = {
-            ">": "gt",
-            "<": "lt",
-            "==": "eq",
-            ">=": "ge",
-            "<=": "le",
-            "!=": "ne",
-        }
+        self.symb_map = {">": "gt", "<": "lt", "==": "eq", ">=": "ge", "<=": "le", "!=": "ne"}
 
-    def report_inventory(self):
-        report = {}
-        self.get_all_items()
-        for item in self.all_items:
-            report[item] = item.get_quantity()
-        return report
+    @classmethod
+    def _category(cls, item_type):
+        if not isinstance(item_type, str):
+            return None
+        key = item_type.strip().casefold()
+        return cls.ITEM_TYPE_ALIASES.get(key, key if key in cls._CATEGORY_FIELDS else None)
 
-    def __repr__(self):
-        return f"ItemInventory({self.food_items}, {self.clothing_items}, {self.tools_items}, {self.weapons_items}, {self.medicine_items}, {self.misc_items})"
+    def _collections_for_query(self, item_type):
+        requested = item_type if isinstance(item_type, (list, tuple, set)) else (item_type,)
+        categories = dict.fromkeys(self._category(item) for item in requested)
+        if not categories or None in categories:
+            return None
+        return [getattr(self, self._CATEGORY_FIELDS[key]) for key in categories]
 
-    def __str__(self):
-        return f"ItemInventory with food items {self.food_items}, clothing items {self.clothing_items}, tools items {self.tools_items}, weapons items {self.weapons_items}, medicine items {self.medicine_items}, misc items {self.misc_items}."
-
-    def __eq__(self, other):
-        if not isinstance(other, ItemInventory):
-            return False
-        return (
-            self.food_items == other.food_items
-            and self.clothing_items == other.clothing_items
-            and self.tools_items == other.tools_items
-            and self.weapons_items == other.weapons_items
-            and self.medicine_items == other.medicine_items
-            and self.misc_items == other.misc_items
-        )
+    @property
+    def all_items(self):
+        """Flatten the authoritative category lists without storing a second index."""
+        return [item for field in self._CATEGORY_FIELDS.values() for item in getattr(self, field)]
 
     def get_all_items(self):
-        self.all_items = (
-            self.food_items
-            + self.clothing_items
-            + self.tools_items
-            + self.weapons_items
-            + self.medicine_items
-            + self.misc_items
-        )
         return self.all_items
 
+    def report_inventory(self):
+        return {item: item.get_quantity() for item in self.all_items}
+
+    def __repr__(self):
+        return f"ItemInventory({self.to_dict()!r})"
+
+    def __str__(self):
+        return f"ItemInventory with {self.to_dict()}."
+
+    def __eq__(self, other):
+        return isinstance(other, ItemInventory) and self.to_dict() == other.to_dict()
+
     def __hash__(self):
-        def make_hashable(obj):
-            if isinstance(obj, dict):
-                return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
-            elif isinstance(obj, list):
-                return tuple(make_hashable(e) for e in obj)
-            elif isinstance(obj, set):
-                return frozenset(make_hashable(e) for e in obj)
-            elif isinstance(obj, tuple):
-                return tuple(make_hashable(e) for e in obj)
-            elif type(obj).__name__ == "Character":
-                Character = importlib.import_module("tiny_characters").Character
+        return hash(tuple(tuple(items) for items in self.to_dict().values()))
 
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-            elif type(obj).__name__ == "Location":
-                Location = importlib.import_module("tiny_locations").Location
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-
-            return obj
-
-        return hash(
-            tuple(
-                [
-                    make_hashable(self.food_items),
-                    make_hashable(self.clothing_items),
-                    make_hashable(self.tools_items),
-                    make_hashable(self.weapons_items),
-                    make_hashable(self.medicine_items),
-                    make_hashable(self.misc_items),
-                ]
-            )
-        )
+    @staticmethod
+    def _checked_quantity(amount):
+        if (isinstance(amount, bool) or not isinstance(amount, (int, float))
+                or not 0 <= amount < float('inf')):
+            raise ValueError('Inventory quantity must be finite and non-negative')
+        return amount
 
     def add_item(self, item: ItemObject):
-        item_lists = {
-            "food": self.food_items,
-            "clothing": self.clothing_items,
-            "tools": self.tools_items,
-            "weapons": self.weapons_items,
-            "medicine": self.medicine_items,
-            "misc": self.misc_items,
-        }
-
-        for existing_item in item_lists[item.item_type]:
-            if existing_item.get_name() == item.get_name():
-                existing_item.quantity += item.quantity
+        amount = self._checked_quantity(item.get_quantity())
+        if not amount:
+            return item
+        collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
+        for stack in collection:
+            if stack.get_name() == item.get_name():
+                stack.set_quantity(self._checked_quantity(stack.get_quantity() + amount))
                 break
         else:
-            item_lists[item.item_type].append(item)
-
-        for existing_item in self.all_items:
-            if existing_item.get_name() == item.get_name():
-                existing_item.quantity += item.quantity
-                break
-        else:
-            self.all_items.append(item)
-
+            collection.append(item)
         return item
 
     def remove_item(self, item: ItemObject):
-        item_lists = {
-            "food": self.food_items,
-            "clothing": self.clothing_items,
-            "tools": self.tools_items,
-            "weapons": self.weapons_items,
-            "medicine": self.medicine_items,
-            "misc": self.misc_items,
-        }
-
-        for existing_item in item_lists[item.item_type]:
-            if existing_item.get_name() == item.get_name():
-                existing_item.quantity -= item.quantity
-                if existing_item.quantity <= 0:
-                    item_lists[item.item_type].remove(existing_item)
+        amount = self._checked_quantity(item.get_quantity())
+        if not amount:
+            return item
+        collection = getattr(self, self._CATEGORY_FIELDS[self._category(item.item_type) or "misc"])
+        for index, stack in enumerate(collection):
+            if stack.get_name() == item.get_name():
+                remaining = max(0, stack.get_quantity() - amount)
+                stack.set_quantity(remaining)
+                if not remaining:
+                    del collection[index]
                 break
-
-        for existing_item in self.all_items:
-            if existing_item.get_name() == item.get_name():
-                existing_item.quantity -= item.quantity
-                if existing_item.quantity <= 0:
-                    self.all_items.remove(existing_item)
-                break
-
         return item
 
     def get_food_items(self):
         return self.food_items
 
     def set_food_items(self, food_items: List[FoodItem]):
-        self.food_items = food_items
-        self.all_items += food_items
+        self.food_items = list(food_items)
         return self.food_items
 
     def count_food_items_total(self):
-        total = 0
-        for item in self.food_items:
-            total += item.get_quantity()
-        return total
-
-    def count_food_items_by_name(self, name):
-        total = 0
-        for item in self.food_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        return total
-
-    def count_food_calories_total(self):
-        total = 0
-        for item in self.food_items:
-            total += item.get_calories() * item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.food_items)
 
     def get_clothing_items(self):
         return self.clothing_items
 
-    def count_clothing_items_total(self):
-        total = 0
-        for item in self.clothing_items:
-            total += item.get_quantity()
-        return total
-
     def set_clothing_items(self, clothing_items: List[ItemObject]):
-        self.clothing_items = clothing_items
-        self.all_items += clothing_items
+        self.clothing_items = list(clothing_items)
         return self.clothing_items
+
+    def count_clothing_items_total(self):
+        return sum(item.get_quantity() for item in self.clothing_items)
 
     def get_tools_items(self):
         return self.tools_items
 
     def set_tools_items(self, tools_items: List[ItemObject]):
-        self.tools_items = tools_items
-        self.all_items += tools_items
+        self.tools_items = list(tools_items)
         return self.tools_items
 
     def count_tools_items_total(self):
-        total = 0
-        for item in self.tools_items:
-            total += item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.tools_items)
 
     def get_weapons_items(self):
         return self.weapons_items
 
-    def count_weapons_items_total(self):
-        total = 0
-        for item in self.weapons_items:
-            total += item.get_quantity()
-        return total
-
     def set_weapons_items(self, weapons_items: List[ItemObject]):
-        self.weapons_items = weapons_items
-        self.all_items += weapons_items
+        self.weapons_items = list(weapons_items)
         return self.weapons_items
+
+    def count_weapons_items_total(self):
+        return sum(item.get_quantity() for item in self.weapons_items)
 
     def get_medicine_items(self):
         return self.medicine_items
 
     def set_medicine_items(self, medicine_items: List[ItemObject]):
-        self.medicine_items = medicine_items
-        self.all_items += medicine_items
+        self.medicine_items = list(medicine_items)
         return self.medicine_items
 
     def count_medicine_items_total(self):
-        total = 0
-        for item in self.medicine_items:
-            total += item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.medicine_items)
 
     def get_misc_items(self):
         return self.misc_items
 
     def set_misc_items(self, misc_items: List[ItemObject]):
-        self.misc_items = misc_items
-        self.all_items += misc_items
+        self.misc_items = list(misc_items)
         return self.misc_items
 
     def count_misc_items_total(self):
-        total = 0
-        for item in self.misc_items:
-            total += item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.misc_items)
+
+    def get_resources_items(self):
+        return self.resources_items
+
+    def set_resources_items(self, resources_items: List[ItemObject]):
+        self.resources_items = list(resources_items)
+        return self.resources_items
+
+    def count_resources_items_total(self):
+        return sum(item.get_quantity() for item in self.resources_items)
+
+    def get_quest_items(self):
+        return self.quest_items
+
+    def set_quest_items(self, quest_items: List[ItemObject]):
+        self.quest_items = list(quest_items)
+        return self.quest_items
+
+    def count_quest_items_total(self):
+        return sum(item.get_quantity() for item in self.quest_items)
+
+    def count_food_items_by_name(self, name):
+        return sum(item.get_quantity() for item in self.food_items if item.get_name() == name)
+
+    def count_food_calories_total(self):
+        return sum(item.get_calories() * item.get_quantity() for item in self.food_items)
 
     def get_total_value(self):
-        total = 0
-        if self.food_items:
-            for item in self.food_items:
-                total += item.get_value() * item.get_quantity()
-        if self.clothing_items:
-            for item in self.clothing_items:
-                total += item.get_value() * item.get_quantity()
-        if self.tools_items:
-            for item in self.tools_items:
-                total += item.get_value() * item.get_quantity()
-        if self.weapons_items:
-            for item in self.weapons_items:
-                total += item.get_value() * item.get_quantity()
-        if self.medicine_items:
-            for item in self.medicine_items:
-                total += item.get_value() * item.get_quantity()
-        if self.misc_items:
-            for item in self.misc_items:
-                total += item.get_value() * item.get_quantity()
-        return total
+        return sum(item.get_value() * item.get_quantity() for item in self.all_items)
 
     def get_total_weight(self):
-        total = 0
-        for item in self.food_items:
-            total += item.get_weight() * item.get_quantity()
-        for item in self.clothing_items:
-            total += item.get_weight() * item.get_quantity()
-        for item in self.tools_items:
-            total += item.get_weight() * item.get_quantity()
-        for item in self.weapons_items:
-            total += item.get_weight() * item.get_quantity()
-        for item in self.medicine_items:
-            total += item.get_weight() * item.get_quantity()
-        for item in self.misc_items:
-            total += item.get_weight() * item.get_quantity()
-        return total
+        return sum(item.get_weight() * item.get_quantity() for item in self.all_items)
 
     def get_total_quantity(self):
-        total = 0
-
-        if self.food_items:
-            for item in self.food_items:
-                total += item.get_quantity()
-        if self.clothing_items:
-            for item in self.clothing_items:
-                total += item.get_quantity()
-        if self.tools_items:
-            for item in self.tools_items:
-                total += item.get_quantity()
-        if self.weapons_items:
-            for item in self.weapons_items:
-                total += item.get_quantity()
-        if self.medicine_items:
-            for item in self.medicine_items:
-                total += item.get_quantity()
-        if self.misc_items:
-            for item in self.misc_items:
-                total += item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.all_items)
 
     def count_total_items(self):
-        total = 0
-        if self.food_items:
-            for item in self.food_items:
-                total += item.get_quantity()
-        if self.clothing_items:
-            for item in self.clothing_items:
-                total += item.get_quantity()
-        if self.tools_items:
-            for item in self.tools_items:
-                total += item.get_quantity()
-        if self.weapons_items:
-            for item in self.weapons_items:
-                total += item.get_quantity()
-        if self.medicine_items:
-            for item in self.medicine_items:
-                total += item.get_quantity()
-        if self.misc_items:
-            for item in self.misc_items:
-                total += item.get_quantity()
-        return total
+        return self.get_total_quantity()
 
     def count_total_items_by_type(self, item_type):
-        total = 0
-        if item_type == "food":
-            for item in self.food_items:
-                total += item.get_quantity()
-        elif item_type == "clothing":
-            for item in self.clothing_items:
-                total += item.get_quantity()
-        elif item_type == "tools":
-            for item in self.tools_items:
-                total += item.get_quantity()
-        elif item_type == "weapons":
-            for item in self.weapons_items:
-                total += item.get_quantity()
-        elif item_type == "medicine":
-            for item in self.medicine_items:
-                total += item.get_quantity()
-        elif item_type == "misc":
-            for item in self.misc_items:
-                total += item.get_quantity()
-        return total
+        groups = self._collections_for_query(item_type)
+        return sum(item.get_quantity() for group in groups or () for item in group)
 
     def count_total_items_by_name(self, name):
-        total = 0
-        for item in self.food_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        for item in self.clothing_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        for item in self.tools_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        for item in self.weapons_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        for item in self.medicine_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        for item in self.misc_items:
-            if item.get_name() == name:
-                total += item.get_quantity()
-        return total
+        return sum(item.get_quantity() for item in self.all_items if item.get_name() == name)
 
     def check_has_item(self, item, amount=1, oper="ge"):
-        return bool(True if self.ops[oper](item.get_quantity(), amount) else False)
+        return self.ops[oper](item.get_quantity(), amount)
 
     def check_has_item_by_name(self, name, amount=1, oper="ge"):
-        for item in self.all_items:
-            if item.get_name() == name:
-                return True if self.ops[oper](item.get_quantity(), amount) else False
-        return False
+        matches = [item.get_quantity() for item in self.all_items if item.get_name() == name]
+        return bool(matches) and self.ops[self.symb_map.get(oper, oper)](sum(matches), amount)
 
     def check_has_item_by_type(self, item_type, amount=1, oper="ge"):
-        if oper not in self.ops:
-            oper = self.symb_map[oper]
-
-        if item_type == "food":
-            return bool(
-                True
-                if self.ops[oper](self.count_food_items_total(), amount)
-                else False
-            )
-        elif item_type == "clothing":
-            return bool(
-                True
-                if self.ops[oper](self.count_clothing_items_total(), amount)
-                else False
-            )
-        elif item_type == "tools":
-            return bool(
-                True
-                if self.ops[oper](self.count_tools_items_total(), amount)
-                else False
-            )
-        elif item_type == "weapons":
-            return bool(
-                True
-                if self.ops[oper](self.count_weapons_items_total(), amount)
-                else False
-            )
-        elif item_type == "medicine":
-            return bool(
-                True
-                if self.ops[oper](self.count_medicine_items_total(), amount)
-                else False
-            )
-        elif item_type == "misc":
-            return bool(
-                True
-                if self.ops[oper](self.count_misc_items_total(), amount)
-                else False
-            )
-        else:
-            return False
+        op = self.ops[self.symb_map.get(oper, oper)]
+        groups = self._collections_for_query(item_type)
+        return groups is not None and op(
+            sum(item.get_quantity() for group in groups for item in group), amount)
 
     def check_has_item_by_attribute_value(self, attribute, value, oper="ge", item_type=None):
         """Match public item data on any owned, positive-quantity item."""
         if not isinstance(attribute, str):
-            raise TypeError('Item attribute must be a string')
-        if not attribute or attribute.startswith('_') or '.' in attribute:
-            raise ValueError('Expected a public item data attribute')
+            raise TypeError("Item attribute must be a string")
+        if not attribute or attribute.startswith("_") or "." in attribute:
+            raise ValueError("Expected a public item data attribute")
         op = self.ops[self.symb_map.get(oper, oper)]
-        categories = ('food', 'clothing', 'tools', 'weapons', 'medicine', 'misc')
-        if item_type is not None and item_type not in categories:
-            return False
-        items = self.get_all_items() if item_type is None else getattr(self, item_type + '_items')
+        if item_type is None:
+            items = self.all_items
+        else:
+            items = (item for group in self._collections_for_query(item_type) or () for item in group)
         for item in items:
             data = vars(item)
             if item.get_quantity() <= 0 or attribute not in data:
                 continue
             current = data[attribute]
             if callable(current):
-                raise ValueError('Callable item attributes are not queryable')
+                raise ValueError("Callable item attributes are not queryable")
             if op(current, value):
                 return True
         return False
 
     def to_dict(self):
-        return {
-            "food": self.food_items,
-            "clothing": self.clothing_items,
-            "tools": self.tools_items,
-            "weapons": self.weapons_items,
-            "medicine": self.medicine_items,
-            "misc": self.misc_items,
-        }
+        return {category: getattr(self, field) for category, field in self._CATEGORY_FIELDS.items()}
