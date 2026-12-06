@@ -239,20 +239,20 @@ assert node['hunger_level'] == 6
     def test_live_interpreter_never_substitutes_a_different_item_action(self):
         self.world('''
 import json
-from actions import CraftItemAction
+from actions import CraftItemAction, EatAction, NoOpAction
 from tiny_output_interpreter import OutputInterpreter
 bread = food()
 pear = FoodItem('Pear', '', 1, True, 1, 1, system, calories=80)
 wood = ResourceItem('Wood', '', 1, 1, 2, action_system=system, resource_type='wood')
 inventory = own(food_items=[bread, pear], resources_items=[wood])
 interpreter = OutputInterpreter(graph_manager=graph)
-choices = [bread.get_possible_interactions()[0], pear.get_possible_interactions()[0],
-           CraftItemAction(graph_manager=graph)]
+choices = [*graph.economic_simulation.decision_view(character).offers, CraftItemAction(graph_manager=graph)]
+pear_choice, = [action for action in choices if isinstance(action, EatAction) and action.food_id == pear.uuid]
 def choose(action, **parameters):
     planned, = interpreter.interpret_response(json.dumps({'action': action, 'parameters': parameters}),
                                               character, choices)
-    return invoke_action(planned, character, graph)
-assert choose('Eat', item_name='Pear')
+    return False if isinstance(planned, NoOpAction) else invoke_action(planned, character, graph)
+assert choose('Eat', choice_id=pear_choice.choice_id)
 assert inventory.food_items == [bread] and node['hunger_level'] == 6
 assert not choose('Eat', item_name='missing')
 assert not choose('CraftItem', recipe_id='unrecognized')

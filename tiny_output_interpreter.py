@@ -30,6 +30,8 @@ from actions import (
     economic_action_kind,
 )
 
+from runtime_recovery import WorldIntegrityError
+
 logger = logging.getLogger(__name__)
 _CRAFT_REQUEST_NAMES = {'craftitem', 'craft_item', 'craft wooden tool'}
 
@@ -476,6 +478,8 @@ class OutputInterpreter:
             if interpreted_action:
                 return [interpreted_action]
 
+        except WorldIntegrityError:
+            raise
         except Exception as e:
             logger.error(f"Error interpreting response for {character.name}: {e}")
         return [other_actions[0] if other_actions else NoOpAction(initiator_id=actor_id)]

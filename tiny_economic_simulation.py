@@ -156,7 +156,10 @@ class EconomicSimulation:
         source._distinct_stack_ids(source_items)
         destination._distinct_stack_ids(destination_items)
         source_ids = {item.uuid for item in source_items}
-        if any(item.uuid in source_ids for item in destination_items):
+        destination_ids = {item.uuid for item in destination_items}
+        if (len(source_ids) != len(source_items) or len(destination_ids) != len(destination_items)
+                or source_ids & self._other_stock_ids(seller)
+                or destination_ids & self._other_stock_ids(buyer)):
             return None
         items = source.get_food_items() if food_only else source_items
         item_class = FoodItem if food_only else ItemObject
@@ -300,7 +303,7 @@ class EconomicSimulation:
             offers.setdefault(key, action)
 
         work = WorkAction.for_actor(actor, graph)
-        if work is not None and work.preconditions_met(State(state)):
+        if work is not None and self.jobs.can_settle_shift(actor, job=work.job_type, occurrence=work.occurrence):
             offer(work, 'work', work.name, work.occurrence, work.job_type)
         if isinstance(inventory, ItemInventory):
             placement = self._ground_placement(state)

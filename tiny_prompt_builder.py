@@ -2696,7 +2696,7 @@ class PromptBuilder:
             time, weather,
             memory_query=f"daily routine for {self.character.name}" if include_memories else None
         )
-        inventory = context['character']['inventory']
+        inventory = context['character'].get('inventory', {})
         # Determine which actions to use for this prompt.
         # If the caller supplied an explicit list, honor it; otherwise, fall back
         # to the default prioritized actions for this character.
@@ -2758,9 +2758,11 @@ class PromptBuilder:
                 prompt += f"\n{examples_text}"
         
         prompt += f"<|user|>"
-        current = context['character']['current_state']
-        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(current['health_status'])}, and {descriptors.get_feeling_hunger(current['hunger_level'])}. "
-        money = current['wealth_money']
+        current = context['character'].get('current_state', {})
+        health = current.get('health_status', self.character.health_status)
+        hunger = current.get('hunger_level', self.character.hunger_level)
+        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(health)}, and {descriptors.get_feeling_hunger(hunger)}. "
+        money = current.get('wealth_money', self.character.wealth_money)
         prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. {descriptors.get_motivation()} {getattr(self.character, 'long_term_goal', 'personal growth')}. {descriptors.get_routine_question_framing()}"
         prompt += self._inventory_prompt(inventory)
         
@@ -2915,7 +2917,7 @@ class PromptBuilder:
         prompt += f"Social Wellbeing {self._graph_value('social_wellbeing', self.character.social_wellbeing)}/100. "
 
         # Financial and life context
-        money = char_info['current_state']['wealth_money']
+        money = char_info.get('current_state', {}).get('wealth_money', self.character.wealth_money)
         prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. "
 
         # Long-term aspiration context
@@ -2959,10 +2961,11 @@ class PromptBuilder:
         prompt += f"\n{descriptors.get_routine_question_framing()}"
 
         # Enhanced action choices with better formatting
-        prompt += self._inventory_prompt(char_info['inventory'])
+        inventory = char_info.get('inventory', {})
+        prompt += self._inventory_prompt(inventory)
         prompt += f"\nAvailable actions:\n"
         for action_choice in action_choices:
-            if 'choices' in char_info['inventory'] and economic_action_kind(action_choice) is not None:
+            if 'choices' in inventory and economic_action_kind(action_choice) is not None:
                 continue
             prompt += f"{action_choice}\n"
 

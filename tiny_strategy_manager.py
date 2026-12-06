@@ -38,6 +38,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from uuid import UUID, uuid4
 from actions import _canonical_attribute
+from runtime_recovery import WorldIntegrityError
 
 # AI providers are imported only when an enabled decision requests them.
 PromptBuilder = TinyBrainIO = OutputInterpreter = None
@@ -1213,12 +1214,16 @@ class StrategyManager:
                     )
                     return potential_actions[:1]  # Fallback to top utility action
 
+            except WorldIntegrityError:
+                raise
             except Exception as interpretation_error:
                 logger.error(
                     f"Error interpreting LLM response for {character_name}: {interpretation_error}"
                 )
                 return potential_actions[:1]  # Fallback to top utility action
 
+        except WorldIntegrityError:
+            raise
         except Exception as e:
             character_name = getattr(character, 'name', 'Character') if hasattr(character, 'name') else 'Character'
             logger.error(f"Error in LLM decision-making for {character_name}: {e}")
