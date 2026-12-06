@@ -286,10 +286,11 @@ assert stock.quantity == 3 and graph.objects == {} and node['hunger_level'] == 6
 
     def test_duplicate_or_shared_stack_is_not_an_owned_drop_choice(self):
         self.run_world('''
-from actions import DropItemAction
+from actions import DropItemAction, EatAction, TradeAction
 from copy import copy
 from tiny_items import FoodItem, ItemInventory
 from tiny_locations import Location
+from tiny_prompt_builder import ContextManager
 graph.add_location_node(Location('Square', 0, 0, 5, 5, character.action_system))
 stock = FoodItem('Apple', '', 3, True, 1, 3, character.action_system, calories=100)
 same_id = copy(stock)
@@ -297,15 +298,74 @@ inventory = ItemInventory(food_items=[stock, same_id])
 set_value('inventory', inventory)
 graph.G.nodes[character]['coordinates_location'] = (1, 1)
 assert not any(isinstance(action, DropItemAction) for action in strategy.get_daily_actions(character))
+assert ContextManager(character).gather_character_context()['inventory']['owned_food_units'] == 0
 inventory.set_food_items([stock])
 assert any(isinstance(action, DropItemAction) for action in strategy.get_daily_actions(character))
 other = Character('Other owner', 30, graph_manager=graph, memory_mode='basic',
                   gametime_manager=controller.gametime_manager,
                   personality_traits=character.personality_traits.to_dict())
-apply_attribute_change(other, graph, 'inventory', lambda _: ItemInventory(food_items=[stock]))
-assert not any(isinstance(action, DropItemAction) for action in strategy.get_daily_actions(character))
+pear = FoodItem('Pear', '', 2, True, 1, 2, other.action_system, calories=100)
+apply_attribute_change(other, graph, 'inventory', lambda _: ItemInventory(food_items=[stock, pear]))
+for actor, food_units, stacks in ((character, 0, []), (other, 2, [str(pear.uuid)])):
+    context = ContextManager(actor).gather_character_context()['inventory']
+    assert context['owned_food_units'] == food_units and context['total_units'] == food_units
+    assert context['counts_by_type'] == ({'food': 2} if stacks else {})
+    assert [row['stack_id'] for row in context['items']] == stacks
+    assert not context['choices']
+    assert not any(isinstance(action, (DropItemAction, EatAction, TradeAction))
+                   for action in strategy.get_daily_actions(actor))
+assert controller.economic_simulation.item_availability() == {'Pear': 2}
 assert not controller._execute_single_action(character, DropItemAction(stock.uuid, graph_manager=graph))
 assert stock.quantity == 3 and not graph.objects
+''')
+
+    def test_ground_stock_cannot_be_offered_traded_or_eaten_from_an_aliased_bag(self):
+        self.run_world('''
+from actions import EatAction, TradeAction
+from tiny_items import FoodItem, ItemInventory
+from tiny_locations import Location
+from tiny_prompt_builder import ContextManager
+buyer = Character('Buyer', 30, graph_manager=graph, memory_mode='basic',
+                  gametime_manager=controller.gametime_manager,
+                  personality_traits=character.personality_traits.to_dict())
+controller.characters[buyer.uuid] = buyer
+room = Location('Ground test square', 150, 150, 5, 5, character.action_system)
+graph.add_location_node(room)
+stock = FoodItem('Apple', '', 3, True, 1, 3, character.action_system, calories=100)
+bag = ItemInventory(food_items=[stock])
+set_value('inventory', bag); set_value('wealth_money', 7)
+set_value('hunger_level', 90); set_value('energy', 65)
+apply_attribute_change(buyer, graph, 'inventory', lambda _: ItemInventory())
+apply_attribute_change(buyer, graph, 'wealth_money', lambda _: 20)
+graph.add_object_node(stock, registry_key=stock.uuid)
+graph.add_location_item_edge(room, stock, 1, 1)
+assert not graph.G[room][stock]['location_item']['item_at_location']
+
+# Mere world registration and an inactive relationship do not imply ground placement.
+trade, = [a for a in strategy.get_daily_actions(buyer) if isinstance(a, TradeAction)]
+eat, = [a for a in strategy.get_daily_actions(character) if isinstance(a, EatAction)]
+stock.coordinates_location = (151, 151)
+graph.add_location_item_edge(room, stock, 1, 1)
+edge = graph.G[room][stock]['location_item']
+assert edge['item_at_location']
+assert not any(isinstance(a, TradeAction) for a in strategy.get_daily_actions(buyer))
+assert not any(isinstance(a, EatAction) for a in strategy.get_daily_actions(character))
+assert controller.economic_simulation.due_meal(character) is None
+assert ContextManager(character).gather_character_context()['inventory']['owned_food_units'] == 0
+assert controller.economic_simulation.item_availability() == {}
+
+# Both already-advertised choices and direct execution must recheck live ownership.
+assert not controller._execute_single_action(buyer, trade)
+assert not controller._execute_single_action(character, eat)
+assert not controller._execute_single_action(buyer, TradeAction(character.uuid, stock.uuid, graph_manager=graph))
+assert not controller._execute_single_action(character, EatAction.for_item(stock, graph_manager=graph))
+node = graph.G.nodes[character]
+assert graph.get_item(stock.uuid) is stock and graph.G[room][stock]['location_item'] is edge
+assert stock.quantity == 3 and bag.get_food_items() == [stock] and not buyer.inventory.get_all_items()
+assert node['wealth_money'] == character.wealth_money == 7
+assert graph.G.nodes[buyer]['wealth_money'] == buyer.wealth_money == 20
+assert node['hunger_level'] == character.hunger_level == 90
+assert node['energy'] == character.energy == 65 and node.get('meals_consumed', 0) == 0
 ''')
 
     def test_work_offer_requires_settleable_authoritative_state(self):

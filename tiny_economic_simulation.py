@@ -121,8 +121,12 @@ class EconomicSimulation:
             _, state = self._actor_state(actor)
             inventory = state.get('inventory')
             if isinstance(inventory, ItemInventory):
-                for item in inventory.get_all_items():
-                    if item.usability:
+                items = inventory.get_all_items()
+                shared, disputed = self._inventory_disputes(actor, inventory, items)
+                if shared:
+                    continue
+                for item in items:
+                    if item.usability and item.uuid not in disputed:
                         name = item.get_name()
                         totals[name] = totals.get(name, 0) + item.get_quantity()
         return totals
@@ -216,19 +220,35 @@ class EconomicSimulation:
         actor, state = self._actor_state(identifier)
         if not isinstance(inventory, ItemInventory) or state.get('inventory') is not inventory:
             return False
-        items = inventory.get_all_items()
-        ids = {item.uuid for item in items}
-        if len(ids) != len(items):
-            return False
-        for other in self.graph_manager.characters.values():
+        shared, disputed = self._inventory_disputes(actor, inventory, inventory.get_all_items())
+        return not shared and not disputed
+
+    def _inventory_disputes(self, actor, inventory, items):
+        """Find shared bags and stack IDs that cannot be reported or spent as owned stock."""
+        graph = self.graph_manager
+        ids, disputed = set(), set()
+        for item in items:
+            if item.uuid in ids:
+                disputed.add(item.uuid)
+            ids.add(item.uuid)
+        for other in graph.characters.values():
             if other is actor:
                 continue
             _, other_state = self._actor_state(other)
             theirs = other_state.get('inventory')
-            if (theirs is inventory or isinstance(theirs, ItemInventory)
-                    and any(item.uuid in ids for item in theirs.get_all_items())):
-                return False
-        return True
+            if theirs is inventory:
+                return True, ids
+            if ids and isinstance(theirs, ItemInventory):
+                disputed.update(item.uuid for item in theirs.get_all_items() if item.uuid in ids)
+        # Mere object registration is not placement. The live location edge is.
+        undisputed = ids - disputed
+        if undisputed:
+            for _, node, edge in graph.G.edges(data=True):
+                if edge.get('type') == 'location_item' and edge.get('item_at_location'):
+                    item_id = getattr(graph.get_node_entity(node), 'uuid', None)
+                    if item_id in undisputed:
+                        disputed.add(item_id)
+        return False, disputed
 
     def drop_item(self, identifier, item_id, quantity, *, placement=None):
         """Move exact owned units into the authoritative graph or restore both sides."""
@@ -302,14 +322,15 @@ class EconomicSimulation:
         if isinstance(inventory, ItemInventory):
             placement = self._ground_placement(state)
             items = inventory.get_all_items()
-            unique = self.inventory_is_exclusive(actor, inventory)
-            listed = set()
+            shared, disputed = self._inventory_disputes(actor, inventory, items)
+            unique = not shared and not disputed
             for item in sorted(items, key=lambda stack: (stack.get_name(), str(stack.uuid))):
+                if item.uuid in disputed:
+                    continue
                 try:
                     quantity = ItemInventory._checked_quantity(item.get_quantity())
-                    if not quantity or item.uuid in listed:
+                    if not quantity:
                         continue
-                    listed.add(item.uuid)
                     category = ItemInventory._category(item.item_type) or 'misc'
                     rows.append({'stack_id': str(item.uuid), 'name': item.name,
                                  'category': category, 'quantity': quantity})
