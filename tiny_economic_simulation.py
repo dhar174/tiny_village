@@ -1,11 +1,12 @@
 """Connect the live clock and actors to existing inventory and shift transactions."""
 from copy import copy
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from math import floor, isfinite
 from uuid import UUID, uuid4
 
-from actions import (Action, DropItemAction, State, TradeAction, WorkAction,
+from actions import (Action, BuyFoodAction, DropItemAction, State, TradeAction, WorkAction,
                      owned_eat_actions, resolve_registered_actor)
 from runtime_recovery import WorldIntegrityError, note_attempt_failure
 from tiny_items import FoodItem, ItemInventory, ItemObject
@@ -15,6 +16,22 @@ from tiny_jobs import JobManager
 WORK_INTERVAL = 8  # Logical simulation seconds, not wall time or job experience hours.
 MEAL_INTERVAL = 1
 AUTO_MEAL_HUNGER = 70  # Native needs scale.
+VILLAGE_START = datetime(2023, 1, 1, 8)
+VILLAGE_PLAN_SOURCE = 'scenario:village-economy-v1'
+
+
+@dataclass(frozen=True)
+class VillageEconomyTerms:
+    """Opt-in workplace and counterparty terms for the bounded village episode."""
+
+    employer_id: UUID
+    market_id: UUID
+    workshop: tuple[int, int]
+    market: tuple[int, int]
+    wage: int = 10
+    meal_price: int = 5
+    work_energy_minimum: int = 30
+    meal_energy_gain: int = 10
 
 
 def credit_cents(value):
@@ -80,6 +97,7 @@ class EconomicSimulation:
         self.graph_manager = graph_manager
         self.jobs = JobManager()
         self.elapsed = 0.
+        self.village_terms = None
 
     def advance(self, elapsed):
         if not isfinite(elapsed) or elapsed < self.elapsed:
@@ -108,6 +126,8 @@ class EconomicSimulation:
         return self.jobs.perform_job(actor, **shift)
 
     def due_meal(self, identifier):
+        if self.village_terms is not None:
+            return None  # The episode chooses meals through its one-action turn.
         _, state = self._actor_state(identifier)
         if state['hunger_level'] < AUTO_MEAL_HUNGER or state.get('last_meal_slot', -1) >= self.meal_slot:
             return None
@@ -145,6 +165,15 @@ class EconomicSimulation:
         buyer, buyer_state = self._actor_state(buyer_id)
         if seller is buyer or type(quantity) is not int or quantity <= 0:
             return None
+        if self.village_terms is not None:
+            terms = self.village_terms
+            if (seller.uuid != terms.market_id or buyer.uuid == terms.employer_id or quantity != 1
+                    or seller_state.get('coordinates_location') != terms.market
+                    or buyer_state.get('coordinates_location') != terms.market):
+                return None
+            if unit_price is not None and credit_cents(unit_price) != credit_cents(terms.meal_price):
+                return None
+            unit_price, food_only, require_list_price = terms.meal_price, True, True
         source, destination = seller_state.get('inventory'), buyer_state.get('inventory')
         if (not isinstance(source, ItemInventory) or not isinstance(destination, ItemInventory)
                 or source is destination):
@@ -361,8 +390,11 @@ class EconomicSimulation:
                         except (KeyError, TypeError, ValueError, OverflowError):
                             continue
                         if quote is not None:
-                            action = TradeAction(seller.uuid, item.uuid, actor.uuid, unit_price=quote.unit_price,
-                                                 require_list_price=True, graph_manager=graph)
+                            if self.village_terms is not None:
+                                action = BuyFoodAction.for_village_offer(quote, graph)
+                            else:
+                                action = TradeAction(seller.uuid, item.uuid, actor.uuid, unit_price=quote.unit_price,
+                                                     require_list_price=True, graph_manager=graph)
                             offer(action, 'buy_food' if isinstance(item, FoodItem) else 'trade_goods',
                                   f'Buy 1 {item.name} from {seller.name} for {quote.unit_price:g} credits',
                                   seller.uuid, item.uuid, credit_cents(quote.unit_price))

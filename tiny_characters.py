@@ -2117,7 +2117,10 @@ class Character:
         memory_mode: str = "full",
         education_credentials=(),
         job_experience_hours=None,
+        actor_id: uuid.UUID | None = None,
     ):
+        if actor_id is not None and not isinstance(actor_id, uuid.UUID):
+            raise TypeError('Character actor_id must be a UUID')
         GraphManager = importlib.import_module("tiny_graph_manager").GraphManager
         self._updating = False  # Flag to prevent recursion
         self._initialized = False  # Flag to prevent recursion
@@ -2136,6 +2139,8 @@ class Character:
             except ImportError as e:
                 raise ValueError("GraphManager instance required and could not import global instance.") from e
         self.graph_manager = graph_manager
+        if actor_id is not None and self.graph_manager.get_node(actor_id):
+            raise ValueError('Character actor_id is already registered')
         if action_system is None:
             action_system = ActionSystem(graph_manager=self.graph_manager)
         self.action_system = action_system
@@ -2303,7 +2308,7 @@ class Character:
             {} if job_experience_hours is None else job_experience_hours)
         self.career_goals = career_goals
         self.short_term_goals = []
-        self._uuid = uuid.uuid4()
+        self._uuid = actor_id if actor_id is not None else uuid.uuid4()
         # Check that character has a unique id
 
         if gametime_manager:
