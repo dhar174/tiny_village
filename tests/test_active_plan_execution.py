@@ -775,6 +775,31 @@ assert controller.get_plan_execution_state(character)['source'] == 'event:new_da
 
 
 class TestVisualPlanExecution(FreshPythonTestCase):
+    def test_dummy_sdl_map_movement_invalidates_old_drop_offer(self):
+        self.run_python(WORLD_SETUP.replace("'headless': True", "'headless': False") + '''
+try:
+ from actions import DropItemAction
+ from tiny_locations import Location
+ character = next(iter(controller.characters.values()))
+ point = tuple(character.position)
+ assert point == graph.G.nodes[character]['coordinates_location']
+ old = next(a for a in controller.economic_simulation.decision_view(character).offers
+            if isinstance(a, DropItemAction))
+ x, y = point
+ room = Location('New square', x+8, y-1, 4, 3, character.action_system)
+ graph.add_location_node(room)
+ character.path = [(x+9, y)]
+ controller.map_controller.update_character_position(character.uuid, 100.)
+ assert tuple(character.position) == graph.G.nodes[character]['coordinates_location'] == (x+9, y)
+ assert not controller._execute_single_action(character, old)
+ fresh = next(a for a in controller.economic_simulation.decision_view(character).offers
+              if isinstance(a, DropItemAction))
+ assert controller._execute_single_action(character, fresh)
+ dropped, = graph.objects.values()
+ assert dropped.coordinates_location == (x+9, y) and graph.G.has_edge(room, dropped)
+finally: controller.close()
+''')
+
     def test_dummy_sdl_uses_same_interval_and_single_speed_scaling(self):
         self.run_python(WORLD_SETUP.replace("'headless': True", "'headless': False") + '''
 try:

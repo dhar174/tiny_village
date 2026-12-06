@@ -570,7 +570,7 @@ class GOAPPlanner:
         if actions is None and self.graph_manager is not None:
             inventory = self.get_current_world_state(actor).get('inventory')
             candidates = ([action for action in candidates if not isinstance(action, EatAction)]
-                          + owned_eat_actions(inventory, self.graph_manager))
+                          + owned_eat_actions(inventory, self.graph_manager, actor=actor))
         models = []
         for action in candidates:
             try:

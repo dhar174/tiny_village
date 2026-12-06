@@ -839,7 +839,12 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         return self.locations.get(name, (0, 0))
 
     def update_location(self, name, location):
-        self.characters[name]["coordinates_location"] = location
+        actor = self.resolve_node(name, "character")
+        point = tuple(location)
+        if len(point) != 2 or any(type(axis) not in (int, float) or not math.isfinite(axis) for axis in point):
+            raise ValueError("Actor coordinates must be a finite point")
+        self.update_node_attribute(actor, "coordinates_location", point)
+        actor.coordinates_location = point
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)
@@ -880,7 +885,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             elif node["type"] == "event":
                 return self.events[node["name"]]
             elif node["type"] == "item" or node["type"] == "object":
-                return self.objects[node["name"]]
+                return self.objects[node.get("_registry_key", node["name"])]
             elif node["type"] == "activity":
                 return self.activities[node["name"]]
             elif node["type"] == "job":
@@ -929,7 +934,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         # Delegate to WorldState
         self.world_state.add_event_node(event)
 
-    def add_object_node(self, obj):
+    def add_object_node(self, obj, *, registry_key=None):
         try:
             if len(self.objects) == 0:
                 self.object_attributes = obj.to_dict().keys()
@@ -938,7 +943,14 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             pass
         
         # Delegate to WorldState
-        self.world_state.add_object_node(obj)
+        if registry_key is None:
+            self.world_state.add_object_node(obj)
+        else:
+            self.world_state.add_object_node(obj, registry_key=registry_key)
+
+    def remove_object_node(self, obj):
+        node = self.resolve_node(obj, 'object')
+        self.world_state.remove_node(node)
 
     def add_stock_node(self, stock):
         try:
@@ -1802,11 +1814,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         edge_type="character_object",
     ):
         if ownership_status == True:
-            if (
-                len(self.get_item(obj.name).ownership_history) == 0
-                or self.get_item(obj.name).ownership_history[-1] != char.name
-            ):
-                self.get_item(obj.name).ownership_history.append(char.name)
+            item = self.get_item(obj)
+            if item is not None and (not item.ownership_history or item.ownership_history[-1] != char.name):
+                item.ownership_history.append(char.name)
         self.G.add_edge(
             char,
             obj,
@@ -3770,13 +3780,18 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         Returns:
             Item: The item object if found, or None if the item does not exist.
         """
+        exact, named = [], []
         for node, data in self.G.nodes(data=True):
-            if (data.get("type") == "object" or data.get("type") == "item") and (
-                data.get("name") == item_str
-            ):
-                return self.objects[item_str]
-
-        return None
+            if data.get("type") not in {"object", "item"}:
+                continue
+            item = self.get_node_entity(node)
+            item_id = getattr(item, 'uuid', None)
+            if item is item_str or item_id is not None and str(item_id) == str(item_str):
+                exact.append(item)
+            elif data.get("name") == item_str:
+                named.append(item)
+        matches = exact or named
+        return matches[0] if len(matches) == 1 else None
 
     def get_location(self, location_str):
         return self._get_registered_entity(location_str, 'location')

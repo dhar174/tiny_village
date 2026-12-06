@@ -76,7 +76,7 @@ class TinyBrainIO:
         self.tokenizer = None
         self.special_args = self.model_special_args.get(model_name, {})
         self.model_path = None
-        self.n_ctx = 512
+        self.n_ctx = 2048
         self.n_threads = 6
         self.n_gpu_layers = 0
         self.offload_kqv = False
@@ -149,15 +149,17 @@ class TinyBrainIO:
             print(f"\nPrompt: {text} \n")
             print(f"---------------------------------------------- \n")
             print(f"Type: {type(text)} \n")
-            text = re.sub(r"|".join(map(re.escape, remove_list)), "", text)
-            text = text.replace("  ", " ")
+            bound_choices = 'Available economic choices:' in text
+            if not bound_choices:
+                text = re.sub(r"|".join(map(re.escape, remove_list)), "", text)
+                text = text.replace("  ", " ")
             # Measure the processing time
             if "gguf" in self.model_name.lower():
                 if not LLAMA_CPP_AVAILABLE:
                     results.append(("GGUF model not available", "0.0"))
                     continue
                 start_time = time.time()
-                output = self.model(text, max_tokens=256, stop="</s>", echo=True)
+                output = self.model(text, max_tokens=256, stop="</s>", echo=not bound_choices)
                 end_time = time.time()
                 print(output)
                 generated_text = output["choices"][0]["text"]
@@ -170,24 +172,25 @@ class TinyBrainIO:
                     self.device
                 )
                 start_time = time.time()
-                output = self.model.generate(
-                    input_ids, max_new_tokens=20, no_repeat_ngram_size=2
-                )
+                # Bound JSON selectors contain UUIDs and may legitimately reuse token sequences.
+                limits = ({'max_new_tokens': 256} if bound_choices else
+                          {'max_new_tokens': 20, 'no_repeat_ngram_size': 2})
+                output = self.model.generate(input_ids, **limits)
                 print(output)
                 end_time = time.time()
 
                 # Decode the generated text
-                generated_text = self.tokenizer.decode(
-                    output[0], skip_special_tokens=True
-                )
+                new_tokens = output[0][input_ids.shape[-1]:] if bound_choices else output[0]
+                generated_text = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
                 print(f"\nGenerated text pre-clean: {generated_text} \n")
-            try:
-                if "I choose" in generated_text and "I choose" in text:
-                    generated_text = generated_text.split("I choose ")[1]
-                else:
-                    generated_text = generated_text.replace(text, "")
-            except:
-                generated_text = generated_text
+            if not bound_choices:
+                try:
+                    if "I choose" in generated_text and "I choose" in text:
+                        generated_text = generated_text.split("I choose ")[1]
+                    else:
+                        generated_text = generated_text.replace(text, "")
+                except:
+                    generated_text = generated_text
             print(f"\nGenerated text: {generated_text} \n")
             # Calculate processing time
             processing_time = end_time - start_time
