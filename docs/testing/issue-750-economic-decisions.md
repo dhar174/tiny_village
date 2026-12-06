@@ -10,6 +10,7 @@
 - A drop subtracts owned stock and creates a new typed graph object at the actor's graph position within one registered location. The new stack has its own UUID and the location–item relation. The original world object's name cannot be overwritten by a same-named stack. Rollback removes partial placement and restores the stock. Unverified restoration halts the tick through the existing recovery lane. Drops do not spend money or change needs.
 - Controller spawn registers the actor's starting location. Visual movement publishes the actual map point through GraphManager, so moving invalidates a bound drop. Dropped stacks are readable by UUID or an unambiguous display name.
 - Owning an inventory requires an exclusive container and stack identities even when the container is empty. Live actions recheck ownership at settlement. Quantity transactions refuse changes the native numeric type cannot represent exactly. Both live prompt styles use one JSON response contract, and the model adapter preserves it and allows a bounded 256-token response.
+- A stack with an active placement edge cannot also be owned by a bag. Object registration alone is not placement. Owned rows, category totals and availability omit stack IDs disputed by an active placement, a duplicate slot, or another actor. Uncontested stock stays visible, while transactions still refuse to use a bag with disputed ownership.
 
 ## Verification and handoff
 
