@@ -13,6 +13,8 @@ from actions import (
     ShareNewsAction,
     OfferComplimentAction,
     EatAction,
+    DropItemAction,
+    TradeAction,
     CraftItemAction,
     EquipToolAction,
     WearClothingAction,
@@ -25,6 +27,7 @@ from actions import (
     ImproveJobPerformanceAction,
     PursueHobbyAction,
     VisitDoctorAction,
+    economic_action_kind,
 )
 
 logger = logging.getLogger(__name__)
@@ -423,14 +426,26 @@ class OutputInterpreter:
             List of Action objects to execute
         """
         actor_id = getattr(character, 'uuid', None) or getattr(character, 'id', character.name)
+        economy = getattr(getattr(character, 'graph_manager', None), 'economic_simulation', None)
         owned_item_types = (EatAction, CraftItemAction, EquipToolAction, WearClothingAction)
-        other_actions = [action for action in potential_actions or ()
-                         if not isinstance(action, owned_item_types)]
+        excluded = owned_item_types + ((TradeAction, DropItemAction, WorkAction) if economy is not None else ())
+        other_actions = [action for action in potential_actions or () if not isinstance(action, excluded)]
         try:
             parsed_response = self.parse_llm_response(llm_response_text)
             name = parsed_response['action'].strip()
             params = parsed_response['parameters']
             normalized = name.casefold()
+            requested_kind = economic_action_kind(name)
+            if economy is not None and (requested_kind is not None or 'choice_id' in params):
+                choice_id = params.get('choice_id')
+                offered = [action for action in potential_actions or ()
+                           if isinstance(choice_id, str) and getattr(action, 'choice_id', None) == choice_id
+                           and (getattr(action, 'choice_kind', None) == requested_kind
+                                or normalized == getattr(action, 'choice_label', '').casefold())]
+                if (set(params) == {'choice_id'} and len(offered) == 1
+                        and any(action.choice_id == choice_id for action in economy.decision_view(character).offers)):
+                    return offered
+                return [NoOpAction(initiator_id=actor_id, reason='invalid_or_stale_economic_choice')]
             canonical = {'eat': 'Eat', 'eat_food': 'Eat',
                          'craftitem': 'CraftItem', 'craft_item': 'CraftItem'}.get(normalized)
             if canonical is not None:

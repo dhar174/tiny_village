@@ -33,7 +33,9 @@ from tiny_output_interpreter import OutputInterpreter
 strategy = controller.strategy_manager
 choices = strategy.get_daily_actions(character)
 assert len(choices) >= 2
-response = json.dumps({"action": choices[1].name, "parameters": {}})
+response = json.dumps({"action": getattr(choices[1], "choice_kind", choices[1].name),
+                       "parameters": {"choice_id": choices[1].choice_id}
+                       if hasattr(choices[1], "choice_id") else {}})
 provider = Mock(spec_set=["input_to_model"])
 provider.input_to_model.return_value = [response]
 strategy.use_llm = True
@@ -187,8 +189,13 @@ selected = strategy.decide_action_with_llm(character, potential_actions=choices)
 assert len(selected) == 1 and selected[0] is choices[1]
 provider.input_to_model.assert_called_once()
 prompt, = provider.input_to_model.call_args.args[0]
-assert f"2. {choices[1].name} (Utility:" in prompt
-interpret.assert_called_once_with(response, character, choices)
+if hasattr(choices[1], 'choice_id'):
+    assert choices[1].choice_id in prompt
+else:
+    assert f"2. {choices[1].name} (Utility:" in prompt
+interpret.assert_called_once()
+assert interpret.call_args.args[:2] == (response, character)
+assert choices[1] in interpret.call_args.args[2]
 ''')
 
     def test_malformed_goal_or_need_values_stop_before_memories_or_model(self):
@@ -251,8 +258,8 @@ for target, operation in [
         self.run_llm_world('''
 real_rank = strategy.get_daily_actions
 ranked = []
-def remember_ranking(actor):
-    actions = real_rank(actor)
+def remember_ranking(actor, **kwargs):
+    actions = real_rank(actor, **kwargs)
     ranked.append(actions)
     return actions
 

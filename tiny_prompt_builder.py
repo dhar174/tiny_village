@@ -21,6 +21,7 @@ from math import isfinite
 from numbers import Real
 
 import tiny_characters as tc
+from actions import economic_action_kind
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +67,15 @@ class ContextManager:
         self.character = character
         self.memory_manager = memory_manager
         
-    def gather_character_context(self):
+    def gather_character_context(self, *, economic_view=None):
         """Gather comprehensive character context information.
         
         Returns:
             Dictionary containing organized character context
         """
+        economy = getattr(getattr(self.character, 'graph_manager', None), 'economic_simulation', None)
+        if economic_view is None and economy is not None:
+            economic_view = economy.decision_view(self.character)
         context = {
             'basic_info': {
                 'name': self.character.name,
@@ -95,6 +99,11 @@ class ContextManager:
             }
         }
         
+        if economic_view is not None:
+            context['current_state'].update({field: economic_view.state.get(field)
+                                             for field in context['current_state']})
+            context['inventory'] = economic_view.inventory_context()
+
         # Add motives if available
         if hasattr(self.character, 'motives') and self.character.motives:
             try:
@@ -214,7 +223,7 @@ class ContextManager:
         return context
         
     def assemble_complete_context(self, time: str, weather: str, 
-                                  memory_query=None):
+                                  memory_query=None, *, economic_view=None):
         """Assemble all context types into a comprehensive context object.
         
         Args:
@@ -226,7 +235,8 @@ class ContextManager:
             Complete context dictionary for prompt generation
         """
         context = {
-            'character': self.gather_character_context(),
+            'character': (self.gather_character_context(economic_view=economic_view)
+                          if economic_view is not None else self.gather_character_context()),
             'environment': self.gather_environmental_context(time, weather),
             'goals': self.gather_goal_context(),
             'memories': [],
@@ -763,7 +773,7 @@ class ActionOptions:
             "work_current_job",
         ]
 
-    def prioritize_actions(self, character: tc.Character) -> List[str]:
+    def prioritize_actions(self, character: tc.Character, *, include_economic=True) -> List[str]:
         """Return a list of plausible actions ordered by likelihood.
 
         The ordering is determined using a few heuristic checks on ``character``
@@ -777,14 +787,14 @@ class ActionOptions:
         # 0-100 units (#740); happiness follows its 0-1 fraction scale; credits
         # (wealth_money) thresholds are unscaled credits with labels.
         needs_goals = {
-            "buy_food": character.get_hunger_level() > 70
+            "buy_food": include_economic and character.get_hunger_level() > 70
             and character.get_wealth_money() > 1
             and (
                 character.get_inventory().count_food_items_total() < 5
                 or character.get_inventory().count_food_calories_total()
                 < character.get_hunger_level()
             ),
-            "eat_food": character.get_hunger_level() > 50
+            "eat_food": include_economic and character.get_hunger_level() > 50
             and character.get_inventory().count_food_items_total() > 0,
             "visit_doctor": character.get_health_status() < 30
             or character.get_mental_health() < 40,
@@ -794,23 +804,23 @@ class ActionOptions:
             or character.get_community() < 50,
             "pursue_hobby": character.get_happiness() < 0.5 or character.get_beauty() < 50,
             "self_care": character.get_mental_health() < 50,
-            "social_visit": character.get_friendship_grid() < 5,
+            "social_visit": (character.get_friendship_grid() or 0) < 5,
             "volunteer_time": character.get_community() < 50,
             "improve_job_performance": character.get_job_performance() < 50,
             "get_educated": character.get_long_term_goal() == "career_advancement",
             "set_goal": character.get_hope() < 50,
             "start_business": character.get_long_term_goal() == "entrepreneurship",
-            "trade_goods": character.get_wealth_money() > 5  # credits stay unscaled (#818 review)
-            or character.get_material_goods() > 50,
+            "trade_goods": include_economic and (
+                character.get_wealth_money() > 5 or character.get_material_goods() > 50),
             "invest_wealth": character.get_wealth_money() > 8,  # credits stay unscaled (#818 review)
             # ... additional mappings ...
         }
 
         prioritized_actions = []
         prioritized_actions += [action for action, need in needs_goals.items() if need]
-        other_actions = [
-            action for action in self.actions if action not in prioritized_actions
-        ]
+        other_actions = [action for action in self.actions if action not in prioritized_actions
+                         and (include_economic or economic_action_kind(action) is None
+                              and action not in {'gather_resource', 'craft_item'})]
         if len(prioritized_actions) < 5:
             prioritized_actions += other_actions[: 5 - len(prioritized_actions)]
         return prioritized_actions
@@ -2269,6 +2279,23 @@ class PromptBuilder:
     NEEDS_PRIORITY_CRITICAL_THRESHOLD = 80.0
     NEEDS_PRIORITY_HIGH_THRESHOLD = 60.0
 
+    @staticmethod
+    def _inventory_prompt(inventory):
+        if 'choices' not in inventory:
+            return ''
+        counts = ', '.join(f'{kind}: {count}' for kind, count in sorted(inventory['counts_by_type'].items()))
+        result = f"\nInventory: {inventory['total_units']} units ({counts or 'empty'}).\n"
+        for row in inventory['items']:
+            result += f"- {row['name']} x{row['quantity']} ({row['category']}, stack {row['stack_id']})\n"
+        result += 'Available economic choices:\n'
+        for choice in inventory['choices']:
+            result += f"- {choice['label']} (action: {choice['kind']}, choice_id: {choice['choice_id']})\n"
+        if not inventory['choices']:
+            return result + '- None\n'
+        return (result + 'For an economic choice, return its exact action and choice_id in JSON, '
+                'for example {"action":"<action>","parameters":{"choice_id":"<choice_id>"}}. '
+                'Do not invent quantities or select an unlisted item.\n')
+
     def __init__(self, character, memory_manager=None, graph_manager=None) -> None:
         """Initialize the builder for ``character``."""
 
@@ -2665,24 +2692,27 @@ class PromptBuilder:
     ) -> str:
         """Generate a basic daily routine prompt using prioritized actions."""
 
+        context = self.context_manager.assemble_complete_context(
+            time, weather,
+            memory_query=f"daily routine for {self.character.name}" if include_memories else None
+        )
+        inventory = context['character']['inventory']
         # Determine which actions to use for this prompt.
         # If the caller supplied an explicit list, honor it; otherwise, fall back
         # to the default prioritized actions for this character.
         if actions is None:
             action_options = ActionOptions()
-            actions = action_options.prioritize_actions(self.character)
+            actions = (action_options.prioritize_actions(self.character, include_economic=False)
+                       if 'choices' in inventory else action_options.prioritize_actions(self.character))
+        if 'choices' in inventory:
+            actions = [action for action in actions if economic_action_kind(action) is None
+                       and action not in {'gather_resource', 'craft_item'}]
 
         # Expose the final action list to the rest of the prompt-building logic,
         # which relies on self.prioritized_actions when constructing the action
         # choices section of the prompt.
         self.prioritized_actions = actions
 
-        # Use ContextManager to gather comprehensive context
-        context = self.context_manager.assemble_complete_context(
-            time, weather, 
-            memory_query=f"daily routine for {self.character.name}" if include_memories else None
-        )
-        
         # Add prompt metadata for versioning
         metadata = self.add_prompt_metadata("daily_routine", {
             "time": time,
@@ -2728,8 +2758,11 @@ class PromptBuilder:
                 prompt += f"\n{examples_text}"
         
         prompt += f"<|user|>"
-        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(self.character.health_status)}, and {descriptors.get_feeling_hunger(self.character.hunger_level)}. "
-        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(self.character.wealth_money)}. {descriptors.get_motivation()} {getattr(self.character, 'long_term_goal', 'personal growth')}. {descriptors.get_routine_question_framing()}"
+        current = context['character']['current_state']
+        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(current['health_status'])}, and {descriptors.get_feeling_hunger(current['hunger_level'])}. "
+        money = current['wealth_money']
+        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. {descriptors.get_motivation()} {getattr(self.character, 'long_term_goal', 'personal growth')}. {descriptors.get_routine_question_framing()}"
+        prompt += self._inventory_prompt(inventory)
         
         # Generate action choices
         prompt += "Options:\n"
@@ -2768,13 +2801,17 @@ class PromptBuilder:
         include_few_shot_examples: bool = True,
         include_memory_integration: bool = True,
         output_format: str = "json",
+        *,
+        economic_view=None,
     ) -> str:
         """Create a decision prompt with enhanced context management and memory integration."""
         
         # Use ContextManager for comprehensive context gathering
+        options = {'economic_view': economic_view} if economic_view is not None else {}
         context = self.context_manager.assemble_complete_context(
             time, weather,
-            memory_query=f"decision making for {self.character.name}" if include_memory_integration else None
+            memory_query=f"decision making for {self.character.name}" if include_memory_integration else None,
+            **options,
         )
         
         # Add prompt metadata for versioning
@@ -2878,7 +2915,8 @@ class PromptBuilder:
         prompt += f"Social Wellbeing {self._graph_value('social_wellbeing', self.character.social_wellbeing)}/100. "
 
         # Financial and life context
-        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(self.character.wealth_money)}. "
+        money = char_info['current_state']['wealth_money']
+        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. "
 
         # Long-term aspiration context
         if hasattr(self.character, "long_term_goal") and self.character.long_term_goal:
@@ -2921,8 +2959,11 @@ class PromptBuilder:
         prompt += f"\n{descriptors.get_routine_question_framing()}"
 
         # Enhanced action choices with better formatting
+        prompt += self._inventory_prompt(char_info['inventory'])
         prompt += f"\nAvailable actions:\n"
         for action_choice in action_choices:
+            if 'choices' in char_info['inventory'] and economic_action_kind(action_choice) is not None:
+                continue
             prompt += f"{action_choice}\n"
 
         prompt += f"\nChoose the action that best addresses your ACTIVE GOALS and PRESSING NEEDS listed above. "

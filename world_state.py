@@ -130,7 +130,7 @@ class WorldState:
         attrs.update(additional_attrs)
         self.add_node(event, "event", **attrs)
     
-    def add_object_node(self, obj, **additional_attrs):
+    def add_object_node(self, obj, *, registry_key=None, **additional_attrs):
         """Add an object node with object-specific attributes."""
         attrs = {
             'item_type': getattr(obj, 'item_type', None),
@@ -142,7 +142,7 @@ class WorldState:
             'type_specific_attributes': getattr(obj, 'type_specific_attributes', {}),
         }
         attrs.update(additional_attrs)
-        self.add_node(obj, "object", **attrs)
+        self.add_node(obj, "object", registry_key=registry_key, **attrs)
     
     def add_stock_node(self, stock, **additional_attrs):
         """Add a stock node with stock-specific attributes."""
@@ -236,7 +236,7 @@ class WorldState:
             raise ValueError(f"Ambiguous graph node identifier: {identifier!r}")
         raise UnknownNodeError(f"Node does not exist in the graph: {identifier!r}")
 
-    def add_node(self, node_obj: Any, node_type: str, **attributes) -> None:
+    def add_node(self, node_obj: Any, node_type: str, *, registry_key=None, **attributes) -> None:
         """
         Add a node to the graph with specified attributes.
         
@@ -265,9 +265,13 @@ class WorldState:
                         or (data.get('type') == node_type and data.get('name') == name)):
                     raise ValueError(f"Duplicate {node_type} identity or name: {name!r}")
 
+        if registry_key is not None:
+            if registry is None or registry_key in registry:
+                raise ValueError(f"Duplicate or unsupported registry key: {registry_key!r}")
+            attributes['_registry_key'] = registry_key
         self.graph.add_node(node_obj, type=node_type, name=name, **attributes)
         if registry is not None:
-            registry[name] = node_obj
+            registry[name if registry_key is None else registry_key] = node_obj
         logging.debug("Added %s node: %s", node_type, name)
 
     def remove_node(self, node_obj: Any) -> None:
@@ -279,7 +283,7 @@ class WorldState:
             return
         data = self.graph.nodes[node]
         registry = self.type_to_dict_map.get(data.get('type'), {})
-        name = data.get('name')
+        name = data.get('_registry_key', data.get('name'))
         self.graph.remove_node(node)
         if name in registry and registry[name] is node:
             del registry[name]

@@ -1916,7 +1916,8 @@ class _OwnedInventoryAction(Action):
             if getattr(actor, 'graph_manager', None) is not manager:
                 return False
             state = manager.G.nodes[manager.resolve_node(actor, 'character')]
-            inventory = state.get('inventory', getattr(actor, 'inventory', None))
+            inventory = (state.get('inventory') if getattr(manager, 'economic_simulation', None) is not None
+                         else state.get('inventory', getattr(actor, 'inventory', None)))
             if not isinstance(inventory, ItemInventory) or not self.preconditions_met(State(state)):
                 return False
             debits, output, effects = self._prepare_item_use(inventory, state)
@@ -1963,6 +1964,7 @@ class EatAction(_OwnedInventoryAction):
         }
         self.item_name = item_name
         self.food_id = food_item.uuid if food_item is not None else None
+        self.offered_slot = None
         self.expected_hunger_delta = (
             _food_hunger_delta(food_item) if food_item is not None else None)
         super().__init__(
@@ -1994,8 +1996,9 @@ class EatAction(_OwnedInventoryAction):
         economy = getattr(manager, 'economic_simulation', None)
         if economy is not None:
             slot = economy.meal_slot
-            if state.get('last_meal_slot', -1) >= slot:
-                raise _ItemUnavailable('The actor has already eaten this interval')
+            if (state.get('last_meal_slot', -1) >= slot
+                    or self.offered_slot is not None and self.offered_slot != slot):
+                raise _ItemUnavailable('The meal interval is stale or already settled')
             changes['last_meal_slot'] = f'set:{slot}'
         return [{'targets': ['initiator'], 'attribute': name, 'change_value': value}
                 for name, value in changes.items()]
@@ -2161,16 +2164,34 @@ class LegacyEconomicAction(Action):
         return super().execute(character, manager)
 
 
+def economic_action_kind(name):
+    """Normalize only supported economic labels, not arbitrary fuzzy matches."""
+    label = ' '.join(str(name).strip().casefold().replace('_', ' ').split())
+    compact = label.replace(' ', '')
+    if compact in {'eat', 'eatfood'} or label.startswith('eat '):
+        return 'eat_food'
+    if compact == 'buyfood':
+        return 'buy_food'
+    if compact in {'trade', 'tradegoods'}:
+        return 'trade_goods'
+    if compact in {'drop', 'dropitem'}:
+        return 'drop_item'
+    if compact in {'work', 'gotowork', 'workcurrentjob'} or label.startswith('work as '):
+        return 'work'
+    return None
+
+
 class TradeAction(Action):
     """An explicit buyer, seller, and owned stack. No fallback mint or purchase."""
 
     def __init__(self, seller_id, item_key, initiator_id=None, *, quantity=1,
-                 unit_price=None, graph_manager=None):
+                 unit_price=None, require_list_price=False, graph_manager=None):
         super().__init__('Trade', [], [], cost=0.3, initiator=initiator_id,
                          target=seller_id, graph_manager=graph_manager)
         self.item_key = item_key
         self.quantity = quantity
         self.unit_price = unit_price
+        self.require_list_price = require_list_price
         self.food_only = False
 
     def execute_atomic_for_actor(self, character, graph_manager):
@@ -2182,8 +2203,15 @@ class TradeAction(Action):
         economy = getattr(manager, 'economic_simulation', None)
         if economy is None or self.target is None:
             return False
+        if self.require_list_price:
+            try:
+                if resolve_registered_actor(manager, identifier).uuid != self.initiator:
+                    return False
+            except (KeyError, TypeError, ValueError):
+                return False
         return economy.trade_item(self.target, identifier, self.item_key,
-                                  quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only)
+                                  quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only,
+                                  require_list_price=self.require_list_price)
 
 
 class BuyFoodAction(TradeAction):
@@ -2192,6 +2220,27 @@ class BuyFoodAction(TradeAction):
         super().__init__(seller_id, food_type, initiator_id, quantity=quantity,
                          unit_price=unit_price, graph_manager=graph_manager)
         self.name, self.food_type, self.food_only = 'BuyFood', food_type, True
+
+
+class DropItemAction(Action):
+    """Move exact owned stock to a real location in the graph."""
+
+    def __init__(self, item_id, initiator_id=None, *, quantity=1, placement=None, graph_manager=None):
+        super().__init__('Drop Item', [], [], cost=0.3, initiator=initiator_id,
+                         target=item_id, graph_manager=graph_manager)
+        self.quantity = quantity
+        self.placement = placement
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is None:
+            return False
+        return economy.drop_item(identifier, self.target, self.quantity, placement=self.placement)
 
 
 class WorkAction(Action):

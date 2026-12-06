@@ -26,7 +26,8 @@ from tiny_utility_functions import (
     normalize_job_name,
     Goal,
 )  # evaluate_utility seems to be for plans
-from actions import (Action, EatAction as OwnedEatAction, WorkAction as ShiftAction,
+from actions import (Action, DropItemAction, EatAction as OwnedEatAction, TradeAction,
+                     WorkAction as ShiftAction,
                      State, Condition, owned_eat_actions,
                      _resolve_action_entity, resolve_registered_actor)
 import logging
@@ -34,7 +35,7 @@ import time
 import random
 import math
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from uuid import UUID, uuid4
 from actions import _canonical_attribute
 
@@ -913,6 +914,8 @@ class StrategyManager:
                 state.update(native_character_state(registered))
                 if 'job' not in registered:
                     state.pop('job', None)
+                if 'inventory' not in registered and getattr(self.graph_manager, 'economic_simulation', None) is not None:
+                    state.pop('inventory', None)
         return native_character_state(state)
 
     def _standalone_planning_state(self, character) -> dict:
@@ -1023,9 +1026,15 @@ class StrategyManager:
 
         return potential_actions
 
-    def get_daily_actions(self, character, current_goal=None) -> list[Action]:
+    def get_daily_actions(self, character, current_goal=None, *, economic_view=None) -> list[Action]:
         """Return applicable immediate choices, ranked by utility, not a plan."""
         potential_actions = self._build_daily_action_candidates(character)
+        economy = getattr(self.graph_manager, 'economic_simulation', None)
+        if economy is not None:
+            economic_view = economic_view if economic_view is not None else economy.decision_view(character)
+            potential_actions = [action for action in potential_actions
+                                 if not isinstance(action, (OwnedEatAction, ShiftAction))]
+            potential_actions.extend(economic_view.offers)
         action_utilities = []
         character_state_dict = self.get_character_state_dict(character)
         if not character_state_dict:  # Basic error handling
@@ -1037,7 +1046,8 @@ class StrategyManager:
         # #818 review: blocked actions are excluded from daily selection using
         # the same native planning snapshot GOAP search evaluates, so the
         # controller's first-action pick cannot select an impossible Work.
-        native_planning_state = self.get_character_planning_state(character)
+        native_planning_state = (economic_view.state if economic_view is not None else
+                                 self.get_character_planning_state(character))
         planning_snapshot = State(native_planning_state)
         for action in potential_actions:
             if not action.preconditions_met(planning_snapshot):
@@ -1054,7 +1064,7 @@ class StrategyManager:
             action_utilities.append((action, utility))
 
         # Sort actions by utility in descending order
-        sorted_actions = sorted(action_utilities, key=lambda x: x[1], reverse=True)
+        sorted_actions = sorted(action_utilities, key=lambda x: (isinstance(x[0], DropItemAction), -x[1]))
 
         return [action_tuple[0] for action_tuple in sorted_actions]
 
@@ -1079,10 +1089,30 @@ class StrategyManager:
 
         try:
             # Step 1: Generate potential actions using utility-based system
+            economy = getattr(self.graph_manager, 'economic_simulation', None)
+            economic_view = economy.decision_view(character) if economy is not None else None
             if potential_actions is None:
-                potential_actions = self.get_daily_actions(character)
+                potential_actions = (self.get_daily_actions(character, economic_view=economic_view)
+                                     if economic_view is not None else self.get_daily_actions(character))
+            elif economic_view is not None:
+                live = {action.choice_id: action for action in economic_view.offers}
+                potential_actions = [
+                    action for action in potential_actions
+                    if (getattr(action, 'choice_id', None) in live
+                        or not isinstance(action, (OwnedEatAction, ShiftAction, TradeAction, DropItemAction)))
+                ]
             if not potential_actions:
                 return []
+            if economic_view is not None:
+                # The prompt and interpreter must see the identical selectable set.
+                ordinary = [action for action in potential_actions if not hasattr(action, 'choice_id')][:5]
+                visible = {id(action) for action in ordinary}
+                potential_actions = [action for action in potential_actions
+                                     if id(action) in visible or hasattr(action, 'choice_id')]
+                ids = {getattr(action, 'choice_id', None) for action in potential_actions}
+                economic_view = replace(economic_view,
+                                        offers=tuple(action for action in economic_view.offers
+                                                     if action.choice_id in ids))
 
             # Step 2: Create PromptBuilder for this character
             if not PromptBuilder:
@@ -1095,7 +1125,10 @@ class StrategyManager:
             action_choices = []
             character_state_dict = self.get_character_state_dict(character)
 
-            for i, action in enumerate(potential_actions[:5]):  # Limit to top 5 actions
+            for i, action in enumerate(potential_actions if economic_view is not None else potential_actions[:5]):
+                if hasattr(action, 'choice_id'):
+                    # Render bound choices once, with IDs, in the inventory section.
+                    continue
                 action_name = getattr(action, "name", str(action))
                 # Calculate utility for this action to show reasoning
                 utility_score = calculate_action_utility(
@@ -1133,9 +1166,9 @@ class StrategyManager:
 
             character_name = getattr(character, 'name', 'Character') if hasattr(character, 'name') else 'Character'
             try:
+                options = {'economic_view': economic_view} if economic_view is not None else {}
                 prompt = prompt_builder.generate_decision_prompt(
-                    time, weather, action_choices, character_state_dict
-                )
+                    time, weather, action_choices, character_state_dict, **options)
             except GoalContextError:
                 # The context boundary has already diagnosed the failure.
                 return potential_actions[:1]
