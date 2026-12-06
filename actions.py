@@ -1972,6 +1972,8 @@ class EatAction(_OwnedInventoryAction):
         self.item_name = item_name
         self.food_id = food_item.uuid if food_item is not None else None
         self.offered_slot = None
+        economy = getattr(kwargs.get('graph_manager'), 'economic_simulation', None)
+        self.energy_gain = getattr(getattr(economy, 'village_terms', None), 'meal_energy_gain', 1)
         self.expected_hunger_delta = (
             _food_hunger_delta(food_item) if food_item is not None else None)
         super().__init__(
@@ -1982,7 +1984,7 @@ class EatAction(_OwnedInventoryAction):
                 Condition('HasEnergyToEat', 'energy', None, 1),
             ]),
             effects=self._need_effects(
-                self.expected_hunger_delta if self.expected_hunger_delta is not None else -2),
+                self.expected_hunger_delta if self.expected_hunger_delta is not None else -2, self.energy_gain),
             **{key: value for key, value in kwargs.items() if key in base_action_params},
         )
 
@@ -1992,16 +1994,18 @@ class EatAction(_OwnedInventoryAction):
                    cost=cost, name=name or f'Eat {item.name}')
 
     @staticmethod
-    def _need_effects(hunger_delta):
+    def _need_effects(hunger_delta, energy_gain=1):
         return [
             {'targets': ['initiator'], 'attribute': 'hunger_level', 'change_value': hunger_delta},
-            {'targets': ['initiator'], 'attribute': 'energy', 'change_value': 1},
+            {'targets': ['initiator'], 'attribute': 'energy', 'change_value': energy_gain},
         ]
 
     def _usage_effects(self, state, manager):
         changes = {'meals_consumed': 1}
         economy = getattr(manager, 'economic_simulation', None)
         if economy is not None:
+            if self.energy_gain != getattr(getattr(economy, 'village_terms', None), 'meal_energy_gain', 1):
+                raise _ItemUnavailable('Meal terms changed after selection')
             slot = economy.meal_slot
             if (state.get('last_meal_slot', -1) >= slot
                     or self.offered_slot is not None and self.offered_slot != slot):
@@ -2028,7 +2032,7 @@ class EatAction(_OwnedInventoryAction):
         delta = _food_hunger_delta(item)
         if self.food_id is not None and delta != self.expected_hunger_delta:
             raise _ItemUnavailable('Food nutrition changed after selection')
-        return ((item, 1),), None, self._need_effects(delta)
+        return ((item, 1),), None, self._need_effects(delta, self.energy_gain)
 
 
 class _EquipItemAction(_OwnedInventoryAction):
@@ -2200,6 +2204,7 @@ class TradeAction(Action):
         self.unit_price = unit_price
         self.require_list_price = require_list_price
         self.food_only = False
+        self.purchase_slot = None
 
     def execute_atomic_for_actor(self, character, graph_manager):
         return self.execute(character, graph_manager)
@@ -2218,7 +2223,7 @@ class TradeAction(Action):
                 return False
         return economy.trade_item(self.target, identifier, self.item_key,
                                   quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only,
-                                  require_list_price=self.require_list_price)
+                                  require_list_price=self.require_list_price, purchase_slot=self.purchase_slot)
 
 
 class BuyFoodAction(TradeAction):
@@ -2227,6 +2232,18 @@ class BuyFoodAction(TradeAction):
         super().__init__(seller_id, food_type, initiator_id, quantity=quantity,
                          unit_price=unit_price, graph_manager=graph_manager)
         self.name, self.food_type, self.food_only = 'BuyFood', food_type, True
+
+    @classmethod
+    def for_village_offer(cls, quote, graph_manager):
+        action = cls(quote.item.uuid, quote.buyer.uuid, seller_id=quote.seller.uuid,
+                     unit_price=quote.unit_price, graph_manager=graph_manager)
+        action.require_list_price = True
+        action.purchase_slot = quote.purchase_slot
+        action.preconditions = [Condition('Can afford meal', 'wealth_money', None, quote.unit_price)]
+        # GOAP predicts buyer cash only; execution also transfers actual stock and seller cash.
+        action.effects = [{'targets': ['initiator'], 'attribute': 'wealth_money',
+                           'change_value': -quote.unit_price}]
+        return action
 
 
 class DropItemAction(Action):
@@ -2273,7 +2290,8 @@ class WorkAction(Action):
         action = cls(role.job_name, occurrence=economy.work_slot, graph_manager=graph_manager)
         action.name = f'Work as {role.job_name}'
         action.planning_shift = True
-        action.preconditions = [Condition('Enough energy', 'energy', None, shift.energy_cost),
+        minimum = getattr(getattr(economy, 'village_terms', None), 'work_energy_minimum', shift.energy_cost)
+        action.preconditions = [Condition('Enough energy', 'energy', None, minimum),
                                 Condition('New work slot', 'last_work_slot', None, action.occurrence, 'lt')]
         action.effects = [{'targets': ['initiator'], 'attribute': field, 'change_value': value}
                           for field, value in (('wealth_money', wages), ('energy', -shift.energy_cost),

@@ -26,7 +26,7 @@ from tiny_utility_functions import (
     normalize_job_name,
     Goal,
 )  # evaluate_utility seems to be for plans
-from actions import (Action, DropItemAction, EatAction as OwnedEatAction, TradeAction,
+from actions import (Action, BuyFoodAction, DropItemAction, EatAction as OwnedEatAction, TradeAction,
                      WorkAction as ShiftAction,
                      State, Condition, owned_eat_actions,
                      _resolve_action_entity, resolve_registered_actor)
@@ -1306,7 +1306,8 @@ class StrategyManager:
         actor, node = _resolve_action_entity(self.graph_manager, character, 'character')
         conditions, effects = self.goap_planner._model_action(action, actor, node)
         # _model_action admits actor-local contracts only and normalizes binding.
-        return (type(action).__module__, type(action).__qualname__, action.name, str(actor.uuid),
+        quote = (action.target, action.item_key, action.purchase_slot) if type(action) is BuyFoodAction else ()
+        return (type(action).__module__, type(action).__qualname__, action.name, str(actor.uuid), quote,
                 tuple((attribute, condition.operator, _freeze_planning_value(condition.satisfy_value))
                       for condition, attribute in conditions),
                 tuple((effect.attribute, effect.operation, effect.change) for effect in effects))
@@ -1332,7 +1333,19 @@ class StrategyManager:
                 tuple(self.action_key(action, request.actor_uuid) for action in request.extra_actions))
 
     def request_candidates(self, request):
-        candidates = self._get_planning_actions(self.resolve_actor(request.actor_uuid), request.extra_actions)
+        actor = self.resolve_actor(request.actor_uuid)
+        from tiny_economic_simulation import VILLAGE_PLAN_SOURCE
+        if request.source == VILLAGE_PLAN_SOURCE:
+            economy = getattr(self.graph_manager, 'economic_simulation', None)
+            if getattr(economy, 'village_terms', None) is None:
+                return []
+            if request.extra_actions:
+                return list(request.extra_actions)
+            condition, = request.goal.iter_completion_conditions()
+            kind = {('hunger_level', 'le'): OwnedEatAction, ('wealth_money', 'ge'): ShiftAction,
+                    ('wealth_money', 'le'): BuyFoodAction}.get((condition.attribute, condition.operator))
+            return [action for action in economy.decision_view(actor).offers if type(action) is kind]
+        candidates = self._get_planning_actions(actor, request.extra_actions)
         if request.source.startswith('event:'):
             # A notification can request a project response, but it does not
             # authorize new wages. Scheduled shifts carry their own slot.

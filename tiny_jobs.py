@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -742,6 +742,10 @@ class JobManager:
         shift = _WORK_SHIFTS.get(role.job_name)
         if shift is None:
             raise ValueError('Requested work action is unavailable for this role')
+        economy = getattr(character.graph_manager, 'economic_simulation', None)
+        terms = getattr(economy, 'village_terms', None)
+        if terms is not None:
+            return role, replace(shift, name='Work at workshop', goods=(), services=(), hunger_cost=0), terms.wage
         return role, shift, self._shift_wages(role, shift.hours)
 
     def _shift_preflight(self, character, job, action_name, hours_worked, occurrence):
@@ -769,11 +773,24 @@ class JobManager:
             type(hours_worked) not in (int, float) or hours_worked != shift.hours
         ):
             raise ValueError(f'{shift.name} requires a {shift.hours}-hour shift')
-        if not math.isfinite(state['energy']) or state['energy'] < shift.energy_cost:
+        terms = getattr(economy, 'village_terms', None)
+        minimum = shift.energy_cost if terms is None else terms.work_energy_minimum
+        if not math.isfinite(state['energy']) or state['energy'] < minimum:
             raise ValueError('Not enough energy for this work shift')
+        payer, payer_balance = None, None
+        if terms is not None:
+            if state.get('coordinates_location') != terms.workshop:
+                raise ValueError('Worker is not at the workshop')
+            payer, payer_state = economy._actor_state(terms.employer_id)
+            available = credit_cents(payer_state['wealth_money'])
+            if (payer is character or payer_state.get('coordinates_location') != terms.workshop
+                    or available < credit_cents(wages)):
+                raise ValueError('Workshop cannot fund this shift')
+            payer_balance = credits(available - credit_cents(wages))
         experience = normalize_job_experience_hours(state.get('job_experience_hours', {}))
         balance = credits(credit_cents(state['wealth_money']) + credit_cents(wages))
-        issued = credits(credit_cents(state.get('work_wages_credited', 0)) + credit_cents(wages))
+        wage_counter = 'work_wages_credited' if payer is None else 'work_wages_received'
+        wage_total = credits(credit_cents(state.get(wage_counter, 0)) + credit_cents(wages))
         inventory = state.get('inventory')
         if shift.goods and (not isinstance(inventory, ItemInventory)
                             or any(name != 'food' for name, _ in shift.goods)
@@ -786,7 +803,8 @@ class JobManager:
                               dict(shift.goods)['food'], character.action_system, calories=200,
                               cooked=shift is _MEAL_SHIFT)
             inventory._prepare_output_credit(output)
-        return state, role, shift, wages, occurrence, experience, balance, issued, inventory, output
+        return (state, role, shift, wages, occurrence, experience, balance, wage_counter, wage_total,
+                inventory, output, payer, payer_balance)
 
     def can_settle_shift(self, character, *, job=None, occurrence=None):
         try:
@@ -802,8 +820,9 @@ class JobManager:
         from tiny_characters import CharacterSkills
 
         try:
-            state, role, shift, wages, occurrence, experience, balance, issued, inventory, output = (
-                self._shift_preflight(character, job, action_name, hours_worked, occurrence))
+            (state, role, shift, wages, occurrence, experience, balance, wage_counter, wage_total,
+             inventory, output, payer, payer_balance) = self._shift_preflight(
+                character, job, action_name, hours_worked, occurrence)
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             return {'success': False, 'reason': str(error)}
 
@@ -819,7 +838,7 @@ class JobManager:
         changes = {'last_work_slot': f'set:{occurrence}'} if occurrence is not None else {}
         changes.update({
             'wealth_money': f'set:{balance}',
-            'work_wages_credited': f'set:{issued}',
+            wage_counter: f'set:{wage_total}',
             'energy': -shift.energy_cost,
             'hunger_level': shift.hunger_cost,
             'job_performance': shift.performance_gain,
@@ -848,7 +867,16 @@ class JobManager:
                         initiator=character, graph_manager=character.graph_manager)
         try:
             with inventory_change:
-                if not action.execute_atomic_for_actor(character, character.graph_manager):
+                graph = character.graph_manager
+                if payer is None:
+                    settled = action.execute_atomic_for_actor(character, graph)
+                else:
+                    debit = Action('Fund Workshop Shift', [], [
+                        {'targets': ['initiator'], 'attribute': 'wealth_money',
+                         'change_value': f'set:{payer_balance}'},
+                    ], graph_manager=graph)
+                    settled = Action.execute_atomic_actor_batch(((payer, debit), (character, action)), graph)
+                if not settled:
                     raise ValueError('Work effects did not settle')
         except WorldIntegrityError:
             raise

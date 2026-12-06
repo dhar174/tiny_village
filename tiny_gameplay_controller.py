@@ -83,7 +83,7 @@ EVENT_CONSEQUENCE_DISPATCH = {
 from typing import Dict, List, Any, Union, Optional
 from tiny_strategy_manager import StrategyManager, PlanRequest, PlanProposal
 from tiny_event_handler import DEFAULT_EVENT_TYPE, EventHandler, Event, event_priority_key, normalize_event
-from tiny_economic_simulation import EconomicSimulation
+from tiny_economic_simulation import EconomicSimulation, VILLAGE_START
 from tiny_types import GraphManager
 
 class UIPanel:
@@ -3737,6 +3737,8 @@ class GameplayController:
 
     def _update_feature_systems(self, dt):
         """Update all implemented feature systems."""
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return  # No ambient weather, social or quest mutations in the episode.
         if hasattr(self, "weather_system"):
             self.implement_weather_system()
             if not self._validate_live_world(actors=True):
@@ -4050,6 +4052,8 @@ class GameplayController:
                 (active['source'] != 'daily' or getattr(character, 'use_llm_decisions', False))):
             active = record['active'] = None
         if active is None:
+            if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+                return True
             if getattr(character, 'use_llm_decisions', False):
                 if record.get('autonomous_failure'):
                     return True
@@ -4118,6 +4122,8 @@ class GameplayController:
                     values = self.graph_manager.G.nodes[current_actor]
                     def compare(value, key, source):
                         prediction = expected.get(key)
+                        if key == 'coordinates_location' and type(value) is tuple and value == prediction:
+                            return None
                         if type(value) in (int, float) and math.isclose(
                             value, prediction, rel_tol=1e-9, abs_tol=1e-9,
                         ):
@@ -4356,6 +4362,12 @@ class GameplayController:
             sink_errors={},
         )
         self._settle_action_outcome(outcome, character, action, feedback=feedback)
+        observe_village = getattr(self, '_village_action_observer', None)
+        if observe_village is not None:
+            try:
+                observe_village(outcome)
+            except WorldIntegrityError as error:
+                self._halt_runtime('economy', str(error), cause=error, attempt_id=attempt_id)
         self._last_action_attempt_id = attempt_id
         self._last_action_result = {'returned_success': bool(raw_success), 'verified_success': success,
                                     'verification_error': verification_error}
@@ -4679,7 +4691,13 @@ class GameplayController:
                         remaining_events.append(event)
                 self.events = remaining_events
 
-            if getattr(self, '_runtime_graph', None) is not None:
+            village = getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None
+            if village:
+                event_results, successful = self.event_handler.process_events_with_receipts(
+                    current_time=VILLAGE_START + timedelta(minutes=5 * self._planning_time),
+                    verify_world=self._assert_event_world,
+                )
+            elif getattr(self, '_runtime_graph', None) is not None:
                 event_results, successful = self.event_handler.process_events_with_receipts(
                     verify_world=self._assert_event_world,
                 )
@@ -4698,8 +4716,9 @@ class GameplayController:
                 self._apply_event_consequences(
                     events, event_results, update_errors, successful_only=True,
                 )
-            self._stage_event_requests(events, update_errors)
-            self._generate_dynamic_events(update_errors)
+            if not village:
+                self._stage_event_requests(events, update_errors)
+                self._generate_dynamic_events(update_errors)
             
         except WorldIntegrityError:
             raise

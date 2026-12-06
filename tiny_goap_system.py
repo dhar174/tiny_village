@@ -28,7 +28,8 @@ What happens: The GOAP planner uses the graph to analyze relationships and prefe
 """
 
 from tiny_types import Goal, Character, GraphManager
-from actions import (Action, Condition, EatAction, WorkAction, FOOD_STOCK_PREFIX, State, food_stock_key, invoke_action,
+from actions import (Action, BuyFoodAction, Condition, EatAction, TradeAction, WorkAction,
+                     FOOD_STOCK_PREFIX, State, food_stock_key, invoke_action,
                      owned_eat_actions, owned_food_balances, _ATTRIBUTE_ALIASES, _canonical_attribute,
                      _AttributeEffect, _resolve_action_entity)
 from uuid import UUID
@@ -682,6 +683,11 @@ class GOAPPlanner:
             raise UnsupportedPlanningAction("A real Action is required")
         eating = type(action) is EatAction
         working = type(action) is WorkAction and action.planning_shift
+        terms = getattr(getattr(self.graph_manager, 'economic_simulation', None), 'village_terms', None)
+        purchasing = (type(action) is BuyFoodAction and terms is not None and action.require_list_price
+                      and action.target == terms.market_id and action.initiator == actor.uuid
+                      and action.unit_price == terms.meal_price and action.quantity == 1
+                      and type(action.purchase_slot) is int and isinstance(action.item_key, UUID))
         if eating and (not isinstance(action.food_id, UUID) or action.expected_hunger_delta is None):
             raise UnsupportedPlanningAction('Planned eating requires a bound food stack')
         for method in ('execute', 'preconditions_met', '_prepare_attribute_effects',
@@ -690,6 +696,8 @@ class GOAPPlanner:
             expected = getattr(Action, method)
             if method == 'execute':
                 expected = EatAction.execute if eating else WorkAction.execute if working else expected
+                if purchasing:
+                    expected = TradeAction.execute
             if getattr(getattr(action, method), '__func__', None) is not expected:
                 raise UnsupportedPlanningAction(f"Unmodelled {method} override")
         conditions = action.preconditions
@@ -730,7 +738,18 @@ class GOAPPlanner:
                 descriptor, actor, actor_node, self.graph_manager)
             if callable(effect.change) or effect.operation == 'legacy-string':
                 raise UnsupportedPlanningAction(f"Unmodelled effect on {effect.attribute!r}")
-            if type(effect.change) not in (int, float) or not math.isfinite(effect.change):
+            point = (terms is not None and type(action) is Action
+                     and effect.attribute == 'coordinates_location' and effect.operation == 'set'
+                     and type(effect.change) is tuple and len(effect.change) == 2
+                     and all(type(axis) is int for axis in effect.change))
+            if point:
+                origins = [c.satisfy_value for c, attribute in model_conditions
+                           if attribute == 'coordinates_location' and c.operator == 'eq']
+                if (len(origins) != 1 or type(origins[0]) is not tuple or len(origins[0]) != 2
+                        or any(type(axis) is not int for axis in origins[0])
+                        or sum(abs(a - b) for a, b in zip(origins[0], effect.change)) != 1):
+                    raise UnsupportedPlanningAction('Movement must advance one tile from its bound origin')
+            if not point and (type(effect.change) not in (int, float) or not math.isfinite(effect.change)):
                 raise UnsupportedPlanningAction("Only finite scalar numeric effects are modelled")
             # Shared validation rejects numeric writes to inventory/location
             # during admission rather than aborting an unrelated valid search.
@@ -747,6 +766,10 @@ class GOAPPlanner:
             model_conditions.append((Condition('Own a meal', stock, None, 1), stock))
             effects.append(_AttributeEffect({'targets': ['initiator'], 'attribute': stock,
                                              'change_value': -1}))
+        if purchasing and [(e.attribute, e.operation, e.change) for e in effects] != [
+            ('wealth_money', 'add', -terms.meal_price)
+        ]:
+            raise UnsupportedPlanningAction('Market projection must match the quoted buyer debit')
         return model_conditions, effects
 
     @staticmethod

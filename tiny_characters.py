@@ -2117,7 +2117,11 @@ class Character:
         memory_mode: str = "full",
         education_credentials=(),
         job_experience_hours=None,
+        actor_id: uuid.UUID | None = None,
+        rng: random.Random | None = None,
     ):
+        if actor_id is not None and not isinstance(actor_id, uuid.UUID):
+            raise TypeError('Character actor_id must be a UUID')
         GraphManager = importlib.import_module("tiny_graph_manager").GraphManager
         self._updating = False  # Flag to prevent recursion
         self._initialized = False  # Flag to prevent recursion
@@ -2136,6 +2140,8 @@ class Character:
             except ImportError as e:
                 raise ValueError("GraphManager instance required and could not import global instance.") from e
         self.graph_manager = graph_manager
+        if actor_id is not None and self.graph_manager.get_node(actor_id):
+            raise ValueError('Character actor_id is already registered')
         if action_system is None:
             action_system = ActionSystem(graph_manager=self.graph_manager)
         self.action_system = action_system
@@ -2303,7 +2309,7 @@ class Character:
             {} if job_experience_hours is None else job_experience_hours)
         self.career_goals = career_goals
         self.short_term_goals = []
-        self._uuid = uuid.uuid4()
+        self._uuid = actor_id if actor_id is not None else uuid.uuid4()
         # Check that character has a unique id
 
         if gametime_manager:
@@ -2328,7 +2334,7 @@ class Character:
         self.romantic_relationships = []
         self.romanceable = romanceable
         self.exclusive_relationship = None
-        self.base_libido = self.calculate_base_libido()
+        self.base_libido = self.calculate_base_libido() if rng is None else self.calculate_base_libido(rng=rng)
         self.monogamy = 0
         self.investment_portfolio = InvestmentPortfolio([])
 
@@ -3701,7 +3707,7 @@ class Character:
         hope += self.get_social_wellbeing()
         return cached_sigmoid_raw_approx_optimized(hope, 100.0)
 
-    def calculate_base_libido(self):
+    def calculate_base_libido(self, *, rng=None):
         """Calculate the base libido based on the character's personality traits"""
         base_libido = 0
         base_libido += self.personality_traits.get_openness()
@@ -3716,7 +3722,7 @@ class Character:
         base_libido += self.get_health_status() / 10
         base_libido += self.get_happiness() / 10
         base_libido += self.get_social_wellbeing() / 10
-        base_libido += random.randint(-4, 4)
+        base_libido += (random if rng is None else rng).randint(-4, 4)
         base_libido += self.get_control() / 10
         base_libido = max(0, base_libido)
         # Scale and normalize the base libido to a range of 0-100.0

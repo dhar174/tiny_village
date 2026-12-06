@@ -739,6 +739,21 @@ class GraphManager(metaclass=_GraphManagerSingleton):
     _instance = None
 
     @classmethod
+    def create_isolated(cls):
+        """Build an explicitly supplied world without adopting or resetting the default graph."""
+        if cls._is_initializing_on_current_thread():
+            raise RuntimeError('Recursive GraphManager initialization')
+        with _graph_construction_lock:
+            _graph_construction_state.active = True
+            try:
+                instance = object.__new__(cls)
+                instance.__initialized = False
+                instance.__init__()
+                return instance
+            finally:
+                _graph_construction_state.active = False
+
+    @classmethod
     def _is_initializing_on_current_thread(cls):
         return getattr(_graph_construction_state, "active", False)
 

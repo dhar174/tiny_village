@@ -1,11 +1,12 @@
 """Connect the live clock and actors to existing inventory and shift transactions."""
 from copy import copy
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from math import floor, isfinite
 from uuid import UUID, uuid4
 
-from actions import (Action, DropItemAction, State, TradeAction, WorkAction,
+from actions import (Action, BuyFoodAction, DropItemAction, State, TradeAction, WorkAction,
                      owned_eat_actions, resolve_registered_actor)
 from runtime_recovery import WorldIntegrityError, note_attempt_failure
 from tiny_items import FoodItem, ItemInventory, ItemObject
@@ -15,6 +16,22 @@ from tiny_jobs import JobManager
 WORK_INTERVAL = 8  # Logical simulation seconds, not wall time or job experience hours.
 MEAL_INTERVAL = 1
 AUTO_MEAL_HUNGER = 70  # Native needs scale.
+VILLAGE_START = datetime(2023, 1, 1, 8)
+VILLAGE_PLAN_SOURCE = 'scenario:village-economy-v1'
+
+
+@dataclass(frozen=True)
+class VillageEconomyTerms:
+    """Opt-in workplace and counterparty terms for the bounded village episode."""
+
+    employer_id: UUID
+    market_id: UUID
+    workshop: tuple[int, int]
+    market: tuple[int, int]
+    wage: int = 10
+    meal_price: int = 5
+    work_energy_minimum: int = 30
+    meal_energy_gain: int = 10
 
 
 def credit_cents(value):
@@ -54,6 +71,7 @@ class _TradeQuote:
     unit_price: float
     seller_after: float
     buyer_after: float
+    purchase_slot: int | None
 
 
 @dataclass(frozen=True)
@@ -80,6 +98,7 @@ class EconomicSimulation:
         self.graph_manager = graph_manager
         self.jobs = JobManager()
         self.elapsed = 0.
+        self.village_terms = None
 
     def advance(self, elapsed):
         if not isfinite(elapsed) or elapsed < self.elapsed:
@@ -108,6 +127,8 @@ class EconomicSimulation:
         return self.jobs.perform_job(actor, **shift)
 
     def due_meal(self, identifier):
+        if self.village_terms is not None:
+            return None  # The episode chooses meals through its one-action turn.
         _, state = self._actor_state(identifier)
         if state['hunger_level'] < AUTO_MEAL_HUNGER or state.get('last_meal_slot', -1) >= self.meal_slot:
             return None
@@ -139,12 +160,27 @@ class EconomicSimulation:
                 and ItemInventory.exact_stock_delta(item.get_quantity(), -quantity))
 
     def _quote_trade(self, seller_id, buyer_id, item_key, quantity=1, unit_price=None,
-                     food_only=False, require_list_price=False):
+                     food_only=False, require_list_price=False, purchase_slot=None):
         """Share validation between a read-only offer and the actual transfer."""
         seller, seller_state = self._actor_state(seller_id)
         buyer, buyer_state = self._actor_state(buyer_id)
         if seller is buyer or type(quantity) is not int or quantity <= 0:
             return None
+        if self.village_terms is not None:
+            terms = self.village_terms
+            if purchase_slot is None:
+                purchase_slot = self.meal_slot
+            if (seller.uuid != terms.market_id or buyer.uuid == terms.employer_id or quantity != 1
+                    or seller_state.get('coordinates_location') != terms.market
+                    or buyer_state.get('coordinates_location') != terms.market
+                    or type(purchase_slot) is not int or purchase_slot != self.meal_slot
+                    or buyer_state.get('last_village_purchase_slot', -1) >= purchase_slot):
+                return None
+            if unit_price is not None and credit_cents(unit_price) != credit_cents(terms.meal_price):
+                return None
+            unit_price, food_only, require_list_price = terms.meal_price, True, True
+        elif purchase_slot is not None:
+            return None  # An episode-bound choice cannot be replayed in the default market.
         source, destination = seller_state.get('inventory'), buyer_state.get('inventory')
         if (not isinstance(source, ItemInventory) or not isinstance(destination, ItemInventory)
                 or source is destination):
@@ -175,27 +211,31 @@ class EconomicSimulation:
         if cost <= 0 or buyer_balance < cost:
             return None
         return _TradeQuote(seller, buyer, source, destination, item, credits(price),
-                           credits(seller_balance + cost), credits(buyer_balance - cost))
+                           credits(seller_balance + cost), credits(buyer_balance - cost), purchase_slot)
 
     def trade_item(self, seller_id, buyer_id, item_key, *, quantity=1, unit_price=None, food_only=False,
-                   require_list_price=False):
+                   require_list_price=False, purchase_slot=None):
         """Commit a new explicit trade, or restore both original stocks and balances."""
         graph = self.graph_manager
         try:
             quote = self._quote_trade(seller_id, buyer_id, item_key, quantity, unit_price,
-                                      food_only, require_list_price)
+                                      food_only, require_list_price, purchase_slot)
             if quote is None:
                 return False
             transferred = _split_stack(quote.item, quantity)
 
-            def settlement(inventory, balance):
-                return Action('Transfer Stock and Credits', [], [
+            def settlement(inventory, balance, slot=None):
+                effects = [
                     {'targets': ['initiator'], 'attribute': 'inventory', 'change_value': inventory},
                     {'targets': ['initiator'], 'attribute': 'wealth_money', 'change_value': f'set:{balance}'},
-                ], graph_manager=graph)
+                ]
+                if slot is not None:
+                    effects.append({'targets': ['initiator'], 'attribute': 'last_village_purchase_slot',
+                                    'change_value': f'set:{slot}'})
+                return Action('Transfer Stock and Credits', [], effects, graph_manager=graph)
 
             batch = ((quote.seller, settlement(quote.source, quote.seller_after)),
-                     (quote.buyer, settlement(quote.destination, quote.buyer_after)))
+                     (quote.buyer, settlement(quote.destination, quote.buyer_after, quote.purchase_slot)))
             with quote.source._item_action_change(((quote.item, quantity),), None):
                 with quote.destination._item_action_change((), transferred):
                     if not Action.execute_atomic_actor_batch(batch, graph):
@@ -361,9 +401,13 @@ class EconomicSimulation:
                         except (KeyError, TypeError, ValueError, OverflowError):
                             continue
                         if quote is not None:
-                            action = TradeAction(seller.uuid, item.uuid, actor.uuid, unit_price=quote.unit_price,
-                                                 require_list_price=True, graph_manager=graph)
+                            if self.village_terms is not None:
+                                action = BuyFoodAction.for_village_offer(quote, graph)
+                            else:
+                                action = TradeAction(seller.uuid, item.uuid, actor.uuid, unit_price=quote.unit_price,
+                                                     require_list_price=True, graph_manager=graph)
                             offer(action, 'buy_food' if isinstance(item, FoodItem) else 'trade_goods',
                                   f'Buy 1 {item.name} from {seller.name} for {quote.unit_price:g} credits',
-                                  seller.uuid, item.uuid, credit_cents(quote.unit_price))
+                                  seller.uuid, item.uuid, credit_cents(quote.unit_price),
+                                  *((quote.purchase_slot,) if quote.purchase_slot is not None else ()))
         return EconomicView(dict(state), counts, tuple(rows), tuple(offers[key] for key in sorted(offers)))

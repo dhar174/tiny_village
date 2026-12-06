@@ -35,6 +35,7 @@ PROFILES = {
                 'tests.test_action_execution_integration', 'tests.test_tiny_jobs',
                 'tests.test_tiny_items_interactions', 'tests.test_economic_integration',
                 'tests.test_economic_decisions']),
+             ('village-economy', 'unittest', ['tests.test_village_economy_scenario']),
              ('strategy', 'unittest', ['tests.test_strategy_scale_contracts',
               'tests.test_strategy_goap_integration', 'tests.test_strategy_manager_event_planning',
               'tests.test_prompt_context_failures',
