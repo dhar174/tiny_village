@@ -193,3 +193,77 @@ assert not any(isinstance(action, DropItemAction) for action in strategy.get_dai
 assert not controller._execute_single_action(character, DropItemAction(stock.uuid, graph_manager=graph))
 assert stock.quantity == 3 and not graph.objects
 ''')
+
+    def test_work_offer_requires_settleable_authoritative_state(self):
+        self.run_world('''
+from actions import WorkAction
+from tiny_items import ItemInventory
+from tiny_jobs import JobManager
+JobManager().assign_character_to_job(character, 'Farmer')
+set_value('energy', 80)
+set_value('wealth_money', 20)
+set_value('inventory', ItemInventory())
+node = graph.G.nodes[character]
+assert any(isinstance(action, WorkAction) for action in strategy.get_daily_actions(character))
+native = node.pop('inventory')
+assert not any(isinstance(action, WorkAction) for action in strategy.get_daily_actions(character)), 'a goods shift needs native stock'
+node['inventory'] = native
+node['wealth_money'] = 20.001
+assert not any(isinstance(action, WorkAction) for action in strategy.get_daily_actions(character)), 'an inexact balance cannot settle'
+''')
+
+    def test_three_actor_stock_alias_cannot_be_offered_or_traded(self):
+        self.run_world('''
+from actions import TradeAction
+from tiny_items import FoodItem, ItemInventory
+set_value('inventory', ItemInventory())
+set_value('wealth_money', 20)
+def register(name):
+    peer = Character(name, 30, graph_manager=graph, memory_mode='basic',
+                     gametime_manager=controller.gametime_manager,
+                     personality_traits=character.personality_traits.to_dict())
+    controller.characters[peer.uuid] = peer
+    return peer
+seller, other = register('Seller'), register('Third actor')
+shared = FoodItem('Apple', '', 3, True, 1, 3, seller.action_system, calories=100)
+for peer in (seller, other):
+    apply_attribute_change(peer, graph, 'inventory', lambda _: ItemInventory(food_items=[shared]))
+assert not any(isinstance(action, TradeAction) for action in strategy.get_daily_actions(character)), 'seller stock is aliased'
+assert not controller._execute_single_action(character, TradeAction(seller.uuid, shared.uuid, graph_manager=graph))
+assert shared.quantity == 3 and graph.G.nodes[character]['wealth_money'] == 20
+''')
+
+    def test_choice_revalidation_integrity_fault_halts_without_fallback(self):
+        self.run_world('''
+import json
+from unittest.mock import Mock
+from actions import TradeAction
+from tiny_items import FoodItem, ItemInventory
+from tiny_prompt_builder import PromptBuilder
+from tiny_output_interpreter import OutputInterpreter
+import tiny_strategy_manager
+seller = Character('Seller outside roster', 30, graph_manager=graph, memory_mode='basic',
+                   gametime_manager=controller.gametime_manager,
+                   personality_traits=character.personality_traits.to_dict())
+stock = FoodItem('Apple', '', 3, True, 1, 3, seller.action_system, calories=100)
+apply_attribute_change(seller, graph, 'inventory', lambda _: ItemInventory(food_items=[stock]))
+set_value('inventory', ItemInventory())
+set_value('wealth_money', 20)
+set_value('energy', 45)
+set_value('hunger_level', 30)
+trade, = [action for action in strategy.get_daily_actions(character) if isinstance(action, TradeAction)]
+def reply(*args):
+    seller.graph_manager = None
+    return [json.dumps({'action': 'buy_food', 'parameters': {'choice_id': trade.choice_id}})]
+provider = Mock(spec_set=['input_to_model'])
+provider.input_to_model.side_effect = reply
+strategy.brain_io = provider
+strategy.output_interpreter = OutputInterpreter(graph_manager=graph)
+strategy.use_llm = character.use_llm_decisions = True
+with patch.object(tiny_strategy_manager, 'PromptBuilder', PromptBuilder):
+    controller.update_game_state(1)
+provider.input_to_model.assert_called_once()
+assert controller._runtime_halted(), 'integrity fault was treated as fallback'
+assert graph.G.nodes[character]['wealth_money'] == 20 and stock.quantity == 3
+assert not controller.action_resolver.execution_history
+''')
