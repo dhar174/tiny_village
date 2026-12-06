@@ -348,7 +348,6 @@ def run_profile(profile, artifacts):
                           TINY_TEST_ARTIFACT_DIR=str(artifacts/'children'))
         for name, kind, selectors in PROFILES[profile]:
             if profile == 'core' and name != 'world-execution':
-                summary['batches'][name]['status'] = 'PASS'
                 continue
             directory = artifacts/'batches'/name
             report = directory/'result.json'
