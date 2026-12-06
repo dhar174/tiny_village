@@ -260,9 +260,16 @@ provider.input_to_model.side_effect = reply
 strategy.brain_io = provider
 strategy.output_interpreter = OutputInterpreter(graph_manager=graph)
 strategy.use_llm = character.use_llm_decisions = True
-with patch.object(tiny_strategy_manager, 'PromptBuilder', PromptBuilder):
-    controller.update_game_state(1)
-provider.input_to_model.assert_called_once()
+# This case tests real offer revalidation and the actor-update fault lane.
+# Keep unrelated scheduled events and optional prompt formatting out of it.
+with (
+    patch.object(tiny_strategy_manager, 'PromptBuilder', PromptBuilder),
+    patch.object(PromptBuilder, 'generate_decision_prompt', return_value='Choose the listed trade'),
+    patch.object(controller, '_process_events_and_drive_strategy', return_value=None),
+):
+    controller.update_game_state(controller._action_interval)
+assert provider.input_to_model.call_count == 1, (controller._runtime_halted(),
+                                                  controller.get_plan_execution_state(character))
 assert controller._runtime_halted(), 'integrity fault was treated as fallback'
 assert graph.G.nodes[character]['wealth_money'] == 20 and stock.quantity == 3
 assert not controller.action_resolver.execution_history
