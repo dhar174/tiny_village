@@ -424,6 +424,13 @@ class FewShotExampleManager:
 
 class OutputSchema:
     """Defines structured output schemas for LLM responses."""
+
+    @staticmethod
+    def get_bound_choice_schema() -> str:
+        return ('Return exactly one JSON object. For a listed economic action use '
+                '{"action":"<action>","parameters":{"choice_id":"<choice_id>"}} '
+                'with its exact action and ID. For another listed action use '
+                '{"action":"<action>","parameters":{}}.')
     
     @staticmethod
     def get_decision_schema() -> str:
@@ -2292,9 +2299,7 @@ class PromptBuilder:
             result += f"- {choice['label']} (action: {choice['kind']}, choice_id: {choice['choice_id']})\n"
         if not inventory['choices']:
             return result + '- None\n'
-        return (result + 'For an economic choice, return its exact action and choice_id in JSON, '
-                'for example {"action":"<action>","parameters":{"choice_id":"<choice_id>"}}. '
-                'Do not invent quantities or select an unlisted item.\n')
+        return result + 'Do not invent quantities or select an unlisted item.\n'
 
     def __init__(self, character, memory_manager=None, graph_manager=None) -> None:
         """Initialize the builder for ``character``."""
@@ -2778,7 +2783,9 @@ class PromptBuilder:
             action_name = action.replace("_", " ").title().replace(" ", "_")
             prompt += f"{i}. {descriptor} to {action_name}.\n"
         # Add structured output format instructions
-        if output_format == "json":
+        if 'choices' in inventory:
+            prompt += f"\n\n{OutputSchema.get_bound_choice_schema()}"
+        elif output_format == "json":
             prompt += f"\n\n{OutputSchema.get_decision_schema()}"
         else:
             prompt += f"\n\n{OutputSchema.get_routine_schema()}"
@@ -2975,7 +2982,9 @@ class PromptBuilder:
         prompt += f"Consider both immediate urgency and strategic value."
 
         # Add structured output format instructions
-        if output_format == "json":
+        if 'choices' in inventory:
+            prompt += f"\n\n{OutputSchema.get_bound_choice_schema()}"
+        elif output_format == "json":
             prompt += f"\n\n{OutputSchema.get_decision_schema()}"
         else:
             prompt += f"\n\n{OutputSchema.get_routine_schema()}"

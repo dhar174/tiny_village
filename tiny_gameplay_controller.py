@@ -2766,9 +2766,6 @@ class GameplayController:
         for character in characters:
             try:
                 # Add character as a node in the graph
-                if self.graph_manager:
-                    self.graph_manager.add_character_node(character)
-
                 # Add character to map controller with random starting position
                 screen_width = self.config.get("screen_width", 800)
                 screen_height = self.config.get("screen_height", 600)
@@ -2779,6 +2776,13 @@ class GameplayController:
                     character.location.get_coordinates() if self.headless
                     else pygame.math.Vector2(start_x, start_y)
                 )
+                if self.graph_manager:
+                    # The private spawn region is registered once, at the same point the renderer starts from.
+                    if not self.headless:
+                        character.location.set_coordinates(*character.position)
+                    self.graph_manager.add_location_node(character.location)
+                    self.graph_manager.add_character_node(character)
+                    self.graph_manager.update_location(character, character.position)
                 character.color = (
                     random.randint(100, 255),
                     random.randint(100, 255),

@@ -1007,7 +1007,7 @@ class StrategyManager:
         potential_actions.append(exercise_action)
 
         inventory = self.get_character_planning_state(character).get('inventory')
-        potential_actions.extend(owned_eat_actions(inventory, self.graph_manager)[:2])
+        potential_actions.extend(owned_eat_actions(inventory, self.graph_manager, actor=character)[:2])
 
         # Sleep Action
         if char_location_name == "Home":
@@ -1621,7 +1621,7 @@ class StrategyManager:
         candidates = [action for action in self._build_daily_action_candidates(actor)
                       if not isinstance(action, OwnedEatAction)]
         inventory = self.get_character_planning_state(actor).get('inventory')
-        candidates.extend(owned_eat_actions(inventory, self.graph_manager))
+        candidates.extend(owned_eat_actions(inventory, self.graph_manager, actor=actor))
         if self.graph_manager is not None:
             candidates.extend(action for action in self._convert_actions_to_objects(
                 self.graph_manager.get_possible_actions(actor))

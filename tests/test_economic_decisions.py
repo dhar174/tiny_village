@@ -6,6 +6,95 @@ from tests.test_graph_initialization import FreshPythonTestCase
 class TestEconomicDecisions(FreshPythonTestCase):
     run_world = test_active_plan_execution.TestActivePlanExecution.run_world
 
+    def test_model_adapter_preserves_bound_choice_wire_format(self):
+        self.run_world('''
+from unittest.mock import Mock
+import tiny_brain_io
+from tiny_prompt_builder import PromptBuilder
+builder = PromptBuilder(character, graph_manager=graph)
+prompt = builder.generate_daily_routine_prompt('morning', 'clear', actions=[],
+    include_few_shot_examples=False, include_memories=False)
+adapter = tiny_brain_io.TinyBrainIO.__new__(tiny_brain_io.TinyBrainIO)
+adapter.model_name, adapter.model_special_args, adapter.device = 'local-transformer', {}, 'cpu'
+adapter.tokenizer, adapter.model = Mock(), Mock()
+adapter.model.generate.return_value = ['response']
+adapter.tokenizer.decode.return_value = '{"action":"drop_item","parameters":{"choice_id":"id"}}'
+with patch.object(tiny_brain_io, 'TRANSFORMERS_AVAILABLE', True):
+    [(answer, _)] = adapter.input_to_model([prompt])
+encoded = adapter.tokenizer.encode.call_args.args[0]
+assert '"parameters":{"choice_id":"<choice_id>"}' in encoded
+assert '**Decision:** [chosen_action]' not in encoded
+assert adapter.model.generate.call_args.kwargs['max_new_tokens'] >= 128
+assert answer == '{"action":"drop_item","parameters":{"choice_id":"id"}}'
+''')
+
+    def test_spawned_actor_can_drop_and_graph_movement_invalidates_offer(self):
+        self.run_world('''
+from actions import DropItemAction
+from tiny_locations import Location
+node = graph.G.nodes[character]
+home = graph.get_location(character.location.uuid)
+assert home is character.location, 'controller must register the spawn location'
+assert node['coordinates_location'] == tuple(character.position)
+offer = next(a for a in strategy.get_daily_actions(character) if isinstance(a, DropItemAction))
+x, y = node['coordinates_location']
+square = Location('Test square', x+10, y+10, 4, 4, character.action_system)
+graph.add_location_node(square)
+graph.update_location(character, (x+11, y+11))
+assert node['coordinates_location'] == character.coordinates_location == (x+11, y+11)
+assert not controller._execute_single_action(character, offer)
+fresh = next(a for a in strategy.get_daily_actions(character) if isinstance(a, DropItemAction))
+assert controller._execute_single_action(character, fresh)
+dropped, = graph.objects.values()
+assert graph.get_item(dropped.uuid) is graph.get_item(dropped.name) is dropped
+assert graph.node_type_resolver(graph.G.nodes[dropped]) is dropped
+assert graph.G[square][dropped]['location_item']['item_at_location']
+''')
+
+    def test_live_meals_recheck_ownership_and_exact_stock_unit(self):
+        self.run_world('''
+from actions import EatAction
+from tiny_items import FoodItem, ItemInventory
+peer = Character('Shared owner', 30, graph_manager=graph, memory_mode='basic',
+                 gametime_manager=controller.gametime_manager,
+                 personality_traits=character.personality_traits.to_dict())
+food = FoodItem('Pear', '', 2, True, 1, 2, character.action_system, calories=100)
+set_value('inventory', ItemInventory(food_items=[food]))
+set_value('hunger_level', 80)
+offer = next(a for a in strategy.get_daily_actions(character) if isinstance(a, EatAction))
+apply_attribute_change(peer, graph, 'inventory', lambda _: ItemInventory(food_items=[food]))
+assert not controller._execute_single_action(character, offer)
+assert controller.economic_simulation.due_meal(character) is None
+assert not any(isinstance(a, EatAction) for a in strategy._get_planning_actions(character))
+apply_attribute_change(peer, graph, 'inventory', lambda _: ItemInventory())
+food.set_quantity(float(2**54))
+assert not any(isinstance(a, EatAction) for a in strategy.get_daily_actions(character))
+assert not controller._execute_single_action(character, EatAction.for_item(food, graph_manager=graph))
+assert food.quantity == float(2**54) and character.hunger_level == 80
+''')
+
+    def test_third_actor_sharing_empty_bag_blocks_trade_and_production(self):
+        self.run_world('''
+from actions import TradeAction, WorkAction
+from tiny_items import FoodItem, ItemInventory
+from tiny_jobs import JobManager
+def actor(name):
+    return Character(name, 30, graph_manager=graph, memory_mode='basic',
+                     gametime_manager=controller.gametime_manager,
+                     personality_traits=character.personality_traits.to_dict())
+seller, peer = actor('Seller'), actor('Bag peer')
+stock = FoodItem('Pear', '', 2, True, 1, 2, seller.action_system, calories=100)
+bag = ItemInventory()
+set_value('inventory', bag); set_value('wealth_money', 20); set_value('energy', 80)
+apply_attribute_change(peer, graph, 'inventory', lambda _: bag)
+apply_attribute_change(seller, graph, 'inventory', lambda _: ItemInventory(food_items=[stock]))
+JobManager().assign_character_to_job(character, 'Farmer')
+assert not any(isinstance(a, (TradeAction, WorkAction)) for a in strategy.get_daily_actions(character))
+assert not controller._execute_single_action(character, TradeAction(seller.uuid, stock.uuid, graph_manager=graph))
+assert not controller._execute_single_action(character, WorkAction(graph_manager=graph))
+assert not bag.get_all_items() and stock.quantity == 2 and character.wealth_money == 20
+''')
+
     def test_choices_share_authoritative_stock_and_exact_prompt_bindings(self):
         self.run_world('''
 import json
@@ -111,6 +200,8 @@ assert all(item.uuid != stock.uuid and item.get_name() == 'Apple' and item.get_c
            and item.coordinates_location == (2, 3) and graph.resolve_node(item.uuid, 'object') is item
            and graph.G[room][item]['location_item']['item_at_location'] for item in ground)
 assert sorted(item.quantity for item in ground) == [1, 2]
+assert graph.get_item('Apple') is None, 'ambiguous display names must not select a world item'
+assert all(graph.get_item(item.uuid) is item for item in ground)
 assert node['wealth_money'] == 5 and node['hunger_level'] == 45
 ''')
 

@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from fractions import Fraction
 from enum import unique
 import importlib
 import logging
@@ -667,6 +668,12 @@ class QuestItem(_TypedItem):
 
 
 class ItemInventory:
+    @classmethod
+    def exact_stock_delta(cls, value, change):
+        value = cls._checked_quantity(value)
+        after = cls._checked_quantity(value + change)
+        return Fraction(str(after)) - Fraction(str(value)) == Fraction(str(change))
+
     _CATEGORY_FIELDS = {
         "food": "food_items",
         "clothing": "clothing_items",
@@ -801,6 +808,8 @@ class ItemInventory:
             quantity = self._checked_quantity(item.get_quantity())
             if id(item) not in sources or not 0 < self._checked_quantity(amount) <= quantity:
                 raise ValueError('Item action requires the full owned quantity')
+            if not self.exact_stock_delta(quantity, -amount):
+                raise ValueError('Item debit cannot be represented exactly')
             updates.append((item, quantity - amount))
         quantities = [(item, item.get_quantity()) for item in stacks]
         try:
@@ -815,6 +824,8 @@ class ItemInventory:
                 bucket = getattr(self, self._CATEGORY_FIELDS[self._category(output.item_type) or 'misc'])
                 match = next((item for item in bucket
                               if self._stack_signature(item) == self._stack_signature(output)), None)
+                if match is not None and not self.exact_stock_delta(match.get_quantity(), output.get_quantity()):
+                    raise ValueError('Item credit cannot be represented exactly')
                 expected = output.get_quantity() + (match.get_quantity() if match is not None else 0)
                 credited = match if match is not None else output
                 self.add_item(output)

@@ -2,7 +2,6 @@
 from copy import copy
 from dataclasses import dataclass
 from decimal import Decimal
-from fractions import Fraction
 from math import floor, isfinite
 from uuid import UUID, uuid4
 
@@ -34,12 +33,6 @@ def credits(cents):
     if credit_cents(value) != cents:
         raise ValueError('Credit amount cannot be represented exactly in the graph')
     return value
-
-
-def _exact_stock_delta(value, change):
-    value = ItemInventory._checked_quantity(value)
-    after = ItemInventory._checked_quantity(value + change)
-    return Fraction(str(after)) - Fraction(str(value)) == change
 
 
 def _split_stack(item, quantity):
@@ -118,7 +111,7 @@ class EconomicSimulation:
         _, state = self._actor_state(identifier)
         if state['hunger_level'] < AUTO_MEAL_HUNGER or state.get('last_meal_slot', -1) >= self.meal_slot:
             return None
-        actions = owned_eat_actions(state.get('inventory'), self.graph_manager)
+        actions = owned_eat_actions(state.get('inventory'), self.graph_manager, actor=identifier)
         return actions[0] if actions else None
 
     def item_availability(self):
@@ -139,7 +132,7 @@ class EconomicSimulation:
         return (type(quantity) is int and quantity > 0 and item.usability
                 and ItemInventory._checked_quantity(item.get_quantity()) >= quantity
                 and item.uuid not in (state.get('equipped_tool_id'), state.get('worn_clothing_id'))
-                and _exact_stock_delta(item.get_quantity(), -quantity))
+                and ItemInventory.exact_stock_delta(item.get_quantity(), -quantity))
 
     def _quote_trade(self, seller_id, buyer_id, item_key, quantity=1, unit_price=None,
                      food_only=False, require_list_price=False):
@@ -152,14 +145,8 @@ class EconomicSimulation:
         if (not isinstance(source, ItemInventory) or not isinstance(destination, ItemInventory)
                 or source is destination):
             return None
-        source_items, destination_items = source.get_all_items(), destination.get_all_items()
-        source._distinct_stack_ids(source_items)
-        destination._distinct_stack_ids(destination_items)
-        source_ids = {item.uuid for item in source_items}
-        destination_ids = {item.uuid for item in destination_items}
-        if (len(source_ids) != len(source_items) or len(destination_ids) != len(destination_items)
-                or source_ids & self._other_stock_ids(seller)
-                or destination_ids & self._other_stock_ids(buyer)):
+        source_items = source.get_all_items()
+        if not self.inventory_is_exclusive(seller, source) or not self.inventory_is_exclusive(buyer, destination):
             return None
         items = source.get_food_items() if food_only else source_items
         item_class = FoodItem if food_only else ItemObject
@@ -173,7 +160,7 @@ class EconomicSimulation:
         bucket = getattr(destination, ItemInventory._CATEGORY_FIELDS[category])
         signature = ItemInventory._stack_signature(item)
         matching = next((stock for stock in bucket if ItemInventory._stack_signature(stock) == signature), None)
-        if matching is not None and not _exact_stock_delta(matching.get_quantity(), quantity):
+        if matching is not None and not ItemInventory.exact_stock_delta(matching.get_quantity(), quantity):
             return None
         price = credit_cents(item.get_value() if unit_price is None else unit_price)
         if require_list_price and price != credit_cents(item.get_value()):
@@ -225,16 +212,23 @@ class EconomicSimulation:
                      if location in self.graph_manager.G and location.contains_point(*point)]
         return (locations[0], tuple(point)) if len(locations) == 1 else None
 
-    def _other_stock_ids(self, actor):
-        result = set()
+    def inventory_is_exclusive(self, identifier, inventory):
+        actor, state = self._actor_state(identifier)
+        if not isinstance(inventory, ItemInventory) or state.get('inventory') is not inventory:
+            return False
+        items = inventory.get_all_items()
+        ids = {item.uuid for item in items}
+        if len(ids) != len(items):
+            return False
         for other in self.graph_manager.characters.values():
             if other is actor:
                 continue
             _, other_state = self._actor_state(other)
-            inventory = other_state.get('inventory')
-            if isinstance(inventory, ItemInventory):
-                result.update(item.uuid for item in inventory.get_all_items())
-        return result
+            theirs = other_state.get('inventory')
+            if (theirs is inventory or isinstance(theirs, ItemInventory)
+                    and any(item.uuid in ids for item in theirs.get_all_items())):
+                return False
+        return True
 
     def drop_item(self, identifier, item_id, quantity, *, placement=None):
         """Move exact owned units into the authoritative graph or restore both sides."""
@@ -252,7 +246,7 @@ class EconomicSimulation:
             if len(items) != 1 or not self._movable(items[0], state, quantity):
                 return False
             item = items[0]
-            if item_id in self._other_stock_ids(actor) or graph.world_state.has_node(item_id):
+            if not self.inventory_is_exclusive(actor, inventory) or graph.world_state.has_node(item_id):
                 return False
             location, point = destination
             dropped = _split_stack(item, quantity)
@@ -265,7 +259,7 @@ class EconomicSimulation:
                 raise WorldIntegrityError('New ground stack identity is already registered')
             with inventory._item_action_change(((item, quantity),), None):
                 try:
-                    world.add_object_node(dropped, registry_key=dropped.uuid)
+                    graph.add_object_node(dropped, registry_key=dropped.uuid)
                     graph.add_location_item_edge(location, dropped, 1, 1)
                     if (graph.objects.get(dropped.uuid) is not dropped
                             or graph.G.nodes[dropped].get('coordinates_location') != point
@@ -276,7 +270,7 @@ class EconomicSimulation:
                 except Exception as error:
                     try:
                         if dropped in graph.G:
-                            world.remove_node(dropped)
+                            graph.remove_object_node(dropped)
                         if (graph.world_state is not world or graph.G is not world.graph
                                 or dropped in graph.G or dropped.uuid in graph.objects):
                             raise RuntimeError('Ground registration could not be restored')
@@ -308,12 +302,7 @@ class EconomicSimulation:
         if isinstance(inventory, ItemInventory):
             placement = self._ground_placement(state)
             items = inventory.get_all_items()
-            try:
-                inventory._distinct_stack_ids(items)
-                unique = len({item.uuid for item in items}) == len(items)
-            except ValueError:
-                unique = False
-            other_stock_ids = self._other_stock_ids(actor) if unique else set()
+            unique = self.inventory_is_exclusive(actor, inventory)
             listed = set()
             for item in sorted(items, key=lambda stack: (stack.get_name(), str(stack.uuid))):
                 try:
@@ -325,7 +314,7 @@ class EconomicSimulation:
                     rows.append({'stack_id': str(item.uuid), 'name': item.name,
                                  'category': category, 'quantity': quantity})
                     counts[category] = counts.get(category, 0) + quantity
-                    if (unique and placement is not None and item.uuid not in other_stock_ids
+                    if (unique and placement is not None
                             and self._movable(item, state, 1)
                             and not graph.world_state.has_node(item.uuid)):
                         offer(DropItemAction(item.uuid, actor.uuid, placement=placement, graph_manager=graph),
@@ -334,7 +323,7 @@ class EconomicSimulation:
                     continue
             if unique and state.get('last_meal_slot', -1) < self.meal_slot:
                 for eat in owned_eat_actions(inventory, graph):
-                    if eat.food_id not in other_stock_ids and eat.preconditions_met(State(state)):
+                    if eat.preconditions_met(State(state)):
                         eat.offered_slot = self.meal_slot
                         offer(eat, 'eat_food', eat.name, eat.food_id, self.meal_slot)
             if unique:

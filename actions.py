@@ -1854,6 +1854,7 @@ def _eligible_food(inventory):
         return []
     return [item for item in inventory.get_food_items()
             if isinstance(item, FoodItem) and _usable_stock(item)
+            and ItemInventory.exact_stock_delta(item.get_quantity(), -1)
             and _food_hunger_delta(item) is not None]
 
 
@@ -1885,7 +1886,10 @@ def owned_food_balances(inventory):
     return {key: quantity for key, quantity in balances.items() if key not in ambiguous}
 
 
-def owned_eat_actions(inventory, graph_manager, *, cost=0.05):
+def owned_eat_actions(inventory, graph_manager, *, cost=0.05, actor=None):
+    economy = getattr(graph_manager, 'economic_simulation', None)
+    if actor is not None and economy is not None and not economy.inventory_is_exclusive(actor, inventory):
+        return []
     balances = owned_food_balances(inventory)
     return [EatAction.for_item(item, graph_manager=graph_manager, cost=cost)
             for item in _eligible_food(inventory)
@@ -1919,6 +1923,9 @@ class _OwnedInventoryAction(Action):
             inventory = (state.get('inventory') if getattr(manager, 'economic_simulation', None) is not None
                          else state.get('inventory', getattr(actor, 'inventory', None)))
             if not isinstance(inventory, ItemInventory) or not self.preconditions_met(State(state)):
+                return False
+            economy = getattr(manager, 'economic_simulation', None)
+            if economy is not None and not economy.inventory_is_exclusive(actor, inventory):
                 return False
             debits, output, effects = self._prepare_item_use(inventory, state)
             effects = [*effects, *self._usage_effects(state, manager)]

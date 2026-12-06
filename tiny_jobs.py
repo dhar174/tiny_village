@@ -776,7 +776,8 @@ class JobManager:
         issued = credits(credit_cents(state.get('work_wages_credited', 0)) + credit_cents(wages))
         inventory = state.get('inventory')
         if shift.goods and (not isinstance(inventory, ItemInventory)
-                            or any(name != 'food' for name, _ in shift.goods)):
+                            or any(name != 'food' for name, _ in shift.goods)
+                            or economy is not None and not economy.inventory_is_exclusive(character, inventory)):
             raise ValueError('Work cannot deposit its goods in a native inventory')
         return state, role, shift, wages, occurrence, experience, balance, issued, inventory
 

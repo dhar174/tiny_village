@@ -238,7 +238,6 @@ class MapController:
         self.info_timeout = 5.0  # How long to show info panels
         # Building management - convert legacy building data to Building objects
         self.buildings = []  # List of Building objects
-        self.location_manager = None  # Will be set if LocationManager is used
         self._initialize_buildings()
     
     def _load_map_image_safely(self, map_image_path):
@@ -949,10 +948,13 @@ class MapController:
             modified_speed = character.speed * movement_modifier
             
             if direction.length() < modified_speed * dt:
-                character.position = next_node
+                character.position = pygame.math.Vector2(next_node)
                 character.path.pop(0)
             else:
                 character.position += direction.normalize() * modified_speed * dt
+            graph = getattr(character, 'graph_manager', None)
+            if graph is not None and getattr(graph, 'economic_simulation', None) is not None:
+                graph.update_location(character, character.position)
 
     def is_character(self, position):
         # Let the actor that paints the visible pixel win over any foot radius.

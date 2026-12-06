@@ -8,6 +8,8 @@
 - An economic prompt response supplies the displayed action and `parameters.choice_id` only. Exact IDs bind actors, stock and the relevant quote, work slot, meal slot or drop position. A changed offer is refused. An unbound direct native action still follows its own transaction contract. A trade quote is advisory and is not a reservation.
 - Display one-unit purchases at the listed price through the existing trade checks and transfer. Direct parties may still supply an explicit price through the #198 API. No market funding or scheduling policy is introduced here.
 - A drop subtracts owned stock and creates a new typed graph object at the actor's graph position within one registered location. The new stack has its own UUID and the location–item relation. The original world object's name cannot be overwritten by a same-named stack. Rollback removes partial placement and restores the stock. Unverified restoration halts the tick through the existing recovery lane. Drops do not spend money or change needs.
+- Controller spawn registers the actor's starting location. Visual movement publishes the actual map point through GraphManager, so moving invalidates a bound drop. Dropped stacks are readable by UUID or an unambiguous display name.
+- Owning an inventory requires an exclusive container and stack identities even when the container is empty. Live actions recheck ownership at settlement. Quantity transactions refuse changes the native numeric type cannot represent exactly. Both live prompt styles use one JSON response contract, and the model adapter preserves it and allows a bounded 256-token response.
 
 ## Verification and handoff
 
