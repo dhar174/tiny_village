@@ -790,12 +790,12 @@ class ItemInventory:
         if not debits and output is None:
             yield
             return
-        buckets = [(getattr(self, field), tuple(getattr(self, field)))
+        buckets = [(field, getattr(self, field), tuple(getattr(self, field)))
                    for field in self._CATEGORY_FIELDS.values()]
-        stacks = [item for _, snapshot in buckets for item in snapshot]
+        stacks = [item for _, _, snapshot in buckets for item in snapshot]
         self._distinct_stack_ids(stacks)
         self._distinct_stack_ids(item for item, _ in debits)
-        sources = {id(item): bucket for bucket, snapshot in buckets for item in snapshot}
+        sources = {id(item): bucket for _, bucket, snapshot in buckets for item in snapshot}
         updates = []
         for item, amount in debits:
             quantity = self._checked_quantity(item.get_quantity())
@@ -806,21 +806,33 @@ class ItemInventory:
         try:
             for item, remaining in updates:
                 item.set_quantity(remaining)
+                if item.get_quantity() != remaining:
+                    raise RuntimeError('Inventory debit was not applied')
                 if remaining == 0:
                     bucket = sources[id(item)]
                     del bucket[next(i for i, current in enumerate(bucket) if current is item)]
             if output is not None:
+                bucket = getattr(self, self._CATEGORY_FIELDS[self._category(output.item_type) or 'misc'])
+                match = next((item for item in bucket
+                              if self._stack_signature(item) == self._stack_signature(output)), None)
+                expected = output.get_quantity() + (match.get_quantity() if match is not None else 0)
+                credited = match if match is not None else output
                 self.add_item(output)
+                if not any(item is credited for item in bucket) or credited.get_quantity() != expected:
+                    raise RuntimeError('Inventory credit was not applied')
             yield
         except Exception as error:
             try:
                 for item, quantity in quantities:
                     item.quantity = quantity
-                for bucket, snapshot in buckets:
+                for field, bucket, snapshot in buckets:
                     bucket[:] = snapshot
+                    if getattr(self, field) is not bucket:
+                        setattr(self, field, bucket)
                 if (any(item.get_quantity() is not quantity for item, quantity in quantities)
-                        or any(tuple(map(id, bucket)) != tuple(map(id, snapshot))
-                               for bucket, snapshot in buckets)):
+                        or any(getattr(self, field) is not bucket
+                               or tuple(map(id, bucket)) != tuple(map(id, snapshot))
+                               for field, bucket, snapshot in buckets)):
                     raise RuntimeError('Original inventory state could not be restored')
             except Exception as restoration_error:
                 raise WorldIntegrityError('Item action could not restore its inventory',

@@ -28,7 +28,7 @@ for object_energy in (20, 40):
 print({'sequential_energy': [20, 15, 25], 'writes': 2})
 """)
 
-    def test_market_reward_is_not_lost_by_following_action(self):
+    def test_market_notification_does_not_mint_credits(self):
         self.run_world("""
 from unittest.mock import patch
 from tiny_utility_functions import native_character_state
@@ -38,15 +38,14 @@ with patch('tiny_gameplay_controller.random.randint', return_value=3) as random_
     patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute)
 ) as writes:
     controller._update_economic_state_from_event('market')
-    assert character.wealth_money == node['wealth_money'] == 23
-    assert native_character_state(character, graph)['wealth_money'] == 23
+    assert character.wealth_money == node['wealth_money'] == 20
+    assert native_character_state(character, graph)['wealth_money'] == 20
     action = Action('Earn', [], [{'targets': ['initiator'],
         'attribute': 'money', 'change_value': 10}], initiator=character, graph_manager=graph)
     assert action.execute()
-    assert character.wealth_money == node['wealth_money'] == 33
-    assert [c.args for c in writes.call_args_list] == [
-        (character, 'wealth_money', 23), (character, 'wealth_money', 33)]
-    random_reward.assert_called_once_with(1, 5)
+    assert character.wealth_money == node['wealth_money'] == 30
+    assert [c.args for c in writes.call_args_list] == [(character, 'wealth_money', 30)]
+    random_reward.assert_not_called()
 print({'market_and_action': [20, 23, 33]})
 """)
 
@@ -173,10 +172,19 @@ assert graph.G.nodes[other]['energy'] == other.energy == 17
 assert graph.G.nodes[other]['wealth_money'] == other.wealth_money == 23
 """)
 
-    def test_building_fees_effects_and_failures_use_authoritative_fields(self):
-        self.run_world("""
+    def test_standalone_building_fees_effects_and_failures_use_authoritative_fields(self):
+        self.run_python("""
 from unittest.mock import patch
 from tiny_building_manager import BuildingManager, BuildingService
+from tiny_characters import Character
+from tiny_graph_manager import GraphManager
+from tiny_time_manager import GameCalendar, GameTimeManager
+graph = GraphManager()
+character = Character('ClinicVisitor', 30, graph_manager=graph, memory_mode='basic',
+    gametime_manager=GameTimeManager(GameCalendar()),
+    personality_traits=dict.fromkeys(
+        ('openness', 'conscientiousness', 'extraversion', 'agreeableness', 'neuroticism'), 5))
+assert getattr(graph, 'economic_simulation', None) is None
 manager = BuildingManager()
 service = BuildingService('Recovery', cost=5,
     effects=[{'attribute': 'energy', 'change_value': 10},
@@ -533,6 +541,7 @@ with probe['controller'](count=2) as controller:
         self.run_world("""
 from actions import EatAction, SleepAction, VisitDoctorAction, WorkAction
 from tiny_items import FoodItem, ItemInventory
+from tiny_jobs import JobManager
 node = graph.G.nodes[character]
 node.update(energy=0, hunger_level=10, health_status=80, wealth_money=9, job_performance=10)
 meal = FoodItem('Meal', '', 1, True, 1, 1, character.action_system, calories=20)
@@ -551,12 +560,16 @@ assert node['energy'] == character.energy == 5 and node['health_status'] == 81
 assert eat.execute(graph_manager=graph)
 assert node['hunger_level'] == character.hunger_level == 8
 assert node['inventory'].count_food_items_total() == 0
+assert not work.execute(graph_manager=graph)
+JobManager().assign_character_to_job(character, 'Baker')
+node['energy'] = 24
 assert work.execute(graph_manager=graph)
-assert node['energy'] == 4 and node['job_performance'] == 11 and node['wealth_money'] == 29
+assert node['energy'] == 4 and node['job_performance'] == 14 and node['wealth_money'] == 182.08
+assert node['inventory'].count_food_items_total() == 4
 assert doctor.execute(graph_manager=graph)
-assert node['health_status'] == 84 and node['wealth_money'] == 19
+assert node['health_status'] == 84 and node['wealth_money'] == 172.08
 node['energy'] = 0
-assert WorkAction(preconditions=[], effects=[]).execute(character, graph)
+assert not WorkAction(preconditions=[], effects=[]).execute(character, graph)
 assert node['energy'] == 0
 """)
 

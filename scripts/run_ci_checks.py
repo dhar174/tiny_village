@@ -33,7 +33,7 @@ PROFILES = {
               'tests.test_mock_action_enhancement_validation']),
              ('world-execution', 'unittest', ['tests.test_entity_identity_contracts',
                 'tests.test_action_execution_integration', 'tests.test_tiny_jobs',
-                'tests.test_tiny_items_interactions']),
+                'tests.test_tiny_items_interactions', 'tests.test_economic_integration']),
              ('strategy', 'unittest', ['tests.test_strategy_scale_contracts',
               'tests.test_strategy_goap_integration', 'tests.test_strategy_manager_event_planning',
               'tests.test_prompt_context_failures',

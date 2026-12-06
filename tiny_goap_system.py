@@ -28,7 +28,7 @@ What happens: The GOAP planner uses the graph to analyze relationships and prefe
 """
 
 from tiny_types import Goal, Character, GraphManager
-from actions import (Action, Condition, EatAction, FOOD_STOCK_PREFIX, State, food_stock_key, invoke_action,
+from actions import (Action, Condition, EatAction, WorkAction, FOOD_STOCK_PREFIX, State, food_stock_key, invoke_action,
                      owned_eat_actions, owned_food_balances, _ATTRIBUTE_ALIASES, _canonical_attribute,
                      _AttributeEffect, _resolve_action_entity)
 from uuid import UUID
@@ -681,12 +681,15 @@ class GOAPPlanner:
         if not isinstance(action, Action):
             raise UnsupportedPlanningAction("A real Action is required")
         eating = type(action) is EatAction
+        working = type(action) is WorkAction and action.planning_shift
         if eating and (not isinstance(action.food_id, UUID) or action.expected_hunger_delta is None):
             raise UnsupportedPlanningAction('Planned eating requires a bound food stack')
         for method in ('execute', 'preconditions_met', '_prepare_attribute_effects',
                        '_resolve_effect_targets', '_resolve_named_targets',
                        '_iter_characters_in_initiator_location'):
-            expected = EatAction.execute if eating and method == 'execute' else getattr(Action, method)
+            expected = getattr(Action, method)
+            if method == 'execute':
+                expected = EatAction.execute if eating else WorkAction.execute if working else expected
             if getattr(getattr(action, method), '__func__', None) is not expected:
                 raise UnsupportedPlanningAction(f"Unmodelled {method} override")
         conditions = action.preconditions
@@ -719,6 +722,8 @@ class GOAPPlanner:
             parsed = _AttributeEffect(descriptor)
             if parsed.attribute.startswith(FOOD_STOCK_PREFIX):
                 raise UnsupportedPlanningAction('Only eating may change a projected food balance')
+            if parsed.attribute == 'last_work_slot' and not working:
+                raise UnsupportedPlanningAction('Only a modeled shift may advance the work slot')
             if 'target_character_in_location' in parsed.targets:
                 raise UnsupportedPlanningAction("Named multi-entity effects are not modelled")
             effect, targets = action._resolve_effect_targets(

@@ -11,10 +11,12 @@ class TestStrategyGOAPIntegration(FreshPythonTestCase):
         self.run_world('''
 from unittest.mock import patch
 from tiny_strategy_manager import StrategyManager
+from tiny_jobs import JobManager
 strategy = StrategyManager(graph_manager=graph)
 node = graph.G.nodes[character]
-node.update(energy=20, wealth_money=5)
-character.energy, character.wealth_money, character.job = 90, 5, 'Baker'
+node.update(energy=10, wealth_money=5)
+character.energy, character.wealth_money = 90, 5
+JobManager().assign_character_to_job(character, 'Baker')
 goal = Goal('Earn credits', character, character, 1, 'earn',
     {False: [Condition('earn', 'wealth_money', character, 25)]},
     None, None, None, None, None, None, [], graph, 'Economic', {'wealth_money': 25})
@@ -27,7 +29,7 @@ assert [a.name for a in plan] == ['Rest', 'Work as Baker'], plan
 from tiny_utility_functions import UtilityGoal
 assert strategy.plan_for_goal(character, UtilityGoal('earn', {'wealth_money': 25}), candidates) == plan
 assert strategy.get_character_planning_state(character) == before
-assert character.energy == 90 and node['energy'] == 20
+assert character.energy == 90 and node['energy'] == 10
 trace = []
 count = controller.game_statistics.get('actions_executed', 0)
 with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
@@ -36,8 +38,8 @@ with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attrib
         assert character.energy == node['energy']
         assert character.wealth_money == node['wealth_money']
         trace.append((node['energy'], node['wealth_money']))
-assert trace == [(35, 5), (5, 25)], trace
-assert writes.call_count == 4, writes.call_args_list
+assert trace == [(25, 5), (5, 178.08)], trace
+assert sum(write.args[1] == 'wealth_money' for write in writes.call_args_list) == 1
 assert controller.game_statistics['actions_executed'] == count + 2
 assert goal.check_completion() and node['wealth_money'] >= 25
 assert strategy.plan_for_goal(character, goal, actions=[]) == []
