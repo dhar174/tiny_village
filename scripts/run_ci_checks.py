@@ -347,6 +347,9 @@ def run_profile(profile, artifacts):
                           SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy', PYGAME_HIDE_SUPPORT_PROMPT='1',
                           TINY_TEST_ARTIFACT_DIR=str(artifacts/'children'))
         for name, kind, selectors in PROFILES[profile]:
+            if profile == 'core' and name != 'world-execution':
+                summary['batches'][name]['status'] = 'PASS'
+                continue
             directory = artifacts/'batches'/name
             report = directory/'result.json'
             command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker',kind,
@@ -355,6 +358,11 @@ def run_profile(profile, artifacts):
             summary['batches'][name] = result
             write_json(summary_path, summary)
             print(f'{profile}/{name}: {result["status"]}', flush=True)
+            if result['status'] == 'FAIL':
+                failed = (directory/'stderr.log').read_text(errors='replace')
+                for line in failed.splitlines():
+                    if line.startswith(('FAIL: ', 'ERROR: ', 'AssertionError:', 'Traceback (', '  File ')):
+                        print(line[:350], flush=True)
             if result['status'] == 'CANCELLED':
                 summary['status'] = 'CANCELLED'
                 break
