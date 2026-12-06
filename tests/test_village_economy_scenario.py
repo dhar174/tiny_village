@@ -6,6 +6,33 @@ from tests.test_graph_initialization import FreshPythonTestCase
 
 
 class TestVillageEconomyScenario(FreshPythonTestCase):
+    def test_repeated_episodes_do_not_replace_or_mutate_default_world(self):
+        self.run_python("""
+from tiny_economic_simulation import EconomicSimulation
+from tiny_globals import get_global_graph_manager
+from village_economy_scenario import VillageEconomyEpisode
+import random
+default = get_global_graph_manager()
+ordinary = default.economic_simulation = EconomicSimulation(default)
+before = (tuple(default.G.nodes), tuple(default.G.edges), dict(default.characters), dict(default.locations))
+ambient_rng = random.getstate()
+def run():
+    episode = VillageEconomyEpisode()
+    try:
+        fields = [(c.uuid, c.base_libido, c.monogamy, c.home.shelter_value) for c in episode.accounts.values()]
+        return episode.run(), fields
+    finally:
+        episode.close()
+first, first_fields = run()
+second, second_fields = run()
+assert first == second and first['outcome'] == 'complete'
+assert first_fields == second_fields and random.getstate() == ambient_rng
+assert get_global_graph_manager() is default and default.economic_simulation is ordinary
+assert ordinary.village_terms is None and ordinary.elapsed == 0
+assert before == (tuple(default.G.nodes), tuple(default.G.edges), dict(default.characters), dict(default.locations))
+print({'digest': first['digest'], 'default_unchanged': True})
+""")
+
     def test_approved_nominal_outcome_and_repeatable_trace(self):
         source = """
 from village_economy_scenario import HOME, MARKET, WORKSHOP, run_village_economy
@@ -65,6 +92,29 @@ print(json.dumps(d, sort_keys=True))
         first = json.loads(self.run_python(source).stdout.splitlines()[-1])
         second = json.loads(self.run_python(source).stdout.splitlines()[-1])
         self.assertEqual(first, second)
+        paused = source.replace('d = run_village_economy()', '''
+from village_economy_scenario import VillageEconomyEpisode
+from unittest import TestCase
+episode = VillageEconomyEpisode()
+try:
+    for _ in range(3):
+        assert episode.step()
+    controller = episode.controller
+    before = (episode.tick, episode.economy.elapsed, episode.snapshot(), len(episode.trace),
+              list(controller.plan_request_receipts))
+    controller.paused = True
+    for _ in range(31):
+        assert episode.step()
+    assert before == (episode.tick, episode.economy.elapsed, episode.snapshot(), len(episode.trace),
+                      list(controller.plan_request_receipts))
+    with TestCase().assertRaisesRegex(ValueError, 'Resume'):
+        episode.run()
+    controller.paused = False
+    d = episode.run()
+finally:
+    episode.close()
+''')
+        self.assertEqual(first, json.loads(self.run_python(paused).stdout.splitlines()[-1]))
 
     def test_resource_variants_block_without_phantom_settlement(self):
         for inputs, actor, reason, totals in (
@@ -105,15 +155,17 @@ try:
     action = WorkAction.for_actor(worker, graph)
     before = episode.snapshot()
     update = graph.update_node_attribute
+    observed = []
     def late(actor, attribute, value):
         update(actor, attribute, value)
         if actor is worker and attribute == 'wealth_money':
-            assert graph.G.nodes[employer]['wealth_money'] == 90
+            observed.append(graph.G.nodes[employer]['wealth_money'])
             raise RuntimeError('funded work final payment rejected')
     # This is an isolated settlement probe, not part of the nominal goal-selected trace.
     controller._village_action_observer = None
     with patch.object(graph, 'update_node_attribute', side_effect=late):
         assert not controller._execute_single_action(worker, action)
+    assert observed == [90]
     assert episode.snapshot() == before and not controller._runtime_halted()
     assert controller._execute_single_action(worker, action)
     settled = episode.snapshot()
@@ -137,7 +189,7 @@ finally:
 from actions import BuyFoodAction
 from unittest.mock import patch
 from village_economy_scenario import HOME, MARKET, VillageEconomyEpisode
-episode = VillageEconomyEpisode()
+episode = VillageEconomyEpisode(bob_credits=10)
 try:
     for _ in range(4):
         assert episode.step()
@@ -153,20 +205,29 @@ try:
     graph.update_location(buyer, MARKET)
     before = episode.snapshot()
     update = graph.update_node_attribute
+    observed = []
     def late(actor, attribute, value):
         update(actor, attribute, value)
         if actor is buyer and attribute == 'wealth_money':
-            assert source.quantity == 5 and seller.wealth_money == 5
+            observed.append((source.quantity, seller.wealth_money))
             raise RuntimeError('market final payment rejected')
     with patch.object(graph, 'update_node_attribute', side_effect=late):
         assert not controller._execute_single_action(buyer, purchase)
+    assert observed == [(5, 5)]
     assert episode.snapshot() == before and seller.inventory.get_food_items()[0] is source
     assert not buyer.inventory.get_all_items() and not controller._runtime_halted()
     assert controller._execute_single_action(buyer, purchase)
     after = episode.snapshot()
-    assert (buyer.wealth_money, seller.wealth_money, source.quantity) == (0, 5, 5)
+    assert (buyer.wealth_money, seller.wealth_money, source.quantity) == (5, 5, 5)
+    assert after['villager_bob']['last_village_purchase_slot'] == purchase.purchase_slot
+    assert not any(isinstance(a, BuyFoodAction) for a in episode.economy.decision_view(buyer).offers)
     assert not controller._execute_single_action(buyer, purchase) and episode.snapshot() == after
-    print({'before': before, 'refused_and_rolled_back': before, 'after': after})
+    episode.economy.advance(5)
+    assert not controller._execute_single_action(buyer, purchase) and episode.snapshot() == after
+    new, = [a for a in episode.economy.decision_view(buyer).offers if isinstance(a, BuyFoodAction)]
+    assert controller._execute_single_action(buyer, new)
+    assert (buyer.wealth_money, seller.wealth_money, source.quantity) == (0, 10, 4)
+    print({'before': before, 'refused_and_rolled_back': before, 'after': after, 'later': episode.snapshot()})
 finally:
     episode.close()
 """)
@@ -201,6 +262,7 @@ try:
     with patch.object(graph, 'update_node_attribute', side_effect=invalidate):
         assert not episode.step()
     assert controller._runtime_halted()
+    assert meal.restore_fails and 'restor' in controller._recovery.fatal['reason'].lower()
     assert episode.snapshot()['villager_emma'] == worker_before
     assert not any(r['actor'] == 'villager_emma' and r['tick'] == episode.tick for r in episode.trace)
     assert buyer.wealth_money == 5 and seller.wealth_money == 0

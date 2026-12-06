@@ -1306,7 +1306,7 @@ class StrategyManager:
         actor, node = _resolve_action_entity(self.graph_manager, character, 'character')
         conditions, effects = self.goap_planner._model_action(action, actor, node)
         # _model_action admits actor-local contracts only and normalizes binding.
-        quote = (action.target, action.item_key) if type(action) is BuyFoodAction else ()
+        quote = (action.target, action.item_key, action.purchase_slot) if type(action) is BuyFoodAction else ()
         return (type(action).__module__, type(action).__qualname__, action.name, str(actor.uuid), quote,
                 tuple((attribute, condition.operator, _freeze_planning_value(condition.satisfy_value))
                       for condition, attribute in conditions),

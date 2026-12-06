@@ -2204,6 +2204,7 @@ class TradeAction(Action):
         self.unit_price = unit_price
         self.require_list_price = require_list_price
         self.food_only = False
+        self.purchase_slot = None
 
     def execute_atomic_for_actor(self, character, graph_manager):
         return self.execute(character, graph_manager)
@@ -2222,7 +2223,7 @@ class TradeAction(Action):
                 return False
         return economy.trade_item(self.target, identifier, self.item_key,
                                   quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only,
-                                  require_list_price=self.require_list_price)
+                                  require_list_price=self.require_list_price, purchase_slot=self.purchase_slot)
 
 
 class BuyFoodAction(TradeAction):
@@ -2237,6 +2238,7 @@ class BuyFoodAction(TradeAction):
         action = cls(quote.item.uuid, quote.buyer.uuid, seller_id=quote.seller.uuid,
                      unit_price=quote.unit_price, graph_manager=graph_manager)
         action.require_list_price = True
+        action.purchase_slot = quote.purchase_slot
         action.preconditions = [Condition('Can afford meal', 'wealth_money', None, quote.unit_price)]
         # GOAP predicts buyer cash only; execution also transfers actual stock and seller cash.
         action.effects = [{'targets': ['initiator'], 'attribute': 'wealth_money',

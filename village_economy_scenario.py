@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 from actions import Action, Condition, fixture_units_to_native, native_units_to_fixture
 from runtime_recovery import WorldIntegrityError
 from tiny_buildings import House
-from tiny_characters import Character, Goal, PersonalityTraits
+from tiny_characters import Character, Goal, Motive, PersonalMotives, PersonalityTraits
 from tiny_economic_simulation import (
     VillageEconomyTerms, VILLAGE_PLAN_SOURCE, VILLAGE_START, credit_cents,
 )
@@ -31,6 +31,8 @@ VILLAGERS = (
     ('villager_casey', 'Casey', 7, 6, 0, 1),
     ('villager_emma', 'Emma', 7, 6, 0, 0),
 )
+MOTIVES = ('hunger wealth mental_health social_wellbeing happiness health shelter stability luxury '
+           'hope success control job_performance beauty community material_goods family').split()
 
 
 def _stable_id(key):
@@ -66,9 +68,7 @@ class VillageEconomyEpisode:
         for value in (market_meals, employer_credits, bob_credits):
             if type(value) is not int or value < 0:
                 raise ValueError('Episode inputs must be nonnegative integers')
-        self.graph = GraphManager()
-        if self.graph.characters:
-            raise ValueError('Run the episode in a fresh world')
+        self.graph = GraphManager.create_isolated()
         self.controller = GameplayController(self.graph, {
             'headless': True, 'memory': {'mode': 'basic'},
             'characters': {'count': 0, 'use_llm': False},
@@ -137,11 +137,13 @@ class VillageEconomyEpisode:
                          energy=_need(energy), wealth_money=credits,
                          home=self.house,
                          inventory=ItemInventory(food_items=stocks),
+                         motives=PersonalMotives(**{f'{name}_motive': Motive(name, 'Fixed fixture motive', 5)
+                                                    for name in MOTIVES}),
                          personality_traits=PersonalityTraits(50, 50, 50, 50, 50),
                          physical_beauty=self.rng.randrange(45, 56), romanceable=False,
                          graph_manager=self.graph, action_system=controller.action_system,
                          gametime_manager=controller.gametime_manager, location=self.locations[point],
-                         memory_mode='basic', actor_id=_stable_id(key))
+                         memory_mode='basic', actor_id=_stable_id(key), rng=self.rng)
 
     def snapshot(self):
         result = {}
@@ -153,7 +155,8 @@ class VillageEconomyEpisode:
             for name in ('wealth_money', 'hunger_level', 'energy', 'coordinates_location'):
                 _require(node[name] == getattr(actor, name), f'{key}: graph and Character {name} disagree')
             counters = ('meals_consumed', 'work_shifts_completed', 'work_wages_received',
-                        'work_wages_credited', 'last_work_slot', 'last_meal_slot')
+                        'work_wages_credited', 'last_work_slot', 'last_meal_slot',
+                        'last_village_purchase_slot')
             totals = {}
             for field in counters:
                 value = node.get(field, -1 if field.startswith('last_') else 0)
@@ -269,6 +272,8 @@ class VillageEconomyEpisode:
         self.turn_state = after
 
     def step(self):
+        if self.controller.paused:
+            return True
         self.tick += 1
         self.turn_actors = []
         for key, actor in self.actors.items():
@@ -294,6 +299,8 @@ class VillageEconomyEpisode:
 
     def run(self):
         while self.tick < TICKS:
+            if self.controller.paused:
+                raise ValueError('Resume the village episode before running to completion')
             if not self.step():
                 break
         final = self.snapshot()

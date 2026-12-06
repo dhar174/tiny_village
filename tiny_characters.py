@@ -2118,6 +2118,7 @@ class Character:
         education_credentials=(),
         job_experience_hours=None,
         actor_id: uuid.UUID | None = None,
+        rng: random.Random | None = None,
     ):
         if actor_id is not None and not isinstance(actor_id, uuid.UUID):
             raise TypeError('Character actor_id must be a UUID')
@@ -2333,7 +2334,7 @@ class Character:
         self.romantic_relationships = []
         self.romanceable = romanceable
         self.exclusive_relationship = None
-        self.base_libido = self.calculate_base_libido()
+        self.base_libido = self.calculate_base_libido() if rng is None else self.calculate_base_libido(rng=rng)
         self.monogamy = 0
         self.investment_portfolio = InvestmentPortfolio([])
 
@@ -3706,7 +3707,7 @@ class Character:
         hope += self.get_social_wellbeing()
         return cached_sigmoid_raw_approx_optimized(hope, 100.0)
 
-    def calculate_base_libido(self):
+    def calculate_base_libido(self, *, rng=None):
         """Calculate the base libido based on the character's personality traits"""
         base_libido = 0
         base_libido += self.personality_traits.get_openness()
@@ -3721,7 +3722,7 @@ class Character:
         base_libido += self.get_health_status() / 10
         base_libido += self.get_happiness() / 10
         base_libido += self.get_social_wellbeing() / 10
-        base_libido += random.randint(-4, 4)
+        base_libido += (random if rng is None else rng).randint(-4, 4)
         base_libido += self.get_control() / 10
         base_libido = max(0, base_libido)
         # Scale and normalize the base libido to a range of 0-100.0

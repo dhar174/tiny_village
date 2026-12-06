@@ -687,7 +687,7 @@ class GOAPPlanner:
         purchasing = (type(action) is BuyFoodAction and terms is not None and action.require_list_price
                       and action.target == terms.market_id and action.initiator == actor.uuid
                       and action.unit_price == terms.meal_price and action.quantity == 1
-                      and isinstance(action.item_key, UUID))
+                      and type(action.purchase_slot) is int and isinstance(action.item_key, UUID))
         if eating and (not isinstance(action.food_id, UUID) or action.expected_hunger_delta is None):
             raise UnsupportedPlanningAction('Planned eating requires a bound food stack')
         for method in ('execute', 'preconditions_met', '_prepare_attribute_effects',
