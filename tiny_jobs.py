@@ -747,7 +747,7 @@ class JobManager:
     def _shift_preflight(self, character, job, action_name, hours_worked, occurrence):
         """Check the full settlement prerequisites without writing actor state."""
         from tiny_economic_simulation import credit_cents, credits
-        from tiny_items import ItemInventory
+        from tiny_items import FoodItem, ItemInventory
 
         state = self._actor_state(character)
         economy = getattr(character.graph_manager, 'economic_simulation', None)
@@ -779,7 +779,14 @@ class JobManager:
                             or any(name != 'food' for name, _ in shift.goods)
                             or economy is not None and not economy.inventory_is_exclusive(character, inventory)):
             raise ValueError('Work cannot deposit its goods in a native inventory')
-        return state, role, shift, wages, occurrence, experience, balance, issued, inventory
+        output = None
+        if shift.goods:
+            name = 'Farm Produce' if shift is _FARM_SHIFT else 'Prepared Meal'
+            output = FoodItem(name, 'Produced by a settled shift', 3, True, 1,
+                              dict(shift.goods)['food'], character.action_system, calories=200,
+                              cooked=shift is _MEAL_SHIFT)
+            inventory._prepare_output_credit(output)
+        return state, role, shift, wages, occurrence, experience, balance, issued, inventory, output
 
     def can_settle_shift(self, character, *, job=None, occurrence=None):
         try:
@@ -793,10 +800,9 @@ class JobManager:
         from actions import Action, Condition
         from runtime_recovery import WorldIntegrityError, note_attempt_failure
         from tiny_characters import CharacterSkills
-        from tiny_items import FoodItem
 
         try:
-            state, role, shift, wages, occurrence, experience, balance, issued, inventory = (
+            state, role, shift, wages, occurrence, experience, balance, issued, inventory, output = (
                 self._shift_preflight(character, job, action_name, hours_worked, occurrence))
         except (KeyError, TypeError, ValueError, OverflowError) as error:
             return {'success': False, 'reason': str(error)}
@@ -824,11 +830,7 @@ class JobManager:
         if shift.goods:
             changes['work_goods'] = increments('work_goods', shift.goods)
             changes['inventory'] = inventory
-            name = 'Farm Produce' if shift is _FARM_SHIFT else 'Prepared Meal'
-            stack = FoodItem(name, 'Produced by a settled shift', 3, True, 1,
-                             dict(shift.goods)['food'], character.action_system, calories=200,
-                             cooked=shift is _MEAL_SHIFT)
-            inventory_change = inventory._item_action_change((), stack)
+            inventory_change = inventory._item_action_change((), output)
         if shift.services:
             changes['work_services'] = increments('work_services', shift.services)
         current_skills = state.get('skills', character.skills)

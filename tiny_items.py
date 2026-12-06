@@ -789,6 +789,15 @@ class ItemInventory:
                 item.item_subtype, item.get_description(), item.get_value(), item.get_weight(),
                 item.status, item.usability, attributes)
 
+    def _prepare_output_credit(self, output):
+        bucket = getattr(self, self._CATEGORY_FIELDS[self._category(output.item_type) or 'misc'])
+        match = next((item for item in bucket
+                      if self._stack_signature(item) == self._stack_signature(output)), None)
+        amount = self._checked_quantity(output.get_quantity())
+        if match is not None and not self.exact_stock_delta(match.get_quantity(), amount):
+            raise ValueError('Item credit cannot be represented exactly')
+        return bucket, match, amount + (match.get_quantity() if match is not None else 0)
+
     @contextmanager
     def _item_action_change(self, debits, output):
         """Stage exact identity-based changes and roll back on actor write failure."""
@@ -821,12 +830,7 @@ class ItemInventory:
                     bucket = sources[id(item)]
                     del bucket[next(i for i, current in enumerate(bucket) if current is item)]
             if output is not None:
-                bucket = getattr(self, self._CATEGORY_FIELDS[self._category(output.item_type) or 'misc'])
-                match = next((item for item in bucket
-                              if self._stack_signature(item) == self._stack_signature(output)), None)
-                if match is not None and not self.exact_stock_delta(match.get_quantity(), output.get_quantity()):
-                    raise ValueError('Item credit cannot be represented exactly')
-                expected = output.get_quantity() + (match.get_quantity() if match is not None else 0)
+                bucket, match, expected = self._prepare_output_credit(output)
                 credited = match if match is not None else output
                 self.add_item(output)
                 if not any(item is credited for item in bucket) or credited.get_quantity() != expected:

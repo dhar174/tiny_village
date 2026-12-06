@@ -9,23 +9,31 @@ class TestEconomicDecisions(FreshPythonTestCase):
     def test_model_adapter_preserves_bound_choice_wire_format(self):
         self.run_world('''
 from unittest.mock import Mock
+from types import SimpleNamespace
+from tiny_items import FoodItem, ItemInventory
 import tiny_brain_io
 from tiny_prompt_builder import PromptBuilder
+stock = FoodItem('I choose Apples', '', 1, True, 1, 2, character.action_system, calories=100)
+set_value('inventory', ItemInventory(food_items=[stock]))
 builder = PromptBuilder(character, graph_manager=graph)
 prompt = builder.generate_daily_routine_prompt('morning', 'clear', actions=[],
     include_few_shot_examples=False, include_memories=False)
 adapter = tiny_brain_io.TinyBrainIO.__new__(tiny_brain_io.TinyBrainIO)
 adapter.model_name, adapter.model_special_args, adapter.device = 'local-transformer', {}, 'cpu'
 adapter.tokenizer, adapter.model = Mock(), Mock()
-adapter.model.generate.return_value = ['response']
-adapter.tokenizer.decode.return_value = '{"action":"drop_item","parameters":{"choice_id":"id"}}'
+ids = SimpleNamespace(shape=(1, 3))
+adapter.tokenizer.encode.return_value.to.return_value = ids
+adapter.model.generate.return_value = [[1, 2, 3, 4, 5]]
+payload = '{"action":"drop_item","parameters":{"choice_id":"id"}}'
+adapter.tokenizer.decode.side_effect = lambda tokens, **_: (
+    payload if tokens == [4, 5] else prompt + payload)
 with patch.object(tiny_brain_io, 'TRANSFORMERS_AVAILABLE', True):
     [(answer, _)] = adapter.input_to_model([prompt])
 encoded = adapter.tokenizer.encode.call_args.args[0]
 assert '"parameters":{"choice_id":"<choice_id>"}' in encoded
 assert '**Decision:** [chosen_action]' not in encoded
 assert adapter.model.generate.call_args.kwargs['max_new_tokens'] >= 128
-assert answer == '{"action":"drop_item","parameters":{"choice_id":"id"}}'
+assert answer == payload
 ''')
 
     def test_spawned_actor_can_drop_and_graph_movement_invalidates_offer(self):
@@ -93,6 +101,21 @@ assert not any(isinstance(a, (TradeAction, WorkAction)) for a in strategy.get_da
 assert not controller._execute_single_action(character, TradeAction(seller.uuid, stock.uuid, graph_manager=graph))
 assert not controller._execute_single_action(character, WorkAction(graph_manager=graph))
 assert not bag.get_all_items() and stock.quantity == 2 and character.wealth_money == 20
+''')
+
+    def test_work_offer_refuses_an_inexact_output_credit(self):
+        self.run_world('''
+from actions import WorkAction
+from tiny_items import FoodItem, ItemInventory
+from tiny_jobs import JobManager
+stock = FoodItem('Farm Produce', 'Produced by a settled shift', 3, True, 1,
+                 float(2**56), character.action_system, calories=200, cooked=False)
+set_value('inventory', ItemInventory(food_items=[stock]))
+set_value('wealth_money', 20); set_value('energy', 80); set_value('hunger_level', 20)
+JobManager().assign_character_to_job(character, 'Farmer')
+assert not any(isinstance(a, WorkAction) for a in strategy.get_daily_actions(character))
+assert not controller._execute_single_action(character, WorkAction(graph_manager=graph))
+assert stock.quantity == float(2**56) and character.wealth_money == 20 and character.energy == 80
 ''')
 
     def test_choices_share_authoritative_stock_and_exact_prompt_bindings(self):

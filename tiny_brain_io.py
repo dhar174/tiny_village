@@ -159,7 +159,7 @@ class TinyBrainIO:
                     results.append(("GGUF model not available", "0.0"))
                     continue
                 start_time = time.time()
-                output = self.model(text, max_tokens=256, stop="</s>", echo=True)
+                output = self.model(text, max_tokens=256, stop="</s>", echo=not bound_choices)
                 end_time = time.time()
                 print(output)
                 generated_text = output["choices"][0]["text"]
@@ -180,17 +180,17 @@ class TinyBrainIO:
                 end_time = time.time()
 
                 # Decode the generated text
-                generated_text = self.tokenizer.decode(
-                    output[0], skip_special_tokens=True
-                )
+                new_tokens = output[0][input_ids.shape[-1]:] if bound_choices else output[0]
+                generated_text = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
                 print(f"\nGenerated text pre-clean: {generated_text} \n")
-            try:
-                if "I choose" in generated_text and "I choose" in text:
-                    generated_text = generated_text.split("I choose ")[1]
-                else:
-                    generated_text = generated_text.replace(text, "")
-            except:
-                generated_text = generated_text
+            if not bound_choices:
+                try:
+                    if "I choose" in generated_text and "I choose" in text:
+                        generated_text = generated_text.split("I choose ")[1]
+                    else:
+                        generated_text = generated_text.replace(text, "")
+                except:
+                    generated_text = generated_text
             print(f"\nGenerated text: {generated_text} \n")
             # Calculate processing time
             processing_time = end_time - start_time
