@@ -116,6 +116,83 @@ assert controller._execute_single_action(buyer, eat)
 assert destination.count_food_items_total() == 1 and buyer.hunger_level == 20
 ''')
 
+    def test_shift_output_is_sold_and_the_received_unit_is_eaten(self):
+        self.run_world('''
+import json
+from actions import EatAction, TradeAction, WorkAction
+from tiny_economic_simulation import credit_cents
+from tiny_items import FoodItem, ItemInventory
+
+economy = controller.economic_simulation
+economy.jobs.assign_character_to_job(character, 'Farmer')
+buyer = Character('Produce Buyer', 30, job='Unemployed', graph_manager=graph,
+                  gametime_manager=controller.gametime_manager, memory_mode='basic',
+                  personality_traits=character.personality_traits.to_dict())
+controller.characters[buyer.uuid] = buyer
+seller_bag, buyer_bag = ItemInventory(), ItemInventory()
+set_value('inventory', seller_bag)
+set_value('wealth_money', 10)
+set_value('energy', 80)
+set_value('hunger_level', 20)
+for field, value in (('inventory', buyer_bag), ('wealth_money', 20), ('hunger_level', 65), ('energy', 50)):
+    apply_attribute_change(buyer, graph, field, lambda _: value)
+
+def snapshot():
+    seller_node, buyer_node = (graph.G.nodes[actor] for actor in (character, buyer))
+    assert seller_node['inventory'] is character.inventory is seller_bag
+    assert buyer_node['inventory'] is buyer.inventory is buyer_bag
+    for actor, node in ((character, seller_node), (buyer, buyer_node)):
+        for field in ('wealth_money', 'hunger_level', 'energy'):
+            assert node[field] == getattr(actor, field)
+    return {'credits_cents': [credit_cents(node['wealth_money']) for node in (seller_node, buyer_node)],
+            'stock': [bag.count_food_items_total() for bag in (seller_bag, buyer_bag)],
+            'meals_consumed': buyer_node.get('meals_consumed', 0),
+            'wages_issued_cents': credit_cents(seller_node.get('work_wages_credited', 0)),
+            'shifts': seller_node.get('work_shifts_completed', 0),
+            'goods_produced': seller_node.get('work_goods', {}),
+            'buyer_needs': [buyer_node['hunger_level'], buyer_node['energy']]}
+
+before = snapshot()
+assert before['stock'] == [0, 0] and economy.item_availability() == {}
+assert not any(isinstance(a, TradeAction) for a in economy.decision_view(buyer).offers)
+assert controller._execute_single_action(character, WorkAction('Farmer', graph_manager=graph))
+produced, = seller_bag.get_all_items()
+assert isinstance(produced, FoodItem) and produced.get_name() == 'Farm Produce'
+after_work = snapshot()
+assert after_work['stock'] == [6, 0] and after_work['goods_produced'] == {'food': 6}
+assert after_work['shifts'] == 1 and after_work['wages_issued_cents'] == 17308
+assert sum(after_work['credits_cents']) - sum(before['credits_cents']) == after_work['wages_issued_cents']
+
+sale, = [a for a in economy.decision_view(buyer).offers if isinstance(a, TradeAction)]
+assert (sale.target, sale.item_key, sale.quantity, sale.unit_price) == (character.uuid, produced.uuid, 1, 3)
+assert controller._execute_single_action(buyer, sale)
+received, = buyer_bag.get_all_items()
+assert received.uuid != produced.uuid  # The transfer splits the original stack into a buyer-owned stack.
+assert isinstance(received, FoodItem) and received.get_name() == produced.get_name()
+assert received.get_calories() == produced.get_calories() == 200
+assert seller_bag.get_all_items() == [produced]
+after_sale = snapshot()
+assert after_sale['stock'] == [5, 1] and economy.item_availability() == {'Farm Produce': 6}
+assert after_sale['credits_cents'] == [after_work['credits_cents'][0] + 300,
+                                      after_work['credits_cents'][1] - 300]
+
+meal, = [a for a in economy.decision_view(buyer).offers if isinstance(a, EatAction)]
+assert meal.food_id == received.uuid
+assert controller._execute_single_action(buyer, meal)
+after_eating = snapshot()
+assert after_eating['stock'] == [5, 0] and economy.item_availability() == {'Farm Produce': 5}
+assert after_eating['buyer_needs'] == [45, 51] and after_eating['meals_consumed'] == 1
+assert after_eating['credits_cents'] == after_sale['credits_cents']
+for state in (after_sale, after_eating):
+    assert sum(state['stock']) + state['meals_consumed'] == 6
+    for field in ('wages_issued_cents', 'shifts', 'goods_produced'):
+        assert state[field] == after_work[field]
+print(json.dumps({'before': before, 'after_work': after_work, 'after_sale': after_sale,
+                  'after_eating': after_eating, 'produced_stack': str(produced.uuid),
+                  'sold_from_stack': str(sale.item_key), 'received_stack': str(received.uuid),
+                  'eaten_from_stack': str(meal.food_id)}, sort_keys=True))
+''')
+
     def test_work_event_notification_and_farm_pool_do_not_duplicate_production(self):
         self.run_world('''
 from datetime import datetime
