@@ -26,6 +26,9 @@ from runtime_recovery import (
     RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
 )
 
+from tiny_snapshot import (SnapshotFormatError, decode_save_document, has_snapshot_marker,
+                           validate_snapshot, write_json_atomically)
+
 # Rendering providers are bound only by an explicit visual initialization.
 pygame = None
 MapController = None
@@ -1396,12 +1399,13 @@ class CheckpointManager:
             # Check if checkpoint already exists in history and warn
             existing = [cp for cp in self.checkpoint_history if cp["path"] == checkpoint_path]
             if existing:
-                logger.warning(f"Checkpoint {checkpoint_name} already exists, updating entry")
-                # Remove the old entry to be replaced
-                self.checkpoint_history = [cp for cp in self.checkpoint_history if cp["path"] != checkpoint_path]
+                logger.warning(f"Checkpoint {checkpoint_name} already exists, attempting replacement")
             
             # Create the checkpoint using the gameplay controller's save method
             if self.gameplay_controller.save_game_state(checkpoint_path):
+                # Keep the previous entry and retention set until the disk commit succeeds.
+                if existing:
+                    self.checkpoint_history = [cp for cp in self.checkpoint_history if cp["path"] != checkpoint_path]
                 # Add to checkpoint history
                 checkpoint_info = {
                     "filename": checkpoint_name,
@@ -3118,7 +3122,7 @@ class GameplayController:
             save_path = "saves/quicksave.json"
             if self.save_game_state(save_path):
                 logger.info(f"Game saved to {save_path}")
-                self.add_event_notification("Game saved", "normal")
+                self.add_event_notification("Partial checkpoint saved", "normal")
             else:
                 logger.error("Failed to save game")
                 self.add_event_notification("Save failed", "high")
@@ -3127,7 +3131,7 @@ class GameplayController:
             save_path = "saves/quicksave.json"
             if self.load_game_state(save_path):
                 logger.info(f"Game loaded from {save_path}")
-                self.add_event_notification("Game loaded", "normal")
+                self.add_event_notification("Partial checkpoint restored", "normal")
             else:
                 logger.error("Failed to load game")
                 self.add_event_notification("Load failed", "high")
@@ -3135,7 +3139,7 @@ class GameplayController:
             # Manual checkpoint
             if self.checkpoint_manager.create_checkpoint("manual_checkpoint"):
                 logger.info("Manual checkpoint created")
-                self.add_event_notification("Checkpoint created", "normal")
+                self.add_event_notification("Partial checkpoint created", "normal")
             else:
                 logger.error("Failed to create checkpoint")
                 self.add_event_notification("Checkpoint failed", "high")
@@ -3143,7 +3147,7 @@ class GameplayController:
             # Restore last checkpoint
             if self.checkpoint_manager.restore_checkpoint(-1):
                 logger.info("Checkpoint restored")
-                self.add_event_notification("Checkpoint restored", "normal")
+                self.add_event_notification("Partial checkpoint restored", "normal")
             else:
                 logger.error("Failed to restore checkpoint")
                 self.add_event_notification("Restore failed", "high")
@@ -5382,7 +5386,7 @@ class GameplayController:
                              for field in ('active_quests', 'completed_quests') if field in quests}}
 
     def save_game_state(self, filepath: str) -> bool:
-        """Save current game state to file."""
+        """Atomically save the current unversioned, partial same-session checkpoint."""
         if not self._validate_live_world(actors=True):
             return False
         try:
@@ -5415,14 +5419,8 @@ class GameplayController:
                     'job': career['role'], 'career': career,
                 }
 
-            # Serialize before opening the destination so invalid data cannot
-            # truncate a previously valid checkpoint.
-            data = json.dumps(game_state, indent=2, allow_nan=False)
-            path = Path(filepath)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(data, encoding='utf-8')
-            
-            logger.info(f"Game state saved to {filepath}")
+            write_json_atomically(filepath, game_state)
+            logger.info(f"Partial same-session checkpoint saved to {filepath}")
             return True
             
         except Exception as e:
@@ -5430,25 +5428,29 @@ class GameplayController:
             return False
 
     def load_game_state(self, filepath: str) -> bool:
-        """Load game state from file."""
+        """Apply supported fields from a partial checkpoint to the current session."""
         if not self._validate_live_world(actors=True):
             return False
         try:
-            import json
-            import os
-            
-            if not os.path.exists(filepath):
-                logger.warning(f"Save file not found: {filepath}")
-                return False
-            
-            with open(filepath, 'r') as f:
-                game_state = json.load(f)
+            game_state = decode_save_document(Path(filepath).read_bytes())
+            if has_snapshot_marker(game_state):
+                validate_snapshot(game_state)
+                raise SnapshotFormatError('Portable snapshot restore is not available yet; live state was not changed')
 
-            for name in ('characters', 'achievements', 'statistics'):
-                if not isinstance(game_state.get(name, {}), dict):
-                    raise ValueError(f'Invalid checkpoint {name}')
+            sections = ('characters', 'achievements', 'statistics', 'weather', 'quest_system')
+            if not any(name in game_state for name in sections):
+                raise SnapshotFormatError('Unversioned file has no supported partial checkpoint sections')
+            for name in sections:
+                if name in game_state and not isinstance(game_state[name], dict):
+                    raise SnapshotFormatError(f'Invalid partial checkpoint {name}: expected an object')
             quests = None
             if 'quest_system' in game_state:
+                for field in ('active_quests', 'completed_quests'):
+                    if field in game_state['quest_system'] and not isinstance(
+                        game_state['quest_system'][field], dict
+                    ):
+                        raise SnapshotFormatError(
+                            f'Invalid partial checkpoint quest_system.{field}: expected an object')
                 actor_keys = {str(actor.uuid): actor.uuid for actor in self.characters.values()}
                 quests = self._checkpoint_quest_keys(game_state['quest_system'],
                                                      lambda key: actor_keys.get(key, key))
@@ -5457,8 +5459,16 @@ class GameplayController:
             # checkpoints without career records retain their prior behavior.
             from tiny_jobs import JobManager
             saved_characters = game_state.get('characters', {})
-            careers = [(character, saved['career']) for character in self.characters.values()
-                       if 'career' in (saved := saved_characters.get(str(character.uuid), {}))]
+            careers = []
+            for character in self.characters.values():
+                actor_id = str(character.uuid)
+                if actor_id not in saved_characters:
+                    continue
+                saved = saved_characters[actor_id]
+                if not isinstance(saved, dict):
+                    raise SnapshotFormatError(f'Invalid partial checkpoint characters.{actor_id}: expected an object')
+                if 'career' in saved:
+                    careers.append((character, saved['career']))
             if careers:
                 jobs = JobManager()
                 prepared = [(actor, jobs.prepare_career_restore(actor, record)) for actor, record in careers]
@@ -5489,7 +5499,7 @@ class GameplayController:
             
             # Recreating a roster or restoring the rest of an actor is outside this checkpoint path.
             self._clear_plan_execution()
-            logger.info(f"Game state loaded from {filepath}")
+            logger.info(f"Partial same-session checkpoint loaded from {filepath}")
             return True
             
         except Exception as e:
