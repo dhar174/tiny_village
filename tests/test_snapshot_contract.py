@@ -32,6 +32,32 @@ class TestSnapshotCodec(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(tiny_snapshot.SnapshotFormatError):
                 tiny_snapshot.decode_snapshot(source)
 
+    def test_unicode_scalars_roundtrip_and_invalid_strings_cannot_replace_a_save(self):
+        original = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        scalar = '\U0001f600'
+        pair = '\ud83d\ude00'
+        original['scenario']['config'][scalar] = scalar
+        good = tiny_snapshot.encode_snapshot(original)
+        self.assertEqual(tiny_snapshot.decode_snapshot(good), original)
+        self.assertEqual(tiny_snapshot.decode_snapshot(json.dumps(original)), original)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'slot.json'
+            path.write_bytes(good)
+            for key, value in ((pair, 'duplicates scalar key'), ('bad-value', pair),
+                               ('lone-surrogate', '\ud800')):
+                broken = deepcopy(original)
+                broken['scenario']['config'][key] = value
+                with self.subTest(key=key):
+                    with self.assertRaisesRegex(tiny_snapshot.SnapshotFormatError, 'Unicode'):
+                        tiny_snapshot.write_snapshot(path, broken)
+                    self.assertEqual(path.read_bytes(), good)
+            with self.assertRaises(UnicodeEncodeError):
+                tiny_snapshot.write_json_atomically(path, {scalar: scalar, pair: pair})
+            self.assertEqual(path.read_bytes(), good)
+        original['scenario']['config']['escaped-lone-surrogate'] = '\ud800'
+        with self.assertRaisesRegex(tiny_snapshot.SnapshotFormatError, 'Unicode'):
+            tiny_snapshot.decode_snapshot(json.dumps(original))
+
     def test_version_gate_rejects_missing_incompatible_and_boolean_versions(self):
         valid = json.loads(FIXTURE.read_text())
         for version in (None, True, 0, 2, '1'):
@@ -71,6 +97,7 @@ class TestSnapshotCodec(unittest.TestCase):
             (('plans', 0, 'actor_id'), 'missing'),
             (('memory', 0, 'actor_id'), 'missing'),
             (('rng', 'scenario', 'state'), [3, [], None]),
+            (('rng', 'scenario', 'state', 1, 0), 2 ** 32),
         )
         for path, value in cases:
             with self.subTest(path=path), self.assertRaises(tiny_snapshot.SnapshotFormatError):

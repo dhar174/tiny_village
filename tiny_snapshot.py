@@ -89,11 +89,20 @@ def _real(value, path):
     return value
 
 
+def _unicode_scalar_string(value, path):
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError as error:
+        raise SnapshotFormatError(f'{path}: expected Unicode scalar values') from error
+
+
 def _json_data(value, path):
     """Reject Python-only values instead of coercing them through json.dumps."""
-    if value is None or type(value) in (str, int, bool):
+    if value is None or type(value) in (int, bool):
         return
-    if type(value) is float:
+    if type(value) is str:
+        _unicode_scalar_string(value, path)
+    elif type(value) is float:
         _real(value, path)
     elif type(value) is list:
         for index, item in enumerate(value):
@@ -102,6 +111,7 @@ def _json_data(value, path):
         for key, item in value.items():
             if type(key) is not str:
                 _fail(path, 'object keys must be strings')
+            _unicode_scalar_string(key, f'{path} object key')
             _json_data(item, f'{path}.{key}')
     else:
         _fail(path, 'expected plain JSON data')
@@ -156,10 +166,14 @@ def _validate_rng(value):
                 or type(parts[1]) is not list or any(type(number) is not int for number in parts[1])
                 or (parts[2] is not None and type(parts[2]) not in (int, float))):
             _fail(path, 'invalid random state')
+        candidate = (parts[0], tuple(parts[1]), parts[2])
+        generator = Random(0)
         try:
-            Random(0).setstate((parts[0], tuple(parts[1]), parts[2]))
+            generator.setstate(candidate)
         except (ValueError, TypeError, OverflowError) as error:
             raise SnapshotFormatError(f'{path}: invalid random state') from error
+        if generator.getstate() != candidate:
+            _fail(path, 'random state changes when restored')
 
 
 def validate_snapshot(document: dict) -> None:
@@ -272,7 +286,7 @@ def decode_snapshot(source: str | bytes) -> dict:
 
 
 def _json_bytes(document) -> bytes:
-    return (json.dumps(document, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    return (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
 
 
 def encode_snapshot(document: dict) -> bytes:
