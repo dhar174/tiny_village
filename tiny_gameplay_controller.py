@@ -5385,6 +5385,61 @@ class GameplayController:
         return {**quests, **{field: {key_for(key): value for key, value in quests[field].items()}
                              for field in ('active_quests', 'completed_quests') if field in quests}}
 
+    @staticmethod
+    def _validate_partial_checkpoint_sections(game_state):
+        """Check fields consumed by the controller before applying any legacy data."""
+        def require(path, valid, expected):
+            if not valid:
+                raise SnapshotFormatError(f'Invalid partial checkpoint {path}: expected {expected}')
+
+        sections = ('characters', 'achievements', 'statistics', 'weather', 'quest_system')
+        if not any(name in game_state for name in sections):
+            raise SnapshotFormatError('Unversioned file has no supported partial checkpoint sections')
+        for name in sections:
+            if name in game_state:
+                require(name, isinstance(game_state[name], dict), 'an object')
+
+        if 'weather' in game_state:
+            weather = game_state['weather']
+            require('weather.current_weather', isinstance(weather.get('current_weather'), str), 'a string')
+            require('weather.temperature', type(weather.get('temperature')) in (int, float), 'a number')
+            require('weather.last_change', type(weather.get('last_change')) in (int, float), 'a number')
+
+        counters = ('actions_executed', 'actions_failed', 'characters_created', 'errors_recovered')
+        for name, value in game_state.get('statistics', {}).items():
+            if name in counters or name.startswith('events_'):
+                require(f'statistics.{name}', type(value) is int and value >= 0, 'a non-negative integer')
+
+        achievements = game_state.get('achievements', {})
+        for name in ('village_milestones', 'social_achievements', 'economic_achievements'):
+            if name in achievements:
+                require(f'achievements.{name}', isinstance(achievements[name], dict), 'an object')
+
+        if 'quest_system' not in game_state:
+            return
+        quests = game_state['quest_system']
+        for name in ('active_quests', 'completed_quests'):
+            records = quests.get(name)
+            require(f'quest_system.{name}', isinstance(records, dict), 'an object')
+            for actor_id, entries in records.items():
+                path = f'quest_system.{name}.{actor_id}'
+                require(path, isinstance(entries, list), 'an array')
+                for index, entry in enumerate(entries):
+                    entry_path = f'{path}[{index}]'
+                    require(entry_path, isinstance(entry, dict), 'an object')
+                    if name == 'active_quests':
+                        require(f'{entry_path}.name', isinstance(entry.get('name'), str), 'a string')
+                        for field in ('assigned_time', 'progress', 'target'):
+                            if field in entry:
+                                require(f'{entry_path}.{field}', type(entry[field]) in (int, float), 'a number')
+        templates = quests.get('quest_templates')
+        require('quest_system.quest_templates', isinstance(templates, list) and templates, 'a non-empty array')
+        for index, template in enumerate(templates):
+            path = f'quest_system.quest_templates[{index}]'
+            require(path, isinstance(template, dict), 'an object')
+            for name in ('name', 'description', 'type'):
+                require(f'{path}.{name}', isinstance(template.get(name), str), 'a string')
+
     def save_game_state(self, filepath: str) -> bool:
         """Atomically save the current unversioned, partial same-session checkpoint."""
         if not self._validate_live_world(actors=True):
@@ -5437,20 +5492,9 @@ class GameplayController:
                 validate_snapshot(game_state)
                 raise SnapshotFormatError('Portable snapshot restore is not available yet; live state was not changed')
 
-            sections = ('characters', 'achievements', 'statistics', 'weather', 'quest_system')
-            if not any(name in game_state for name in sections):
-                raise SnapshotFormatError('Unversioned file has no supported partial checkpoint sections')
-            for name in sections:
-                if name in game_state and not isinstance(game_state[name], dict):
-                    raise SnapshotFormatError(f'Invalid partial checkpoint {name}: expected an object')
+            self._validate_partial_checkpoint_sections(game_state)
             quests = None
             if 'quest_system' in game_state:
-                for field in ('active_quests', 'completed_quests'):
-                    if field in game_state['quest_system'] and not isinstance(
-                        game_state['quest_system'][field], dict
-                    ):
-                        raise SnapshotFormatError(
-                            f'Invalid partial checkpoint quest_system.{field}: expected an object')
                 actor_keys = {str(actor.uuid): actor.uuid for actor in self.characters.values()}
                 quests = self._checkpoint_quest_keys(game_state['quest_system'],
                                                      lambda key: actor_keys.get(key, key))

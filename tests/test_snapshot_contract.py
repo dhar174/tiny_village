@@ -183,25 +183,65 @@ with TemporaryDirectory() as directory:
 
     def test_legacy_validation_rejects_invalid_consumed_fields_before_updating(self):
         self.run_world("""
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from tiny_jobs import JobManager
 
-gain(actor)
-quests = controller.quest_system
-weather = controller.weather_system
-stats = dict(controller.game_statistics)
-requests = dict(controller._plan_records)
+jobs = JobManager()
+actor_id = str(actor.uuid)
 with TemporaryDirectory() as directory:
     path = Path(directory) / 'slot.json'
-    for invalid in ({'weather': []}, {'quest_system': {'active_quests': []}},
-                    {'characters': {str(actor.uuid): None}}, {'achievements': []}):
-        path.write_text(json.dumps({'statistics': {'changed': 1}, **invalid}))
-        assert not controller.load_game_state(path)
-        assert controller.game_statistics == stats and 'changed' not in controller.game_statistics
+    jobs.assign_character_to_job(actor, 'Gardener')
+    assert controller.save_game_state(path)
+    staged = json.loads(path.read_bytes())
+    assert staged['characters'][actor_id]['career']['role'] == 'Gardener'
+    jobs.leave_job(actor)
+    gain(actor)
+    quests = controller.quest_system
+    weather = controller.weather_system
+    stats = dict(controller.game_statistics)
+    achievements = deepcopy(controller.global_achievements)
+    requests = dict(controller._plan_records)
+    old_job = actor.job
+    staged['statistics']['probe_label'] = {'unknown': True}
+    staged['weather']['probe_label'] = 'legacy metadata'
+    staged['quest_system']['active_quests'][actor_id] = [
+        {'name': 'Gather Resources', 'type': 'collection', 'assigned_time': 0,
+         'progress': 0, 'target': 100, 'note': {'unknown': True}}
+    ]
+    for keys, value in (
+        (('weather',), []), (('weather',), {}), (('weather', 'last_change'), []),
+        (('weather', 'temperature'), False), (('weather', 'current_weather'), {}),
+        (('statistics', 'events_processed'), []), (('statistics', 'actions_executed'), True),
+        (('achievements',), []), (('achievements', 'village_milestones'), False),
+        (('quest_system',), {}), (('quest_system', 'active_quests'), []),
+        (('quest_system', 'active_quests', actor_id), [False]),
+        (('quest_system', 'active_quests', actor_id, 0, 'progress'), 'almost'),
+        (('quest_system', 'completed_quests', actor_id), False),
+        (('quest_system', 'quest_templates'), []),
+        (('quest_system', 'quest_templates', 0, 'description'), []),
+        (('characters', actor_id), None),
+    ):
+        invalid = deepcopy(staged)
+        node = invalid
+        for key in keys[:-1]:
+            node = node[key]
+        node[keys[-1]] = value
+        path.write_text(json.dumps(invalid))
+        assert not controller.load_game_state(path), keys
+        assert actor.job is old_job and graph.G.nodes[actor]['job'] is old_job
+        assert controller.game_statistics == stats and controller.global_achievements == achievements
         assert controller.quest_system is quests and controller.weather_system is weather
         assert controller._plan_records == requests
         assert not controller._runtime_halted()
+    path.write_text(json.dumps(staged))
+    assert controller.load_game_state(path)
+    assert actor.job.get_job_name() == 'Gardener'
+    assert controller.game_statistics['probe_label'] == {'unknown': True}
+    assert controller.weather_system['probe_label'] == 'legacy metadata'
+    assert controller.quest_system['active_quests'][actor.uuid][0]['note'] == {'unknown': True}
 """)
 
     def test_checkpoint_overwrite_preserves_old_history_until_commit(self):
