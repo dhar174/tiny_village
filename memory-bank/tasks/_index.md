@@ -1,6 +1,7 @@
 ## Tasks Index
 
 ## In Progress
+- [TASK041](TASK041-versioned-snapshots-755.md) P7-01 snapshot contract and atomic saves (#755) — #846 includes validation against lossy Unicode and RNG states; portable runtime restore remains separate (Updated: 2026-12-10 America/New_York).
 - [TASK040](TASK040-economic-integration-198.md) P6-04 economic integration (#198) — one graph-backed work, trade, and consumption path. #750/#751 and final integration remain separate (Updated: 2026-12-05 America/New_York).
 - [TASK039](TASK039-job-qualifications-199.md) Job qualifications and promotions (#199, #203) — implemented on `phase6/199-job-qualifications`; limits and verification commands recorded. #198 remains separate (Updated: 2026-12-05 America/New_York).
 - [TASK038](TASK038-playable-pixel-village-835.md) Minimum playable pixel-art pass (#835) — PR #836 includes review corrections for topmost selection, the Farm path and Events layout. Keep #748 separate (Updated: 2026-12-04 America/New_York).
