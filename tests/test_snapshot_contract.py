@@ -57,6 +57,8 @@ class TestSnapshotCodec(unittest.TestCase):
         original['scenario']['config']['escaped-lone-surrogate'] = '\ud800'
         with self.assertRaisesRegex(tiny_snapshot.SnapshotFormatError, 'Unicode'):
             tiny_snapshot.decode_snapshot(json.dumps(original))
+        with self.assertRaisesRegex(tiny_snapshot.SnapshotFormatError, 'Unicode'):
+            tiny_snapshot.decode_save_document('{"weather":{"current_weather":"\\ud800"}}')
 
     def test_version_gate_rejects_missing_incompatible_and_boolean_versions(self):
         valid = json.loads(FIXTURE.read_text())
@@ -241,6 +243,7 @@ with TemporaryDirectory() as directory:
     for keys, value in (
         (('weather',), []), (('weather',), {}), (('weather', 'last_change'), []),
         (('weather', 'temperature'), False), (('weather', 'current_weather'), {}),
+        (('weather', 'current_weather'), chr(0xD800)),
         (('statistics', 'events_processed'), []), (('statistics', 'actions_executed'), True),
         (('achievements',), []), (('achievements', 'village_milestones'), False),
         (('quest_system',), {}), (('quest_system', 'active_quests'), []),

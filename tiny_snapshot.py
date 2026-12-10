@@ -48,11 +48,13 @@ def decode_save_document(source: str | bytes) -> dict:
             source = source.decode('utf-8')
         document = json.loads(source, object_pairs_hook=_unique_members,
                               parse_float=_parse_float, parse_constant=_parse_float)
+        _object(document, 'save')
+        _json_data(document, 'save')
     except SnapshotFormatError:
         raise
     except (ValueError, TypeError, RecursionError) as error:
         raise SnapshotFormatError(f'Invalid UTF-8 JSON save: {error}') from error
-    return _object(document, 'save')
+    return document
 
 
 def has_snapshot_marker(document: dict) -> bool:
