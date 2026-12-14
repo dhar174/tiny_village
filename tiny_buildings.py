@@ -502,13 +502,18 @@ class Building:
         stories=1,
         num_rooms: int = 1,
         address="123 Main St",
-        action_system: ActionSystem = ActionSystem(),
+        action_system: ActionSystem = None,
         door=None,
         building_type="building",
         owner=None,
         location=None,
         building_manager=None,
+        *,
+        building_id=None,
+        condition=100,
     ):
+        if action_system is None:
+            action_system = ActionSystem()
         self.name = name
         self.height = height
         self.width = width
@@ -523,7 +528,8 @@ class Building:
         self.building_manager = building_manager
 
         self.area_val = self.area()
-        self.uuid = uuid.uuid4()
+        self.uuid = uuid.uuid4() if building_id is None else building_id
+        self.condition = condition
         self.coordinates_location = (x, y)
         
         # Register with building manager if provided
@@ -583,6 +589,8 @@ class Building:
     def _create_building_interactions(self, action_system):
         """Create interactions based on building type"""
         interactions = []
+        graph = (getattr(action_system, 'graph_manager', None)
+                 or getattr(getattr(action_system, 'action_generator', None), 'graph_manager', None))
         
         # Get interaction names for this building type
         interaction_names = BUILDING_TYPE_INTERACTIONS.get(self.building_type, ["Enter Building"])
@@ -597,6 +605,7 @@ class Building:
                             preconditions_dict[interaction_name]
                         ),
                         effect_dict[interaction_name],
+                        graph_manager=graph,
                     )
                     interactions.append(action)
                 except Exception as e:
@@ -607,6 +616,7 @@ class Building:
                             "Enter Building",
                             [],  # No preconditions as fallback
                             effect_dict.get("Enter Building", []),
+                            graph_manager=graph,
                         )
                         interactions.append(basic_action)
         
@@ -616,6 +626,7 @@ class Building:
                 "Enter Building",
                 [],
                 effect_dict.get("Enter Building", []),
+                graph_manager=graph,
             )
             interactions.append(basic_action)
             
@@ -665,6 +676,7 @@ class Building:
             "type": self.building_type,
             "address": self.address,
             "dimensions": {"width": self.width, "height": self.height, "length": self.length},
+            "condition": self.condition,
             "stories": self.stories,
             "area": self.area_val,
             "location": {
