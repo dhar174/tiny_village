@@ -61,6 +61,8 @@ class Location:
         security=0,
         threat_level=0,
         popularity=0,
+        *,
+        location_id=None,
     ):
         ActionSystem = importlib.import_module("actions").ActionSystem
         Action = importlib.import_module("actions").Action
@@ -106,7 +108,7 @@ class Location:
         self.activities_available = []
         self.accessible = True
         self.current_visitors = []
-        self._uuid = uuid.uuid4()
+        self._uuid = uuid.uuid4() if location_id is None else location_id
         self.visit_count = 0
 
     def add_activity(self, activity):

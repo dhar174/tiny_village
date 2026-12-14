@@ -207,7 +207,25 @@ class ContextMenu:
 
 
 class MapController:
-    def __init__(self, map_image_path, map_data, *, canvas_size=(800, 600)):
+    @classmethod
+    def from_restored_world(cls, world):
+        """Project the staged entities into the same grid used for clicks and drawing."""
+        footprints = []
+        for building in world.buildings.values():
+            lot = building.location
+            footprints.append({
+                "uuid": building.uuid, "name": building.name, "type": building.building_type,
+                "rect": pygame.Rect(lot.x, lot.y, lot.width, lot.height),
+            })
+        data = {"width": world.width, "height": world.height, "terrain": dict(world.terrain),
+                "buildings": footprints}
+        village = cls(None, data, canvas_size=(world.width, world.height),
+                      restored_buildings=world.buildings.values())
+        for location in world.locations.values():
+            village.add_location(location)
+        return village
+
+    def __init__(self, map_image_path, map_data, *, canvas_size=(800, 600), restored_buildings=None):
         self.map_data = map_data
         self._canvas_size = canvas_size
         self._name_font = None
@@ -237,8 +255,11 @@ class MapController:
         self.info_display_time = 0
         self.info_timeout = 5.0  # How long to show info panels
         # Building management - convert legacy building data to Building objects
-        self.buildings = []  # List of Building objects
-        self._initialize_buildings()
+        if restored_buildings is None:
+            self.buildings = []
+            self._initialize_buildings()
+        else:
+            self.buildings = list(restored_buildings)
     
     def _load_map_image_safely(self, map_image_path):
         """

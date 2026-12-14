@@ -1,0 +1,35 @@
+{
+  "map": {"width": 480, "height": 420, "terrain": [[7, 12, 2.5]]},
+  "locations": [
+    {
+      "id": "location-home", "kind": "home",
+      "state": {"name": "Orchard", "position": [0, 0], "size": [60, 60],
+                "security": 7, "accessible": true, "visit_count": 12}
+    },
+    {
+      "id": "10658078-d298-463e-8318-82171167cb20", "kind": "building",
+      "state": {"name": "South lot", "position": [220, 260], "size": [52, 36]}
+    }
+  ],
+  "buildings": [
+    {
+      "id": "workshop", "kind": "workshop",
+      "location_id": "10658078-d298-463e-8318-82171167cb20",
+      "state": {
+        "name": "South mill", "condition": 37, "owner_id": "actor-emma",
+        "resources": {"food": 0, "materials": 0, "goods": 4, "services": 0, "tools": 2, "knowledge": 0}
+      }
+    }
+  ],
+  "items": [
+    {"id": "owned-meal", "kind": "food", "location_id": null, "quantity": 1,
+     "state": {"name": "Meal"}},
+    {"id": "ground-tool", "kind": "tool", "location_id": "location-home", "quantity": 2,
+     "state": {"name": "Hoe", "position": [6, 11], "description": "Small hoe",
+               "value": 5, "weight": 2, "tool_type": "hoe", "durability": 43, "efficiency": 1.25}},
+    {"id": "c042ecab-0a4b-4dce-baa8-7ad193628aaa", "kind": "food",
+     "location_id": "location-home", "quantity": 3,
+     "state": {"name": "Meal", "position": [8, 15], "description": "Soup", "value": 3,
+               "weight": 1, "calories": 350, "perishable": true, "cooked": true}}
+  ]
+}
