@@ -1659,8 +1659,22 @@ class SystemRecoveryManager:
 
 
 class GameplayController:
+    @classmethod
+    def from_actor_snapshot(cls, document, *, time_manager, config=None, memory_mode='basic'):
+        """Build a paused controller for the actor/world stage of portable restoration."""
+        from tiny_actor_restore import restore_actors
+
+        restored = restore_actors(document, time_manager=time_manager, memory_mode=memory_mode)
+        return cls(graph_manager=restored.world.graph, config=config, _restored=restored)
+
+    def capture_actor_snapshot(self, document):
+        """Fill the actor and plan sections of a detached v1 world document."""
+        from tiny_actor_restore import capture_actors
+
+        return capture_actors(document, self)
+
     def __init__(
-        self, graph_manager: GraphManager = None, config: Dict[str, Any] = None
+        self, graph_manager: GraphManager = None, config: Dict[str, Any] = None, *, _restored=None
     ):
         """Initialize the gameplay controller with improved error handling and configuration."""
         self.config = deepcopy(config or {})
@@ -1676,9 +1690,12 @@ class GameplayController:
                 raise ValueError(f'planning.{key} must be a positive integer')
         self._max_recovery_attempts = planning.get('max_recovery_attempts', 3)
         self._max_pending_requests = planning.get('max_pending_requests', 16)
+        if _restored is not None and any(
+                len(record['pending']) > self._max_pending_requests for record in _restored.plans.values()):
+            raise SnapshotFormatError('plans: saved queue exceeds controller capacity')
         self._plan_records = {}
         self._execution_bindings = None
-        self._planning_time = 0.
+        self._planning_time = 0. if _restored is None else _restored.elapsed_seconds
         self._recovery = RecoveryJournal()
         self._runtime_graph = None
         self._legacy_handlerless_events = False
@@ -1694,7 +1711,7 @@ class GameplayController:
         self.ui_fonts = {}
         self.initialization_errors = []
         self.running = True
-        self.paused = False
+        self.paused = _restored is not None
         self.time_scale_factor = 1.0 # Added for time scaling
         self._cached_speed_text = None
         self._last_time_scale_factor = None
@@ -1729,7 +1746,7 @@ class GameplayController:
         
         # Initialize checkpoint manager for game state persistence
         checkpoint_config = self.config.get("checkpoint", {})
-        if self.headless and "directory" not in checkpoint_config:
+        if (self.headless or _restored is not None) and "directory" not in checkpoint_config:
             self._temporary_checkpoint_directory = tempfile.TemporaryDirectory(prefix="tiny-village-")
             checkpoint_dir = self._temporary_checkpoint_directory.name
         else:
@@ -1762,10 +1779,10 @@ class GameplayController:
             self.graph_manager = graph_manager
 
         try:
-            self.strategy_manager = StrategyManager(
+            self.strategy_manager = (_restored.strategy_manager if _restored is not None else StrategyManager(
                 graph_manager=self.graph_manager,
                 use_llm=self.config.get("characters", {}).get("use_llm", False),
-            )
+            ))
         except Exception as e:
             logger.error(f"Failed to initialize StrategyManager: {e}")
             self.strategy_manager = None
@@ -1802,7 +1819,7 @@ class GameplayController:
             self.initialization_errors.append("StorytellingSystem initialization failed")
 
         if not self.headless:
-            self._initialize_rendering()
+            self._initialize_rendering(None if _restored is None else _restored.world)
 
         # Initialize ActionResolver
         self.action_resolver = None
@@ -1840,7 +1857,10 @@ class GameplayController:
 
         # Required simulation failures propagate; no substitute Characters.
         try:
-            self.initialize_game_systems()
+            if _restored is None:
+                self.initialize_game_systems()
+            else:
+                self._bind_restored_actor_systems(_restored)
             required = (self.graph_manager, self.strategy_manager, self.event_handler,
                         self.action_system, self.gametime_manager)
             if any(service is None for service in required):
@@ -1851,7 +1871,7 @@ class GameplayController:
 
         # A bounded headless check must not generate config files or read implicit
         # user preferences that could re-enable rendering or model services.
-        if not self.headless:
+        if not self.headless and _restored is None:
             self.setup_user_driven_configuration()
 
         # Initialize feature systems (delegate social networks to GraphManager)
@@ -1874,6 +1894,8 @@ class GameplayController:
         self._runtime_time_manager = self.gametime_manager
         self.economic_simulation = self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
         self._runtime_economy = self.economic_simulation
+        if _restored is not None:
+            self._install_restored_plans(_restored.plans)
 
         # Log initialization status
         if self.initialization_errors:
@@ -1883,7 +1905,35 @@ class GameplayController:
         else:
             logger.info("GameplayController initialized successfully")
 
-    def _initialize_rendering(self):
+    def _bind_restored_actor_systems(self, restored):
+        from tiny_animation_system import AnimationSystem
+
+        self.action_system = restored.action_system
+        self.action_resolver = ActionResolver(action_system=self.action_system, graph_manager=self.graph_manager)
+        self.gametime_manager = restored.time_manager
+        self.animation_system = AnimationSystem()
+        self.building_manager = restored.world.building_manager
+        self.characters = {actor.uuid: actor for actor in restored.active_actors}
+        self._restored_world = restored.world
+        self._restored_relationships = restored.relationships
+        self._restored_economy = restored.economy
+        if self.map_controller is not None:
+            for actor in restored.active_actors:
+                actor.position = pygame.Vector2(actor.position)
+            self.map_controller.characters.update(self.characters)
+
+    def _install_restored_plans(self, records):
+        for identity, saved in records.items():
+            self._plan_records[identity] = {
+                'actor': saved['actor'], 'accumulator': saved['interval_fraction'] * self._action_interval,
+                'active': saved['active'], 'pending': saved['pending'],
+            }
+        self._request_counter = max(
+            (entry['arrival'] for record in self._plan_records.values()
+             for entry in (record['active'], *record['pending']) if entry is not None), default=0)
+        self._execution_bindings = (self.graph_manager, self.strategy_manager)
+
+    def _initialize_rendering(self, restored_world=None):
         """Initialize actual Pygame resources only for visual use."""
         global pygame, MapController
         import pygame
@@ -1905,6 +1955,9 @@ class GameplayController:
                 self._owns_display_surface = True
                 pygame.display.set_caption("Tiny Village")
             self.clock = pygame.time.Clock()
+            if restored_world is not None:
+                self.map_controller = MapController.from_restored_world(restored_world)
+                return
             map_config = self.config.get("map", {})
             self.map_controller = MapController(
                 map_config.get("image_path"),
@@ -2723,6 +2776,8 @@ class GameplayController:
                 "name": char_data["name"],
                 "age": char_data.get("age", random.randint(18, 65)),
                 "pronouns": char_data.get("pronouns", "they/them"),
+                "physical_appearance": char_data.get("physical_appearance", ""),
+                "physical_beauty": char_data.get("physical_beauty"),
                 "job": char_data.get("job", "Unemployed"),
                 "education_credentials": char_data.get("education_credentials", ()),
                 "job_experience_hours": char_data.get("job_experience_hours"),

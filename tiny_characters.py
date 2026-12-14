@@ -516,6 +516,11 @@ class Goal:
                     derived = dict(current.dict_or_obj)
                     derived['has_job'] = job_is_employed(values['job'])
                     current = State(derived)
+                elif condition.attribute == 'has_investment':
+                    derived = dict(current.dict_or_obj)
+                    if type(derived.get('has_investment')) is not bool:
+                        derived['has_investment'] = target.has_investment()
+                    current = State(derived)
                 results.append(bool(condition.check_condition(
                     current, attribute=_canonical_attribute(condition.attribute))))
             except Exception as error:
@@ -2112,13 +2117,14 @@ class Character:
         energy: int = 100,
         romanceable: bool = True,
         physical_appearance: str = "",
-        physical_beauty: int = random.randint(0, 100),
+        physical_beauty: int | None = None,
         *,
         memory_mode: str = "full",
         education_credentials=(),
         job_experience_hours=None,
         actor_id: uuid.UUID | None = None,
         rng: random.Random | None = None,
+        _restored_fields=None,
     ):
         if actor_id is not None and not isinstance(actor_id, uuid.UUID):
             raise TypeError('Character actor_id must be a UUID')
@@ -2247,7 +2253,25 @@ class Character:
         self.goap_planner = GOAPPlanner(self.graph_manager)
         from tiny_prompt_builder import PromptBuilder
 
-        self.prompt_builder = PromptBuilder(self)
+        self.prompt_builder = PromptBuilder(self, graph_manager=self.graph_manager)
+        self.physical_appearance = physical_appearance
+        self.physical_beauty = physical_beauty
+
+        if _restored_fields is not None:
+            # Only the actor adapter supplies these validated runtime objects.
+            self.__dict__.update(_restored_fields)
+            self._uuid = actor_id
+            self.gametime_manager = gametime_manager
+            self.memory_manager = MemoryManager(gametime_manager, mode=memory_mode)
+            self.prompt_builder.memory_manager = self.memory_manager
+            self.prompt_builder.context_manager.memory_manager = self.memory_manager
+            self.friendship_grid = []
+            self.romantic_relationships = []
+            self.exclusive_relationship = None
+            self.goals = []
+            self.state = self.get_state()
+            return
+
         self.pronouns = self.set_pronouns(pronouns)
         self.friendship_grid = friendship_grid if friendship_grid else [{}]
         self.job = None
@@ -2408,11 +2432,10 @@ class Character:
         return self.location.get_coordinates()
 
     def set_coordinates_location(self, *coordinates):
-        if len(coordinates) == 1:
-            if isinstance(coordinates[0], tuple):
-                self.location.set_coordinates(coordinates[0])
-        elif len(coordinates) == 2:
-            self.location.set_coordinates(coordinates)
+        if len(coordinates) == 1 and isinstance(coordinates[0], tuple):
+            coordinates = coordinates[0]
+        if len(coordinates) == 2:
+            self.location.set_coordinates(*coordinates)
 
         return self.location.coordinates_location
 
@@ -2760,6 +2783,11 @@ class Character:
         return f"Character({self.name}, {self.age}, {self.pronouns}, {self.job}, {self.health_status}, {self.hunger_level}, {self.wealth_money}, {self.mental_health}, {self.social_wellbeing}, {self.job_performance}, {self.community}, {self.recent_event}, {self.long_term_goal}, {self.home}, {self.inventory}, {self.motives}, {self.personality_traits}, {self.skills}, {self.career_goals}, {self.possible_interactions}, {self.move_speed}, {self.location}, {self.energy}, {self.romanceable}, {self.romantic_relationships}, {self.exclusive_relationship}, {self.base_libido}, {self.monogamy}, {self.investment_portfolio}, {self.goals}, {self.needed_items}, {self.stamina}, {self.current_satisfaction}, {self.current_mood}, {self.current_activity}, {self.speed}, {self.path}, {self.destination})"
 
     def __str__(self):
+        from tiny_buildings import House
+
+        if not isinstance(self.home, House):
+            site = self.site if getattr(self, 'site', None) is not None else self.location
+            return f"{self.name}, age {self.age}, at {site.name} {self.coordinates_location}"
         return f"\n{self.name} is a {self.age}-year-old {self.pronouns}. {pronoun_mapper[self.pronouns][0].capitalize()} is a {self.job.job_title if isinstance(self.job, JobRoles) else self.job} with {self.wealth_money} money. {pronoun_mapper[self.pronouns][0].capitalize()} is feeling {self.current_mood}. {pronoun_mapper[self.pronouns][0].capitalize()} is currently located at {self.location.name} with coordinates {self.location.get_coordinates()}. \n \
           {self.name} has the following investment portfolio: {self.investment_portfolio}. \n \
           {self.name} has the following motives: {self.motives}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following skills: {self.skills.get_skills_as_list_of_strings()}. \n \
@@ -2966,6 +2994,8 @@ class Character:
             "age": self.age,
             "pronouns": self.pronouns,
             "job": self.job,
+            "physical_appearance": self.physical_appearance,
+            "physical_beauty": self.physical_beauty,
             # Physical and mental state
             "health_status": self.health_status,
             "mental_health": self.mental_health,
@@ -3007,6 +3037,8 @@ class Character:
             # Life status
             "recent_event": self.recent_event,
             "long_term_goal": self.long_term_goal,
+            "career_goals": list(self.career_goals),
+            "short_term_goals": list(self.short_term_goals),
             "current_mood": getattr(self, "current_mood", 50),
             "current_activity": getattr(self, "current_activity", "None"),
             # Living situation
@@ -3021,9 +3053,7 @@ class Character:
             "control": getattr(self, "control", 0),
             "beauty": getattr(self, "beauty", 0),
             # Relationships
-            "friendship_count": (
-                len(self.friendship_grid) if self.friendship_grid else 0
-            ),
+            "friendship_count": len(self.get_friendship_grid() or ()),
             "relationship_status": (
                 "in_relationship"
                 if getattr(self, "exclusive_relationship", None)
@@ -3324,6 +3354,8 @@ class Character:
         return self._mutate_scalar("material_goods", lambda current: material_goods)
 
     def get_friendship_grid(self):
+        if getattr(self, '_derive_friendship_grid', False):
+            return self.generate_friendship_grid()
         return self.friendship_grid
 
     def generate_friendship_grid(self):
@@ -3335,10 +3367,10 @@ class Character:
 
         try:
             # Get all character relationships from the graph manager
-            relationships = self.graph_manager.analyze_character_relationships(self)
+            relationships = self.graph_manager.retrieve_characters_relationships(self)
 
             for neighbor, relationship_data in relationships.items():
-                if hasattr(neighbor, "name"):  # Ensure it's a character node
+                if isinstance(neighbor, Character) and relationship_data:
                     friendship_entry = {
                         "character_name": neighbor.name,
                         "character_id": neighbor,
@@ -3439,7 +3471,7 @@ class Character:
 
         goal_queue = []
         # if len(self.goals) > 1:
-        if not self.goals or len(self.goals) == 0:
+        if not self.goals and not getattr(self, '_saved_goals_established', False):
             goal_generator = GoalGenerator(
                 self.motives, self.graph_manager, self.goap_planner, self.prompt_builder
             )

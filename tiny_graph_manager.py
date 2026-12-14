@@ -860,6 +860,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             raise ValueError("Actor coordinates must be a finite point")
         self.update_node_attribute(actor, "coordinates_location", point)
         actor.coordinates_location = point
+        anchor = getattr(actor, '_movement_anchor', None)
+        if anchor is not None and anchor is actor.location:
+            anchor.set_coordinates(*point)
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)

@@ -1,0 +1,438 @@
+"""Portable records for supported native goals and scheduled actor actions."""
+import ast
+from copy import deepcopy
+
+from actions import Condition, _ATTRIBUTE_ALIASES
+from tiny_characters import Goal
+from tiny_items import ItemInventory
+from tiny_snapshot import SnapshotFormatError, _array, _fail, _integer, _json_data, _object, _text
+from tiny_strategy_manager import PlanRequest
+from tiny_utility_functions import UtilityGoal
+from tiny_world_restore import _boolean, _runtime_real
+
+
+class EntityReferences:
+    """Translate between typed saved IDs and the exact objects in one world."""
+
+    def __init__(self):
+        self.objects = {}
+        self.ids = {}
+
+    def add(self, kind, identifier, entity):
+        self.objects[kind, identifier] = entity
+        self.ids[id(entity)] = (kind, identifier)
+
+    def capture(self, entity, path, *, markers=()):
+        if entity is None or type(entity) is str and entity in markers:
+            return entity
+        try:
+            kind, identifier = self.ids[id(entity)]
+        except KeyError:
+            _fail(path, 'entity is absent from the snapshot')
+        return {'kind': kind, 'id': identifier}
+
+    def restore(self, reference, path, *, markers=()):
+        if reference is None or type(reference) is str and reference in markers:
+            return reference
+        record = _object(reference, path)
+        kind = _text(record.get('kind'), f'{path}.kind')
+        identifier = _text(record.get('id'), f'{path}.id')
+        try:
+            return self.objects[kind, identifier]
+        except KeyError:
+            _fail(path, f'unknown {kind} reference {identifier!r}')
+
+
+def pack_data(value, path):
+    """Detach JSON-compatible gameplay data, retaining tuples used by goal criteria."""
+    if type(value) is tuple:
+        return {'tuple': [pack_data(item, path) for item in value]}
+    if type(value) is list:
+        return [pack_data(item, path) for item in value]
+    if type(value) is dict:
+        if set(value) == {'tuple'}:
+            _fail(path, 'reserved tuple marker')
+        _json_data(dict.fromkeys(value), path)
+        return {key: pack_data(item, path) for key, item in value.items()}
+    _json_data(value, path)
+    return value
+
+
+def unpack_data(value, path):
+    if type(value) is dict:
+        if set(value) == {'tuple'}:
+            return tuple(unpack_data(item, path) for item in _array(value['tuple'], path))
+        return {key: unpack_data(item, path) for key, item in value.items()}
+    if type(value) is list:
+        return [unpack_data(item, path) for item in value]
+    return value
+
+
+_SCALAR_CONDITIONS = frozenset(_ATTRIBUTE_ALIASES) | {
+    'age', 'beauty', 'community', 'control', 'current_mood', 'current_satisfaction',
+    'energy', 'happiness', 'has_investment', 'has_job', 'health_status', 'hope', 'hunger_level',
+    'job_performance', 'luxury', 'material_goods', 'mental_health', 'romanceable', 'safety',
+    'shelter', 'social_wellbeing', 'stability', 'stamina', 'success', 'wealth_money',
+    'personality_traits.openness', 'personality_traits.conscientiousness',
+    'personality_traits.agreeableness', 'personality_traits.extraversion',
+    'personality_traits.neuroticism',
+}
+_INVENTORY_PREDICATES = {
+    'check_has_item_by_type', 'check_has_item_by_name', 'check_has_item_by_attribute_value',
+}
+_OPERATORS = {'eq', 'ne', 'lt', 'le', 'gt', 'ge'}
+_MARKERS = ('initiator', 'target')
+_OPERATOR_SYMBOLS = {'==', '!=', '<', '<=', '>', '>='}
+
+
+def _inventory_arguments(name, arguments, path):
+    lookup = name.removeprefix('check_has_item_by_')
+    if lookup == 'attribute_value':
+        if not 2 <= len(arguments) <= 4:
+            _fail(path, 'expected an item field, value and optional operator and category')
+        field = _text(arguments[0], path)
+        if field.startswith('_') or '.' in field:
+            _fail(path, 'expected a public item field')
+        value = arguments[1]
+        if value is not None and type(value) not in (bool, int, float, str):
+            _fail(path, 'expected a scalar item value')
+        if len(arguments) == 4 and arguments[3] is not None:
+            _inventory_categories(arguments[3], path)
+    else:
+        if not 1 <= len(arguments) <= 3:
+            _fail(path, 'expected a name or category and optional amount and operator')
+        if lookup == 'name':
+            _text(arguments[0], path)
+        else:
+            _inventory_categories(arguments[0], path)
+        if len(arguments) >= 2 and _runtime_real(arguments[1], path) < 0:
+            _fail(path, 'expected a nonnegative quantity')
+    if len(arguments) >= 3:
+        op = _text(arguments[2], path)
+        if op not in _OPERATORS | _OPERATOR_SYMBOLS:
+            _fail(path, 'unsupported inventory operator')
+
+
+def _inventory_categories(value, path):
+    values = value if type(value) in (tuple, list) else (value,)
+    if not values or any(ItemInventory._category(category) is None for category in values):
+        _fail(path, 'unsupported inventory category')
+
+
+def _condition_attribute(attribute, path):
+    base, call, literal = _text(attribute, path).partition('(')
+    if not call and base in _SCALAR_CONDITIONS:
+        return {'kind': 'attribute', 'name': base}
+    if call and base.startswith('inventory.') and base[10:] in _INVENTORY_PREDICATES and literal.endswith(')'):
+        try:
+            arguments = ast.literal_eval(literal[:-1])
+        except (ValueError, SyntaxError, RecursionError):
+            _fail(path, 'invalid inventory arguments')
+        if isinstance(arguments, (list, tuple)):
+            _inventory_arguments(base[10:], arguments, path)
+            return {'kind': 'inventory', 'name': base[10:], 'arguments': pack_data(list(arguments), path)}
+    _fail(path, f'unsupported condition attribute {attribute!r}')
+
+
+def _capture_condition(condition, entities, path):
+    return {
+        'name': _text(condition.name, f'{path}.name'),
+        'attribute': _condition_attribute(condition.attribute, f'{path}.attribute'),
+        'target': entities.capture(condition.target, f'{path}.target', markers=_MARKERS),
+        'value': pack_data(condition.satisfy_value, f'{path}.value'),
+        'operator': condition.operator,
+        'weight': _runtime_real(condition.weight, f'{path}.weight'),
+    }
+
+
+def _restore_condition(record, entities, path):
+    record = _object(record, path)
+    attribute_path = f'{path}.attribute'
+    typed = _object(record.get('attribute'), attribute_path)
+    attribute = _text(typed.get('name'), attribute_path)
+    kind = typed.get('kind')
+    if kind == 'inventory' and attribute in _INVENTORY_PREDICATES:
+        arguments = unpack_data(_array(typed.get('arguments'), attribute_path), attribute_path)
+        _inventory_arguments(attribute, arguments, attribute_path)
+        attribute = f'inventory.{attribute}({arguments!r})'
+    elif kind != 'attribute' or attribute not in _SCALAR_CONDITIONS:
+        _fail(attribute_path, 'unsupported condition attribute')
+    op = _text(record.get('operator'), f'{path}.operator')
+    if op not in _OPERATORS or 'value' not in record or 'target' not in record:
+        _fail(path, 'expected supported operator, value and target')
+    target = entities.restore(record['target'], f'{path}.target', markers=_MARKERS)
+    if type(record['target']) is dict and record['target']['kind'] == 'buildings':
+        _fail(f'{path}.target', 'building conditions are outside the graph condition contract')
+    try:
+        return Condition(_text(record.get('name'), f'{path}.name'), attribute, target,
+                         unpack_data(record['value'], f'{path}.value'), op,
+                         _runtime_real(record.get('weight'), f'{path}.weight'))
+    except SnapshotFormatError:
+        raise
+    except (TypeError, ValueError) as error:
+        _fail(f'{path}.value', str(error))
+
+
+def _goal_callbacks(actor):
+    return {
+        'evaluate_utility_function': actor.goap_planner.evaluate_goal_importance,
+        'difficulty': actor.graph_manager.calculate_goal_difficulty,
+        'completion_reward': actor.graph_manager.calculate_reward,
+        'failure_penalty': actor.graph_manager.calculate_penalty,
+        'completion_message': actor.prompt_builder.generate_completion_message,
+        'failure_message': actor.prompt_builder.generate_failure_message,
+    }
+
+
+def _effects(data, path):
+    return {_text(key, path): _runtime_real(value, f'{path}.{key}')
+            for key, value in _object(data, path).items()}
+
+
+def capture_goal(goal, actor, entities, path):
+    if type(goal) not in (Goal, UtilityGoal):
+        _fail(path, 'unsupported goal type')
+    result = {
+        'name': _text(goal.name, f'{path}.name'),
+        'description': goal.description,
+        'score': _runtime_real(goal.score, f'{path}.score'),
+        'effects': _effects(goal.target_effects, f'{path}.effects'),
+    }
+    if type(goal) is UtilityGoal:
+        return dict(result, kind='utility', priority=goal.priority, urgency=goal.urgency,
+                    deadline=pack_data(goal.deadline, f'{path}.deadline'),
+                    attributes=pack_data(goal.attributes, f'{path}.attributes'))
+    if goal.character is not actor or goal.environment is not actor.graph_manager:
+        _fail(path, 'unsupported goal or foreign actor binding')
+    callbacks = {}
+    for name, callback in _goal_callbacks(actor).items():
+        supplied = getattr(goal, name)
+        if supplied is not None and supplied != callback:
+            _fail(f'{path}.{name}', 'unsupported goal callback')
+        callbacks[name] = name if supplied is not None else None
+    return dict(result, kind='character', goal_type=goal.goal_type,
+                target=entities.capture(goal.target, f'{path}.target'),
+                conditions=[
+                    {'status': status, 'conditions': [
+                        _capture_condition(condition, entities, f'{path}.conditions[{index}]')
+                        for index, condition in enumerate(conditions)]}
+                    for status, conditions in goal.completion_conditions.items()],
+                callbacks=callbacks, criteria=pack_data(goal.criteria, f'{path}.criteria'),
+                required_items=pack_data(goal.required_items, f'{path}.required_items'))
+
+
+def restore_goal(record, actor, entities, path):
+    record = _object(record, path)
+    name = _text(record.get('name'), f'{path}.name')
+    description = record.get('description')
+    if type(description) is not str:
+        _fail(f'{path}.description', 'expected a string')
+    score = _runtime_real(record.get('score'), f'{path}.score')
+    effects = _effects(record.get('effects'), f'{path}.effects')
+    if record.get('kind') == 'utility':
+        return UtilityGoal(name, effects, _runtime_real(record.get('priority'), f'{path}.priority'),
+                           score, urgency=_runtime_real(record.get('urgency'), f'{path}.urgency'),
+                           description=description, deadline=unpack_data(record.get('deadline'), path),
+                           attributes=unpack_data(_object(record.get('attributes'), f'{path}.attributes'), path))
+    if record.get('kind') != 'character' or 'target' not in record:
+        _fail(path, 'expected a supported goal kind and target')
+    callbacks = _object(record.get('callbacks'), f'{path}.callbacks')
+    bound = _goal_callbacks(actor)
+    if callbacks.keys() != bound.keys():
+        _fail(f'{path}.callbacks', 'expected the supported goal callback slots')
+    for slot, identifier in callbacks.items():
+        if identifier is None:
+            bound[slot] = None
+        elif identifier != slot:
+            _fail(f'{path}.callbacks.{slot}', 'unknown callback')
+    conditions = {}
+    for index, bucket in enumerate(_array(record.get('conditions'), f'{path}.conditions')):
+        where = f'{path}.conditions[{index}]'
+        bucket = _object(bucket, where)
+        status = _boolean(bucket.get('status'), f'{where}.status')
+        if status in conditions:
+            _fail(where, 'duplicate condition bucket')
+        conditions[status] = [
+            _restore_condition(condition, entities, f'{where}[{position}]')
+            for position, condition in enumerate(_array(bucket.get('conditions'), where))
+        ]
+    criteria = unpack_data(_array(record.get('criteria'), f'{path}.criteria'), path)
+    for criterion in criteria:
+        _object(criterion, f'{path}.criteria')
+    try:
+        goal = Goal(description=description, character=actor, name=name, score=score,
+                    target=entities.restore(record['target'], f'{path}.target'),
+                    completion_conditions=conditions, criteria=criteria, graph_manager=actor.graph_manager,
+                    goal_type=_text(record.get('goal_type'), f'{path}.goal_type'), target_effects=effects,
+                    **bound)
+    except (TypeError, ValueError, AttributeError) as error:
+        _fail(path, f'invalid goal contract: {error}')
+    goal.required_items = restore_requirements(record.get('required_items'), f'{path}.required_items')
+    return goal
+
+
+def restore_requirements(data, path):
+    requirements = unpack_data(_array(data, path), path)
+    for entry in requirements:
+        if type(entry) is dict:
+            continue
+        if type(entry) is tuple and len(entry) == 2 and type(entry[0]) is dict:
+            amount = entry[1]
+            if type(amount) is bool or _runtime_real(amount, path) >= 0:
+                continue
+        _fail(path, 'invalid item requirement')
+    return requirements
+
+
+# The daily catalog is shared with live planning. Contextual offers (e.g. a quote
+# or work occurrence) need the economic/scheduler handoff to survive a restart.
+_ACTION_NAMES = {
+    'noop': 'NoOp', 'wander': 'Wander', 'rest': 'Rest',
+    'leisure': 'Leisure Activity', 'exercise': 'Exercise',
+}
+_PHASES = {'READY', 'RUNNING', 'COMPLETE'}
+
+
+def _action_catalog(strategy, actor):
+    by_name = {action.name: action for action in strategy._build_daily_action_candidates(actor)}
+    return {key: by_name[name] for key, name in _ACTION_NAMES.items()}
+
+
+def _capture_execution(execution, actor, strategy, entities, path):
+    if execution is None:
+        return None
+    if (execution['phase'] not in _PHASES or execution['event_origin'] is not None
+            or execution['excluded'] or execution['recoveries'] or execution['failed_action'] is not None):
+        _fail(path, 'execution phase or recovery/event context requires full scheduler restoration')
+    catalog = _action_catalog(strategy, actor)
+    def capture_actions(actions):
+        result = []
+        for action in actions:
+            for key, candidate in catalog.items():
+                if (type(action) is type(candidate) and action.name == candidate.name
+                        and action.graph_manager is actor.graph_manager
+                        and action.cost == candidate.cost
+                        and strategy.action_key(action, actor) == strategy.action_key(candidate, actor)):
+                    result.append(key)
+                    break
+            else:
+                _fail(path, f'unsupported scheduled action {action.name!r}')
+        return result
+    request = execution['request']
+    _validate_source(execution['source'], path)
+    saved_request = None if request is None else {
+        'id': request.request_id, 'source': request.source, 'priority': list(request.priority),
+        'goal': capture_goal(request.goal, actor, entities, f'{path}.request.goal'),
+        'extra_actions': capture_actions(request.extra_actions),
+    }
+    return dict(request=saved_request, actions=capture_actions(execution['actions']),
+                cursor=execution['cursor'], phase=execution['phase'], reason=execution['reason'],
+                arrival=execution['arrival'], revision=execution['revision'],
+                priority=list(execution['priority']), source=execution['source'])
+
+
+def capture_plans(controller, actor_ids, entities):
+    plans = []
+    for record in controller._plan_records.values():
+        actor = record['actor']
+        actor_id = actor_ids[actor.uuid]
+        path = f'plans[{actor_id!r}]'
+        if record.get('autonomous_failure'):
+            _fail(path, 'autonomous failure context requires full scheduler restoration')
+        plans.append({'actor_id': actor_id, 'state': {
+            'interval_fraction': record['accumulator'] / controller._action_interval,
+            'active': _capture_execution(record['active'], actor, controller.strategy_manager, entities, path),
+            'pending': [_capture_execution(entry, actor, controller.strategy_manager, entities, path)
+                        for entry in record['pending']],
+        }})
+    return plans
+
+
+def _priority(value, path):
+    values = _array(value, path)
+    if len(values) != 2:
+        _fail(path, 'expected two priority values')
+    return tuple(_runtime_real(item, path) for item in values)
+
+
+def _validate_source(source, path):
+    if _text(source, f'{path}.source').startswith(('event:', 'scenario:')):
+        _fail(f'{path}.source', 'event or scenario request requires full scheduler restoration')
+
+
+def _restore_execution(data, actor, catalog, entities, path):
+    def restore_actions(values, where):
+        actions = []
+        for value in _array(values, where):
+            key = _text(value, where)
+            if key not in catalog:
+                _fail(where, f'unknown scheduled action {key!r}')
+            # Repeated occurrences retain independent Action objects.
+            actions.append(deepcopy(catalog[key], {id(actor.graph_manager): actor.graph_manager}))
+        return tuple(actions)
+
+    data = _object(data, path)
+    actions = restore_actions(data.get('actions'), f'{path}.actions')
+    phase = _text(data.get('phase'), f'{path}.phase')
+    cursor, arrival, revision = (data.get(key) for key in ('cursor', 'arrival', 'revision'))
+    for key, value in (('cursor', cursor), ('arrival', arrival), ('revision', revision)):
+        _integer(value, f'{path}.{key}')
+    if phase not in _PHASES or cursor > len(actions) or not arrival:
+        _fail(path, 'invalid execution phase, cursor or arrival')
+    if phase == 'RUNNING' and (cursor >= len(actions) or not revision):
+        _fail(f'{path}.cursor', 'running execution needs a next action and revision')
+    if phase == 'READY' and cursor:
+        _fail(f'{path}.cursor', 'ready execution must be at its first action')
+    if 'request' not in data:
+        _fail(f'{path}.request', 'required field')
+    priority = _priority(data.get('priority'), f'{path}.priority')
+    source = data.get('source')
+    _validate_source(source, path)
+    reason = data.get('reason')
+    if type(reason) is not str:
+        _fail(f'{path}.reason', 'expected a string')
+    request = None
+    if data['request'] is not None:
+        spec = _object(data['request'], f'{path}.request')
+        if spec.get('source') != source:
+            _fail(f'{path}.request.source', 'inconsistent request source')
+        if phase == 'READY' and actions:
+            _fail(f'{path}.actions', 'a ready goal request cannot have an installed plan')
+        request = PlanRequest(actor.uuid, restore_goal(spec.get('goal'), actor, entities, f'{path}.request.goal'),
+                              source, _priority(spec.get('priority'), f'{path}.request.priority'),
+                              restore_actions(spec.get('extra_actions'), f'{path}.request.extra_actions'),
+                              request_id=_text(spec.get('id'), f'{path}.request.id'))
+    return dict(request=request, actions=actions, cursor=cursor, phase=phase, reason=reason,
+                arrival=arrival, revision=revision, priority=priority, source=source, event_origin=None,
+                excluded=set(), recoveries=0, failed_action=None, blocked_at=0., fingerprint=None)
+
+
+def restore_plans(records, active, strategy, entities):
+    result = {}
+    arrivals, request_ids = set(), set()
+    for row in records:
+        identifier = row['actor_id']
+        path = f'plans[{identifier!r}]'
+        if identifier not in active:
+            _fail(path, 'execution actor is missing from the active roster')
+        actor = active[identifier]
+        data = row['state']
+        fraction = _runtime_real(data.get('interval_fraction'), f'{path}.interval_fraction')
+        if not 0 <= fraction < 1:
+            _fail(f'{path}.interval_fraction', 'expected a fraction in [0, 1)')
+        catalog = _action_catalog(strategy, actor)
+        if 'active' not in data:
+            _fail(f'{path}.active', 'required field')
+        current = (None if data['active'] is None else
+                   _restore_execution(data['active'], actor, catalog, entities, f'{path}.active'))
+        pending = [_restore_execution(entry, actor, catalog, entities, f'{path}.pending[{index}]')
+                   for index, entry in enumerate(_array(data.get('pending'), f'{path}.pending'))]
+        for entry in pending if current is None else [current, *pending]:
+            request = entry['request']
+            if entry['arrival'] in arrivals or (request is not None and request.request_id in request_ids):
+                _fail(path, 'duplicate request ID or arrival')
+            arrivals.add(entry['arrival'])
+            if request is not None:
+                request_ids.add(request.request_id)
+        result[actor.uuid] = dict(actor=actor, interval_fraction=fraction, active=current, pending=pending)
+    return result
