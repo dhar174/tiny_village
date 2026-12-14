@@ -92,7 +92,11 @@ class TestRestoreWorld(FreshPythonTestCase):
             (('map',), None), (('map', 'width'), True), (('map', 'height'), 0),
             (('map', 'terrain'), [[7, 12, 3], [7, 12, 4]]),
             (('map', 'terrain'), [[480, 12, 2]]),
+            (('map', 'terrain'), [[7, 12, 10**400]]),
+            (('map', 'terrain'), [[7, 12, 1.7e308]]),
             (('locations', 0, 'kind'), 'unknown'),
+            (('locations', 0, 'state', 'security'), 10**400),
+            (('locations', 0, 'state', 'popularity'), 10**400),
             (('locations', 0, 'state', 'size'), [0, 10]),
             (('locations', 1, 'state', 'position'), [470, 0]),
             (('locations', 1, 'state', 'name'), 'Orchard'),
@@ -108,6 +112,7 @@ class TestRestoreWorld(FreshPythonTestCase):
             (('items', 1, 'location_id'), 'missing'),
             (('items', 1, 'state', 'position'), [60, 1]),
             (('items', 1, 'state', 'durability'), 'broken'),
+            (('items', 1, 'state', 'ownership_history'), ['Emma', 42]),
             (('items', 1, 'id'), document['world']['locations'][1]['id']),
             (('items', 0, 'location_id'), 'location-home'),
         ):
@@ -118,6 +123,41 @@ class TestRestoreWorld(FreshPythonTestCase):
             current[path[-1]] = value
             with self.subTest(path=path), self.assertRaises(SnapshotFormatError):
                 restore_world(changed)
+
+    def test_restores_config_and_manager_building_kinds(self):
+        document = saved_village()
+        record = document['world']['buildings'][0]
+        for kind in ('generic', 'market', 'blacksmith'):
+            with self.subTest(kind=kind):
+                record['kind'] = kind
+                world = restore_world(document)
+                building = world.buildings[record['id']]
+                self.assertEqual(building.building_type, kind)
+                self.assertEqual(building.get_resource_levels(), record['state']['resources'])
+                self.assertIs(building.location, world.locations[record['location_id']])
+
+    def test_restores_ground_quest_stacks_with_optional_metadata(self):
+        from tiny_items import QuestItem
+
+        document = saved_village()
+        record = document['world']['items'][1]
+        record['kind'] = 'quest'
+        for quest_name, objective in ((None, None), ('', ''), ('Town charter', 'Recover the seal')):
+            with self.subTest(quest_name=quest_name, objective=objective):
+                history = ['unowned', 'Emma', 'Market']
+                record['state'] = {'name': 'Seal', 'description': '', 'value': 0, 'weight': 1,
+                                   'position': [6, 11], 'quest_name': quest_name,
+                                   'objective': objective, 'key_item': True, 'ownership_history': history}
+                world = restore_world(document)
+                item = world.ground_items[record['id']]
+                self.assertIsInstance(item, QuestItem)
+                self.assertEqual(item.item_subtype, quest_name or 'Seal')
+                self.assertEqual((item.quest_name, item.objective, item.key_item), (quest_name, objective, True))
+                location = world.locations[record['location_id']]
+                self.assertTrue(world.graph.G[location][item]['location_item']['item_at_location'])
+                self.assertEqual(world.graph.item_ownership_history(item), history)
+                self.assertIs(world.graph.item_ownership_history(item), item.ownership_history)
+                self.assertIsNot(item.ownership_history, history)
 
     def test_ground_names_may_repeat_but_cannot_shadow_uuid_lookup(self):
         document = saved_village()
@@ -203,4 +243,17 @@ assert get_global_graph_manager() is previous and controller._validate_live_worl
                 assert village.pathfinder.is_walkable(point) and village.is_building(point) is None
             village.handle_click((245, 275))
             assert village.selected_building is mill
+        """)
+
+    def test_routes_across_a_wide_restored_map(self):
+        self.run_python("""
+            from tests.test_world_restore import saved_village, restore_world
+            from tiny_map_controller import MapController
+
+            document = saved_village()
+            document['world']['map']['width'] = 1200
+            village = MapController.from_restored_world(restore_world(document))
+            start, goal = (0, 0), (1199, 0)
+            path = village.pathfinder.find_path(start, goal)
+            assert path and path[0] == start and path[-1] == goal, path
         """)

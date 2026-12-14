@@ -1577,27 +1577,20 @@ class EnhancedAStarPathfinder:
         """Jump function for Jump Point Search"""
         x, y = current
         dx, dy = direction
-
-        next_x, next_y = x + dx, y + dy
-
-        if not self.is_walkable((next_x, next_y)):
+        if not (dx or dy):
             return None
 
-        if (next_x, next_y) == goal:
-            return (next_x, next_y)
-
-        # Check for forced neighbors (indicating a jump point)
-        if self.has_forced_neighbors((next_x, next_y), direction):
-            return (next_x, next_y)
-
-        # Diagonal movement
-        if dx != 0 and dy != 0:
-            # Check horizontal and vertical jumps
-            if self.jump((next_x, next_y), (dx, 0), goal) or self.jump((next_x, next_y), (0, dy), goal):
-                return (next_x, next_y)
-
-        # Continue jumping in the same direction
-        return self.jump((next_x, next_y), direction, goal)
+        # Saved maps can be wider than Python's recursion limit.
+        while True:
+            x, y = x + dx, y + dy
+            point = (x, y)
+            if not self.is_walkable(point):
+                return None
+            if point == goal or self.has_forced_neighbors(point, direction):
+                return point
+            # A diagonal scan can probe straight lines, which scan iteratively too.
+            if dx and dy and (self.jump(point, (dx, 0), goal) or self.jump(point, (0, dy), goal)):
+                return point
 
     def has_forced_neighbors(self, position: Tuple[int, int], direction: Tuple[int, int]) -> bool:
         """Check if a position has forced neighbors (jump point condition)"""

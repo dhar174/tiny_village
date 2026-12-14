@@ -1,6 +1,7 @@
 """Build the world portion of a v1 save without installing it in a live session."""
 from copy import deepcopy
 from dataclasses import dataclass
+from sys import float_info
 from uuid import UUID, uuid5, NAMESPACE_URL
 
 from actions import ActionSystem
@@ -45,6 +46,13 @@ def _positive_int(value, path):
     return value
 
 
+def _runtime_real(value, path):
+    value = _real(value, path)
+    if abs(value) > float_info.max:
+        _fail(path, 'number exceeds the runtime float range')
+    return value
+
+
 def _position(value, path):
     if len(_array(value, path)) != 2:
         _fail(path, 'expected two coordinates')
@@ -60,6 +68,8 @@ def _map_data(world):
     # The renderer allocates both a surface and a dense Python pathfinding grid.
     if max(width, height) > 8192 or width * height > 4096 ** 2:
         _fail('world.map', 'map exceeds supported grid dimensions')
+    # Bound both diagonal step costs and their sum across the grid.
+    maximum_cost = float_info.max / (4 * width * height)
     terrain = {}
     for index, cell in enumerate(_array(data.get('terrain'), 'world.map.terrain')):
         path = f'world.map.terrain[{index}]'
@@ -68,8 +78,10 @@ def _map_data(world):
         x, y, cost = cell
         _integer(x, path)
         _integer(y, path)
-        if x >= width or y >= height or (x, y) in terrain or _real(cost, path) <= 0:
+        if x >= width or y >= height or (x, y) in terrain:
             _fail(path, 'invalid or repeated terrain cell')
+        if not 0 < _real(cost, path) <= maximum_cost:
+            _fail(path, 'terrain cost is outside the supported pathfinding range')
         terrain[x, y] = cost
     return width, height, terrain
 
@@ -93,10 +105,12 @@ def _location(record, path, actions, width, height):
     _positive_int(h, path)
     if x + w > width or y + h > height:
         _fail(path, 'location falls outside saved map')
+    security = _runtime_real(state.get('security', 0), f'{path}.security')
+    threat = _runtime_real(state.get('threat_level', 0), f'{path}.threat_level')
+    _runtime_real(max(0, security - threat), f'{path}.safety')
     loc = Location(name, x, y, w, h, actions, location_id=runtime_uuid('locations', record['id']),
-                   security=_real(state.get('security', 0), f'{path}.security'),
-                   threat_level=_real(state.get('threat_level', 0), f'{path}.threat_level'),
-                   popularity=_real(state.get('popularity', 0), f'{path}.popularity'))
+                   security=security, threat_level=threat,
+                   popularity=_runtime_real(state.get('popularity', 0), f'{path}.popularity'))
     loc.kind = record['kind']
     loc.accessible = _boolean(state.get('accessible', True), f'{path}.accessible')
     loc.visit_count = state.get('visit_count', 0)
@@ -106,9 +120,13 @@ def _location(record, path, actions, width, height):
     return loc
 
 
+_BUILDING_KINDS = (BUILDING_TYPE_INTERACTIONS.keys() | BuildingManager.BUILDING_PRODUCTION.keys()
+                   | BuildingManager.BUILDING_SERVICES.keys() | {'generic'})
+
+
 def _building(record, path, actions, lot, manager):
     state = record['state']
-    if record['kind'] not in BUILDING_TYPE_INTERACTIONS:
+    if record['kind'] not in _BUILDING_KINDS:
         _fail(path, 'unsupported building kind')
     condition = _real(state.get('condition'), f'{path}.condition')
     if not 0 <= condition <= 100:
@@ -133,15 +151,21 @@ def _building(record, path, actions, lot, manager):
     return building
 
 
+def _optional_text(value, path):
+    if value is not None and type(value) is not str:
+        _fail(path, 'expected a string or null')
+    return value
+
+
 # Explicit constructor fields keep arbitrary save data out of runtime attributes.
 _ITEM_TYPES = {
-    'tools': (ToolItem, {'tool_type': _text, 'durability': _real, 'efficiency': _real}),
-    'food': (FoodItem, {'calories': _real, 'perishable': _boolean, 'cooked': _boolean}),
-    'resources': (ResourceItem, {'resource_type': _text, 'renewable': _boolean, 'quality': _real}),
-    'clothing': (ClothingItem, {'clothing_type': _text, 'insulation': _real, 'durability': _real}),
-    'medicine': (MedicineItem, {'cure_type': _text, 'potency': _real}),
-    'weapons': (WeaponItem, {'weapon_type': _text, 'damage': _real, 'durability': _real}),
-    'quest': (QuestItem, {'quest_name': _text, 'objective': _text, 'key_item': _boolean}),
+    'tools': (ToolItem, {'tool_type': _text, 'durability': _runtime_real, 'efficiency': _runtime_real}),
+    'food': (FoodItem, {'calories': _runtime_real, 'perishable': _boolean, 'cooked': _boolean}),
+    'resources': (ResourceItem, {'resource_type': _text, 'renewable': _boolean, 'quality': _runtime_real}),
+    'clothing': (ClothingItem, {'clothing_type': _text, 'insulation': _runtime_real, 'durability': _runtime_real}),
+    'medicine': (MedicineItem, {'cure_type': _text, 'potency': _runtime_real}),
+    'weapons': (WeaponItem, {'weapon_type': _text, 'damage': _runtime_real, 'durability': _runtime_real}),
+    'quest': (QuestItem, {'quest_name': _optional_text, 'objective': _optional_text, 'key_item': _boolean}),
     'misc': (ItemObject, {}),
 }
 
@@ -160,13 +184,16 @@ def _ground_stack(record, path, actions, location):
     if not isinstance(description, str):
         _fail(path, 'expected an item description')
     item = constructor(name=_text(state.get('name'), f'{path}.name'), description=description,
-                       value=_real(state.get('value'), f'{path}.value'),
-                       weight=_real(state.get('weight'), f'{path}.weight'),
+                       value=_runtime_real(state.get('value'), f'{path}.value'),
+                       weight=_runtime_real(state.get('weight'), f'{path}.weight'),
                        quantity=record['quantity'], coordinates_location=point,
                        action_system=actions, **metadata)
     item.set_id(runtime_uuid('items', record['id']))
     item.status = _text(state.get('status', 'new'), f'{path}.status')
     item.usability = _boolean(state.get('usability', True), f'{path}.usability')
+    history_path = f'{path}.ownership_history'
+    history = _array(state.get('ownership_history', ['unowned']), history_path)
+    item.ownership_history = [_text(entry, history_path) for entry in history]
     # Match EconomicSimulation.drop_item: a stack has a point and a containing graph location.
     item.location = Location(item.name, *point, 0, 0, actions)
     return item
