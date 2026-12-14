@@ -172,12 +172,9 @@ def _ground_stack(record, path, actions, location):
     return item
 
 
-def restore_world(document: dict) -> RestoredWorld:
-    """Reconstruct an isolated world. Return only after all registrations succeed."""
-    validate_snapshot(document)
+def _validate_identities(document):
+    """WorldState resolves strings by UUID and by registered display name."""
     world = document['world']
-    width, height, terrain = _map_data(world)
-    actors = {actor['id'] for actor in document['actors']}
     identities = set()
     for group in ('actors', 'locations', 'buildings', 'items'):
         records = document['actors'] if group == 'actors' else world[group]
@@ -187,10 +184,22 @@ def restore_world(document: dict) -> RestoredWorld:
                 _fail(f"{group}[{record['id']}]", 'duplicate runtime UUID')
             identities.add(identity)
     uuid_names = {str(identity) for identity in identities}
-    for row in world['locations']:
-        name = _text(row['state'].get('name'), f"world.locations[{row['id']}].name")
-        if name in uuid_names:
-            _fail(f"world.locations[{row['id']}]", 'location name shadows a runtime UUID')
+    for group in ('locations', 'items'):
+        for row in world[group]:
+            if group == 'items' and row['location_id'] is None:
+                continue
+            path = f"world.{group}[{row['id']}]"
+            if _text(row['state'].get('name'), f'{path}.name') in uuid_names:
+                _fail(path, 'name shadows a runtime UUID')
+
+
+def restore_world(document: dict) -> RestoredWorld:
+    """Reconstruct an isolated world. Return only after all registrations succeed."""
+    validate_snapshot(document)
+    world = document['world']
+    width, height, terrain = _map_data(world)
+    _validate_identities(document)
+    actors = {actor['id'] for actor in document['actors']}
 
     graph = GraphManager.create_isolated()
     actions = ActionSystem(graph_manager=graph)

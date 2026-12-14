@@ -119,6 +119,17 @@ class TestRestoreWorld(FreshPythonTestCase):
             with self.subTest(path=path), self.assertRaises(SnapshotFormatError):
                 restore_world(changed)
 
+    def test_ground_names_may_repeat_but_cannot_shadow_uuid_lookup(self):
+        document = saved_village()
+        _, tool, meal = document['world']['items']
+        tool['state']['name'] = meal['id']
+        with self.assertRaisesRegex(SnapshotFormatError, 'ground-tool'):
+            restore_world(document)
+        tool['state']['name'] = meal['state']['name']
+        world = restore_world(document)
+        for item in world.ground_items.values():
+            self.assertIs(world.graph.resolve_node(str(item.uuid), 'object'), item)
+
     def test_late_registration_failure_discards_candidate(self):
         from tiny_globals import get_global_graph_manager
         from tiny_graph_manager import GraphManager
