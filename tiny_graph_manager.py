@@ -1153,8 +1153,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             return typed
         legacy = {key: values for key, values in edges.items()
                   if key in ("friend", "friendship") or values.get("type") in ("friend", "friendship")
+                  or "relationship_type" in values
                   or (values.get("type") is None
-                      and ({"relationship_type", "trust", "emotional"} & values.keys()))}
+                      and ({"trust", "emotional"} & values.keys()))}
         key, _ = self.social_model._select_relationship_edge(legacy)
         return key
 
@@ -1177,7 +1178,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         history = dict(edge.get("interaction_log", {}) if interaction_log is None else interaction_log)
         if historical is None:
             days_known = max(0, now - min(history, default=now)) / 86400
-            historical = cached_sigmoid_relationship_scale_approx_optimized(days_known)
+            historical = max(edge.get("historical", 0),
+                             cached_sigmoid_relationship_scale_approx_optimized(days_known))
+        interaction_count = max(edge.get("interaction_count", 0), len(history))
         before = edge.get("emotional", 0) if emotional_impact is None else emotional_impact
         if trust is None:
             trust = edge.get("trust", .5)
@@ -1196,17 +1199,18 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             standing = edge.get("strength", .5 * scale)
             strength = max(0, min(scale, standing + scale * impact_value / 10))
         else:
-            scale = relationship_strength_scale({"strength": strength})
+            strength = max(0, min(scale, strength))
         if interaction_log is None:
             while now in history:
                 now = math.nextafter(now, math.inf)
             history[now] = (impact_factor, before, after, now)
+            interaction_count += 1
         frequency = calculate_interaction_frequency_combined(history, now)
         edge.update(
             relationship_type=edge.get("relationship_type", "acquaintance")
             if relationship_type is None else relationship_type,
             strength=strength, strength_scale=scale, historical=historical, emotional=after, trust=trust,
-            interaction_log=history, interaction_count=len(history), interaction_frequency=frequency,
+            interaction_log=history, interaction_count=interaction_count, interaction_frequency=frequency,
         )
         return True
 

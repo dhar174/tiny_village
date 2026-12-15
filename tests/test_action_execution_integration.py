@@ -591,7 +591,7 @@ with patch.object(action, 'execute', wraps=action.execute) as execute, patch.obj
     execute.assert_called_once_with(character=character, graph_manager=graph)
     memory.assert_called_once_with(character, action)
 assert node['wealth_money'] == character.wealth_money == 50
-assert quest['progress'] == 5
+assert quest['progress'] == 0
 history = controller.action_resolver.execution_history
 assert len(history) == 1 and history[0]['success']
 action.preconditions = [Condition('Needs wealth', 'money', None, 50)]
@@ -599,7 +599,7 @@ with patch.object(action, 'execute', wraps=action.execute) as execute:
     assert controller._execute_single_action(character, action)
     execute.assert_called_once_with(character=character, graph_manager=graph)
 assert node['wealth_money'] == character.wealth_money == 70
-assert quest['progress'] == 10
+assert quest['progress'] == 0
 decision = {'type': 'character_action', 'character_id': next(iter(controller.characters)),
             'action': action}
 with patch.object(action, 'execute', wraps=action.execute) as execute:
@@ -608,7 +608,7 @@ with patch.object(action, 'execute', wraps=action.execute) as execute:
     controller.update_game_state(1)
     execute.assert_called_once_with(character=character, graph_manager=graph)
 assert node['wealth_money'] == character.wealth_money == 90
-assert quest['progress'] == 15
+assert quest['progress'] == 0
 assert len(history) == 3 and all(record['success'] for record in history)
 assert all(record.get('attempt_id') for record in history)
 assert len({record['attempt_id'] for record in history}) == 3
@@ -617,7 +617,7 @@ action.preconditions = [Condition('Too little wealth', 'money', None, 91)]
 with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
     assert controller._execute_single_action(character, action) is False
     writes.assert_not_called()
-assert quest['progress'] == 15 and controller.game_statistics['actions_executed'] == 3
+assert quest['progress'] == 0 and controller.game_statistics['actions_executed'] == 3
 assert len(history) == 4 and history[-1]['success'] is False
 class BrokenAction(Action):
     def execute(self, character=None, graph_manager=None):
@@ -634,7 +634,7 @@ assert len(history) == 5 and history[-1]['success'] is False
 assert history[-1]['failure_kind'] == 'execution_exception' and history[-1]['returned_success'] is None
 assert history[-1]['diagnostic'] == 'TypeError: action body failed'
 assert history[-1]['character_id'] == character.uuid
-assert quest['progress'] == 15 and controller.game_statistics['actions_executed'] == 3
+assert quest['progress'] == 0 and controller.game_statistics['actions_executed'] == 3
 """)
 
     def test_action_memory_failure_does_not_replay_or_block_accounting(self):
@@ -661,7 +661,7 @@ for already_stored in (False, True):
         memory.assert_called_once_with('Performed action: Work', None, 0)
     completed = 2 if already_stored else 1
     assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == wealth + completed * 20
-    assert quest['progress'] == completed * 5
+    assert quest['progress'] == 0
     assert controller.game_statistics['actions_executed'] == completed
     assert controller.game_statistics['actions_failed'] == 0
     assert len(action_memories()) == count + int(already_stored)

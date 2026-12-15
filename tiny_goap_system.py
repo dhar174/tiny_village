@@ -587,10 +587,11 @@ class GOAPPlanner:
         counter, expanded = 1, 0
         best_goal = None
         while open_list and expanded < self.MAX_PLANNING_EXPANSIONS:
-            cost, _, state, key = heappop(open_list)
+            cost, _, state, state_depth = heappop(open_list)
             if best_goal is not None and cost > best_goal[0]:
                 break
-            best_cost, preferred, plan = best_paths[key]
+            best_cost, preferred, plan = best_paths[state_depth]
+            state_key = state_depth[0]
             if cost != best_cost:
                 continue
             expanded += 1

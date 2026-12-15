@@ -1247,6 +1247,8 @@ class StrategyManager:
             return None
         try:
             memories = tuple(recall() or ())
+        except WorldIntegrityError:
+            raise
         except (AttributeError, TypeError, ValueError, RuntimeError) as error:
             logger.debug("Could not read optional daily preferences for %s: %s", actor.name, error)
             return None
@@ -1938,7 +1940,7 @@ class StrategyManager:
         return self._plan_event('generic', character)
 
     def plan_for_goal(self, character, goal, actions=None, current_state=None, *,
-                      preferred_first_action=None) -> list[Action] | None:
+                      preferred_first_action=None, use_daily_memory=False) -> list[Action] | None:
         """Return a full validated sequence, [] when satisfied, or None within bounds.
 
         Required Goal/state errors propagate. Utility-selected immediate actions
@@ -1954,6 +1956,8 @@ class StrategyManager:
         if self.goap_planner._goal_satisfied(goal, self.goap_planner._planning_snapshot(state)):
             return []
         candidates = self._get_planning_actions(actor) if actions is None else actions
+        if use_daily_memory:
+            preferred_first_action = self._daily_memory_candidate(actor, candidates)
         preference = ({"preferred_first_action": preferred_first_action}
                       if preferred_first_action is not None else {})
         return self.goap_planner.plan_actions(actor, goal, state, candidates, **preference)
@@ -1962,10 +1966,7 @@ class StrategyManager:
         return self.plan_for_goal(character, goal, actions=actions)
 
     def plan_daily_activities(self, character) -> list[Action] | None:
-        actor, _ = _resolve_action_entity(self.graph_manager, character, 'character')
-        candidates = self._get_planning_actions(actor)
-        return self.plan_for_goal(actor, self._goal_for_event_type('new_day'), actions=candidates,
-                                  preferred_first_action=self._daily_memory_candidate(actor, candidates))
+        return self.plan_for_goal(character, self._goal_for_event_type('new_day'), use_daily_memory=True)
 
     def handle_plan_execution_failure(self, character, goal, failed_action, actions=None, *,
                                       preferred_first_action=None) -> list[Action] | None:

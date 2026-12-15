@@ -167,7 +167,7 @@ class EffectDispatcher:
         
         # Legacy event descriptors express social standing in percentage points.
         standing_deltas = {"relationship_strength", "community_bond", "reputation",
-                           "mutual_support", "romantic_interest"}
+                           "mutual_support", "romantic_interest", "relationship_depth"}
         if effect.attribute not in standing_deltas | {"tension", "trust"}:
             return False
         if effect.operator not in (OperatorType.ADD, OperatorType.SUBTRACT):

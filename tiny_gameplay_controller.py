@@ -3834,6 +3834,9 @@ class GameplayController:
                 return
 
             current_time = _ticks_ms()
+            # Collection has no funded gather action in the live economy.
+            templates = [template for template in self.quest_system.get("quest_templates", [])
+                         if template.get("type") in ("social", "skill")]
 
             # Generate new quests for characters with no active quests
             for char_id in self.characters.keys():
@@ -3849,9 +3852,9 @@ class GameplayController:
 
                     # Assign new quest if character has none
                     if (
-                        len(active_quests) == 0 and random.random() < 0.1
+                        templates and len(active_quests) == 0 and random.random() < 0.1
                     ):  # 10% chance per update
-                        template = random.choice(self.quest_system["quest_templates"])
+                        template = random.choice(templates)
                         quest = {
                             "id": str(uuid4()),
                             "name": template["name"],
@@ -4462,7 +4465,7 @@ class GameplayController:
         if success and character is not None:
             self._record_action_result(outcome, 'memory', self._update_character_state_after_action, character, action)
             error = self._record_action_result(
-                outcome, 'quest', self._update_quest_progress, character, action, outcome,
+                outcome, 'quest', self._update_quest_progress, character, action,
             )
             if isinstance(error, WorldIntegrityError):
                 self._halt_runtime('quest', str(error), cause=error,
@@ -4526,29 +4529,7 @@ class GameplayController:
             raise ValueError("Invalid quest satisfaction reward")
         return amount, satisfaction
 
-    def _quest_action_increments(self, character, action, outcome):
-        def increased(field):
-            pair = outcome["observed_fields"].get(field, {}).get("graph", {})
-            before, after = (pair.get(phase, {}).get("value") for phase in ("before", "after"))
-            return type(before) in (int, float) and type(after) in (int, float) and after > before
-
-        name = action_label(action).casefold()
-        if name == "gather" and increased("wealth_money"):
-            return {"collection": 10}
-        if isinstance(action, WorkAction) or (name == "work" and increased("wealth_money")):
-            return {"skill": 5}
-        if isinstance(action, TalkAction):
-            return {"social": 15}
-        if name == "talk" and increased("social_wellbeing"):
-            try:
-                target = resolve_registered_actor(self.graph_manager, getattr(action, "target", None))
-                if target is not character:
-                    return {"social": 15}
-            except (KeyError, TypeError, ValueError):
-                pass
-        return {}
-
-    def _update_quest_progress(self, character, action, outcome):
+    def _update_quest_progress(self, character, action):
         """Advance qualifying quests from a settled action and pay them once."""
         if not hasattr(self, "quest_system"):
             return
@@ -4559,16 +4540,26 @@ class GameplayController:
         active = self.quest_system.get("active_quests", {}).get(actor.uuid, [])
         if not active:
             return
-        increments = self._quest_action_increments(actor, action, outcome)
-        if not increments:
-            return
+        increments = {}
+        if isinstance(action, WorkAction):
+            increments["skill"] = 5
+        elif isinstance(action, TalkAction):
+            increments["social"] = 15
         completed = self.quest_system.setdefault("completed_quests", {}).setdefault(actor.uuid, [])
         settled = True
         for quest in tuple(active):
             try:
-                increment = increments.get(quest.get("type"))
-                if increment is not None and not self._advance_quest(actor, quest, increment, active, completed):
-                    settled = False
+                key = self._quest_key(quest)
+                if any(self._quest_key(row) == key for row in completed):
+                    active.remove(quest)
+                elif quest.get("progress", 0) >= quest.get("target", 100):
+                    # Old checkpoints can contain already-finished active quests.
+                    active.remove(quest)
+                    completed.append(quest)
+                else:
+                    increment = increments.get(quest.get("type"))
+                    if increment is not None and not self._advance_quest(actor, quest, increment, active, completed):
+                        settled = False
             except WorldIntegrityError:
                 raise
             except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as error:
@@ -4577,14 +4568,8 @@ class GameplayController:
         return settled
 
     def _advance_quest(self, actor, quest, increment, active, completed):
-        key = self._quest_key(quest)
-        if any(self._quest_key(row) == key for row in completed):
-            active.remove(quest)
-            return True
         amount, satisfaction = self._quest_reward(quest)
         target, progress = quest.get("target", 100), quest.get("progress", 0)
-        if progress >= target:
-            return True
         advanced = min(target, progress + increment)
         if advanced < target:
             quest["progress"] = advanced
@@ -4597,7 +4582,8 @@ class GameplayController:
                 raise ValueError("Invalid quest account balance")
             awarded = Decimal(str(balance)) + Decimal(amount).scaleb(-2)
             updated = float(awarded)
-            if Decimal(str(updated)) != awarded:
+            # Graph balances use native floats, including prior arithmetic residue.
+            if not balance < updated < math.inf:
                 raise ValueError("Quest balance change is not representable")
             effects.append({"targets": ["initiator"], "attribute": "wealth_money",
                             "change_value": f"set:{updated}"})
@@ -5799,11 +5785,6 @@ class GameplayController:
                     "active_quests": {},
                     "completed_quests": {},
                     "quest_templates": [
-                        {
-                            "name": "Gather Resources", 
-                            "description": "Collect materials for the village",
-                            "type": "collection"
-                        },
                         {
                             "name": "Social Interaction",
                             "description": "Talk to other villagers", 
