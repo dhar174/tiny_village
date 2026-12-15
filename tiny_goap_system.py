@@ -555,7 +555,8 @@ class GOAPPlanner:
             Action(name="Idle", preconditions={}, effects=[], cost=1),
         ]
 
-    def plan_actions(self, character, goal, current_state=None, actions=None) -> list[Action] | None:
+    def plan_actions(self, character, goal, current_state=None, actions=None, *,
+                     preferred_first_action=None) -> list[Action] | None:
         """Return a validated ordered plan, [] if satisfied, or None within bounds.
 
         Uniform-cost search keeps path cost separate from ordering and includes
@@ -579,13 +580,13 @@ class GOAPPlanner:
             except (UnsupportedPlanningAction, KeyError, TypeError, ValueError) as error:
                 logging.warning("GOAP excludes action %s: %s", getattr(action, 'name', type(action).__name__), error)
         initial_key = self._hash_state(initial)
-        best_cost = {(initial_key, 0): 0.0}
-        open_list = [(0.0, 0, initial, [])]
+        best_rank = {(initial_key, 0): (0.0, 0)}
+        open_list = [(0.0, 0, 0, initial, [])]
         counter, expanded = 1, 0
         while open_list and expanded < self.MAX_PLANNING_EXPANSIONS:
-            cost, _, state, plan = heappop(open_list)
+            cost, preference_rank, _, state, plan = heappop(open_list)
             state_key = self._hash_state(state)
-            if cost != best_cost.get((state_key, len(plan))):
+            if (cost, preference_rank) != best_rank.get((state_key, len(plan))):
                 continue
             expanded += 1
             if self._goal_satisfied(goal, state):
@@ -618,11 +619,16 @@ class GOAPPlanner:
                     before = self._remaining_target_distance(state, goal)
                     if self._remaining_target_distance(successor, goal) >= before - 1e-12:
                         step_cost += self.NON_PROGRESS_COST
-                new_cost = cost + step_cost
+                # This secondary key only breaks ties in total cost. Once a
+                # first step is chosen, its rank travels with the entire path.
+                rank = preference_rank
+                if not plan and preferred_first_action is not None:
+                    rank = int(action.name != preferred_first_action)
+                new_rank = (cost + step_cost, rank)
                 key = (successor_key, len(plan) + 1)
-                if new_cost < best_cost.get(key, math.inf):
-                    best_cost[key] = new_cost
-                    heappush(open_list, (new_cost, counter, successor, plan + [action]))
+                if new_rank < best_rank.get(key, (math.inf, 0)):
+                    best_rank[key] = new_rank
+                    heappush(open_list, (*new_rank, counter, successor, plan + [action]))
                     counter += 1
         logging.info("GOAP found no plan within bounds for %s (%s expansions)",
                      getattr(actor, 'name', actor), expanded)

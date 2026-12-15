@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import MagicMock
 
-from actions import Action, ActionTemplate, Condition, TalkAction
+from actions import Action, ActionTemplate, Condition
 from tests.social_action_test_utils import build_character
 
 
@@ -79,71 +79,6 @@ class TestActionExecution(unittest.TestCase):
         self.assertIs(action.graph_manager, self.graph_manager)
         self.assertIs(action.initiator, self.alice)
         self.assertIs(action.target, self.bob)
-
-
-class TestTalkActionIntegration(unittest.TestCase):
-    def setUp(self):
-        self.graph_manager = MagicMock()
-        self.alice = build_character("Alice", social_wellbeing=5.0)
-        self.bob = build_character("Bob", social_wellbeing=6.0)
-
-    def test_talk_action_uses_wrapped_real_response_without_hardcoded_delta(self):
-        initial_target_social = self.bob.social_wellbeing
-        action_only_social = initial_target_social + 1.0
-        self.bob.respond_to_talk = MagicMock(wraps=self.bob.respond_to_talk)
-
-        action = TalkAction(
-            initiator=self.alice,
-            target=self.bob,
-            effects=[
-                {
-                    "targets": ["target"],
-                    "attribute": "social_wellbeing",
-                    "change_value": 1.0,
-                }
-            ],
-            graph_manager=self.graph_manager,
-        )
-
-        result = action.execute(character=self.alice)
-
-        self.assertTrue(result)
-        self.bob.respond_to_talk.assert_called_once_with(self.alice)
-        self.assertGreater(self.bob.social_wellbeing, action_only_social)
-        self.graph_manager.update_node_attribute.assert_called_once_with(
-            self.bob.uuid,
-            "social_wellbeing",
-            action_only_social,
-        )
-        self.graph_manager.add_character_character_edge.assert_called_once_with(
-            self.alice,
-            self.bob,
-            impact_factor=1.0,
-            impact_value=0.1,
-        )
-
-    def test_talk_action_default_execution_relies_on_target_response(self):
-        initial_target_social = self.bob.social_wellbeing
-        self.bob.respond_to_talk = MagicMock(wraps=self.bob.respond_to_talk)
-
-        action = TalkAction(
-            initiator=self.alice,
-            target=self.bob,
-            graph_manager=self.graph_manager,
-        )
-
-        result = action.execute(character=self.alice)
-
-        self.assertTrue(result)
-        self.assertGreater(self.bob.social_wellbeing, initial_target_social)
-        self.bob.respond_to_talk.assert_called_once_with(self.alice)
-        self.graph_manager.update_node_attribute.assert_not_called()
-        self.graph_manager.add_character_character_edge.assert_called_once_with(
-            self.alice,
-            self.bob,
-            impact_factor=1.0,
-            impact_value=0.1,
-        )
 
 
 if __name__ == "__main__":

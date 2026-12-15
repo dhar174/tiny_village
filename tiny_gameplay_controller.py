@@ -21,7 +21,7 @@ from action_outcomes import (
     ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
     action_label, actor_identity, observation_status, observe_actor_fields, optional_label, pair_observations,
 )
-from actions import (Action, EatAction, apply_attribute_change, food_stock_key, invoke_action,
+from actions import (Action, EatAction, TalkAction, WorkAction, apply_attribute_change, food_stock_key, invoke_action,
                      owned_food_balances, resolve_registered_actor, _ATTRIBUTE_ALIASES)
 from runtime_recovery import (
     RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
@@ -29,6 +29,9 @@ from runtime_recovery import (
 
 from tiny_snapshot import (SnapshotFormatError, decode_save_document, has_snapshot_marker,
                            validate_snapshot, write_json_atomically)
+
+DEFAULT_QUEST_REWARD = {"credits": 20, "satisfaction": 15}
+
 
 # Rendering providers are bound only by an explicit visual initialization.
 pygame = None
@@ -3849,13 +3852,14 @@ class GameplayController:
                     ):  # 10% chance per update
                         template = random.choice(self.quest_system["quest_templates"])
                         quest = {
-                            "id": f"{char_id}_{current_time}",
+                            "id": str(uuid4()),
                             "name": template["name"],
                             "description": template["description"],
                             "type": template["type"],
                             "progress": 0,
                             "target": 100,
                             "assigned_time": current_time,
+                            "reward": dict(template.get("reward", DEFAULT_QUEST_REWARD)),
                         }
                         active_quests.append(quest)
                         logger.debug(
@@ -4495,41 +4499,65 @@ class GameplayController:
         return True
 
     def _update_quest_progress(self, character, action):
-        """Update quest progress based on action execution."""
-        try:
-            if not hasattr(self, "quest_system"):
-                return
-            
-            char_id = getattr(character, 'uuid', getattr(character, 'id', character.name))
-            if char_id not in self.quest_system.get("active_quests", {}):
-                return
-            
-            active_quests = self.quest_system["active_quests"][char_id]
-            action_name = getattr(action, 'name', str(action))
-            
-            # Update quest progress based on action type
-            for quest in active_quests:
-                quest_type = quest.get('type', '')
-                if quest_type == 'collection' and 'gather' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 10)
-                elif quest_type == 'social' and 'talk' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 15)
-                elif quest_type == 'skill' and 'work' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 5)
-                
-                # Complete quest if progress reaches target
-                if quest.get('progress', 0) >= quest.get('target', 100):
-                    # Move to completed quests
-                    completed_quests = self.quest_system.get("completed_quests", {})
-                    if char_id not in completed_quests:
-                        completed_quests[char_id] = []
-                    completed_quests[char_id].append(quest)
-                    active_quests.remove(quest)
-                    logger.info(f"Quest '{quest['name']}' completed by {character.name}")
-                    
-        except Exception as e:
-            logger.warning(f"Error updating quest progress for {character.name}: {e}")
-            return False
+        """Advance an active quest and award its completion through the graph."""
+        if not hasattr(self, "quest_system"):
+            return
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return  # The conserved economy episode has no quest reward funding.
+
+        actor_id = getattr(character, "uuid", getattr(character, "id", character.name))
+        active = self.quest_system.get("active_quests", {}).get(actor_id, [])
+        action_name = action_label(action).casefold()
+        for quest in tuple(active):
+            kind = quest.get("type")
+            if kind == "collection" and "gather" in action_name:
+                increment = 10
+            elif kind == "social" and (isinstance(action, TalkAction) or action_name == "talk"):
+                increment = 15
+            elif kind == "skill" and (isinstance(action, WorkAction) or action_name == "work"):
+                increment = 5
+            else:
+                continue
+
+            target = quest.get("target", 100)
+            progress = quest.get("progress", 0)
+            if progress >= target:
+                continue
+            advanced = min(target, progress + increment)
+            if advanced < target:
+                quest["progress"] = advanced
+                continue
+
+            completed = self.quest_system.setdefault("completed_quests", {}).setdefault(actor_id, [])
+            quest_id = quest.get("id")
+            if quest_id is not None and any(row.get("id") == quest_id for row in completed):
+                active.remove(quest)
+                continue
+
+            from tiny_economic_simulation import credit_cents, credits
+
+            manager = self.graph_manager
+            actor = resolve_registered_actor(manager, character)
+            reward = quest.get("reward", DEFAULT_QUEST_REWARD)
+            if not isinstance(reward, dict):
+                raise ValueError("Quest reward must be a mapping")
+            amount = credit_cents(reward.get("credits", 0))
+            satisfaction = reward.get("satisfaction", 0)
+            if type(satisfaction) not in (int, float) or not math.isfinite(satisfaction) or satisfaction < 0:
+                raise ValueError("Invalid quest reward")
+            balance = credit_cents(manager.G.nodes[actor]["wealth_money"])
+            payout = Action("Quest reward", [], [
+                {"targets": ["initiator"], "attribute": "wealth_money",
+                 "change_value": f"set:{credits(balance + amount)}"},
+                {"targets": ["initiator"], "attribute": "current_satisfaction",
+                 "change_value": satisfaction},
+            ], graph_manager=manager)
+            if not payout.execute_atomic_for_actor(actor, manager):
+                return False
+            quest["progress"] = advanced
+            active.remove(quest)
+            completed.append(quest)
+            logger.info("Quest '%s' completed by %s", quest["name"], actor.name)
 
     def process_character_turn(self, character) -> bool:
         """Compatibility entry point: observe/stage; never bypass simulation cadence."""

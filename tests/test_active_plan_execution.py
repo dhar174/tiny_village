@@ -774,6 +774,203 @@ assert controller.get_plan_execution_state(character)['source'] == 'event:new_da
 ''')
 
 
+    def test_scheduled_talk_updates_two_villagers_and_the_same_directed_edge(self):
+        setup = WORLD_SETUP.replace("'count': 1", "'count': 2").replace(
+            "'job': 'unemployed', 'energy': 20}]}",
+            "'job': 'unemployed', 'energy': 20}, "
+            "{'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+        )
+        body = '''
+from actions import TalkAction
+from math import isclose
+from unittest.mock import patch
+from uuid import uuid4
+a, b = controller.characters.values()
+controller.weather_system['current_weather'] = 'clear'
+for actor in (a, b):
+    actor.set_social_wellbeing(40)
+graph.G.remove_edge(a, b, 'character_character')
+graph.G.add_edge(a, b, key='unrelated', type='unrelated', marker=7)
+
+def talk(target, *, effects=None):
+    action = TalkAction(a, target, effects=effects, graph_manager=graph)
+    assert controller.apply_decision(
+        {'type': 'character_action', 'character_id': a.uuid, 'action': action}, None)
+    controller.update_game_state(1)
+    return [row for row in controller.action_resolver.execution_history if row['action_name'] == 'Talk'][-1]
+
+first = talk(b)
+assert first['success'], dict(first)
+edge = graph.G[a][b]['character_character']
+first_log = dict(edge['interaction_log'])
+assert len(first_log) == edge['interaction_count'] == 1
+assert talk(b)['success']
+assert graph.G[a][b]['character_character'] is edge
+assert len(edge['interaction_log']) == edge['interaction_count'] == 2
+assert first_log.items() <= edge['interaction_log'].items()
+assert isclose(a.social_wellbeing, 41) and isclose(b.social_wellbeing, 42.2)
+assert graph.G.nodes[a]['social_wellbeing'] == a.social_wellbeing
+assert graph.G.nodes[b]['social_wellbeing'] == b.social_wellbeing
+assert graph.G[a][b]['unrelated']['marker'] == 7
+
+before = (a.social_wellbeing, b.social_wellbeing, dict(edge['interaction_log']))
+assert not talk(uuid4())['success']
+assert (a.social_wellbeing, b.social_wellbeing, edge['interaction_log']) == before
+
+write = graph.update_node_attribute
+def fail_recipient(node, field, value):
+    if node is b and field == 'social_wellbeing':
+        raise ValueError('recipient write failed')
+    return write(node, field, value)
+with patch.object(graph, 'update_node_attribute', side_effect=fail_recipient):
+    assert not talk(b)['success']
+assert (a.social_wellbeing, b.social_wellbeing, edge['interaction_log']) == before
+with patch.object(graph, 'update_character_character_edge', side_effect=ValueError('edge write failed')):
+    assert not talk(b)['success']
+assert (a.social_wellbeing, b.social_wellbeing, edge['interaction_log']) == before
+assert graph.G.nodes[a]['social_wellbeing'] == a.social_wellbeing
+assert graph.G.nodes[b]['social_wellbeing'] == b.social_wellbeing
+assert talk(b, effects=[
+    {'targets': ['target'], 'attribute': 'social_wellbeing', 'change_value': 2},
+])['success']
+assert a.social_wellbeing == before[0]
+assert isclose(b.social_wellbeing, before[1] + 2.1)
+assert graph.G.nodes[b]['social_wellbeing'] == b.social_wellbeing
+assert len(edge['interaction_log']) == 3
+'''
+        self.run_python(setup + '\ntry:\n' + textwrap.indent(body, '    ')
+                        + '\nfinally:\n    controller.close()\n')
+
+    def test_live_relationship_decay_and_views_read_the_keyed_graph(self):
+        setup = WORLD_SETUP.replace("'count': 1", "'count': 2").replace(
+            "'job': 'unemployed', 'energy': 20}]}",
+            "'job': 'unemployed', 'energy': 20}, "
+            "{'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+        )
+        body = '''
+from math import isclose
+a, b = controller.characters.values()
+graph.add_character_character_edge(b, a, strength=40, trust=.3)
+graph.G.add_edge(a, b, key='other', type='other', strength=19)
+forward = graph.G[a][b]['character_character']
+reverse = graph.G[b][a]['character_character']
+forward.update(strength=60, emotional=.6, interaction_frequency=1.5)
+reverse.update(emotional=-.6, interaction_frequency=1.5)
+assert controller.get_social_networks()['relationships'] == {a.uuid: {b.uuid: 60}, b.uuid: {a.uuid: 40}}
+controller.update_game_state(.5)
+assert isclose(forward['strength'], 59.95) and isclose(reverse['strength'], 40.05)
+assert isclose(forward['emotional'], .55) and isclose(reverse['emotional'], -.55)
+assert isclose(forward['interaction_frequency'], 1.475)
+assert graph.get_character_relationships(a.uuid)[b.uuid]['strength'] == forward['strength']
+assert controller.get_social_networks()['relationships'][b.uuid][a.uuid] == reverse['strength']
+assert graph.G[a][b]['other']['strength'] == 19
+'''
+        self.run_python(setup + '\ntry:\n' + textwrap.indent(body, '    ')
+                        + '\nfinally:\n    controller.close()\n')
+
+    def test_quest_completion_awards_an_explicit_reward_once(self):
+        self.run_world('''
+from actions import Action, Condition, WorkAction
+from math import isclose
+from tiny_gameplay_controller import _ticks_ms
+
+set_value('energy', 60)
+set_value('wealth_money', 20)
+set_value('current_satisfaction', 10)
+set_value('job', 'Baker')
+quest = {'id': 'practice', 'name': 'Baker practice', 'type': 'skill', 'progress': 95,
+         'target': 100, 'assigned_time': _ticks_ms(),
+         'reward': {'credits': 12.25, 'satisfaction': 15}}
+controller.quest_system['active_quests'][character.uuid] = [quest]
+failed = Action('Work blocked', [Condition('impossible', 'energy', None, 101)], [], graph_manager=graph)
+idle = Action('Workshop tour', [], [], graph_manager=graph)
+work = WorkAction.for_actor(character, graph)
+wages = next(effect['change_value'] for effect in work.effects if effect['attribute'] == 'wealth_money')
+
+def execute(action):
+    assert controller.apply_decision(
+        {'type': 'character_action', 'character_id': character.uuid, 'action': action}, None)
+    controller.update_game_state(1)
+
+execute(failed)
+execute(idle)
+assert quest['progress'] == 95 and character.wealth_money == 20
+execute(work)
+assert quest['progress'] == 100
+assert quest not in controller.quest_system['active_quests'][character.uuid]
+assert controller.quest_system['completed_quests'][character.uuid] == [quest]
+balance = 20 + wages + 12.25
+assert isclose(character.wealth_money, balance)
+assert character.wealth_money == graph.G.nodes[character]['wealth_money']
+assert character.current_satisfaction == graph.G.nodes[character]['current_satisfaction'] == 25
+execute(work)
+assert isclose(character.wealth_money, balance)
+assert controller.quest_system['completed_quests'][character.uuid] == [quest]
+''')
+
+    def test_important_activity_memory_breaks_live_daily_plan_ties(self):
+        for text, importance, action, satisfaction in (
+            ('Rest was a success', 9, 'Rest', 80),
+            ('Leisure Activity was a success', 9, 'Leisure Activity', 84),
+            ('Leisure Activity was a success', 7, 'Rest', 80),
+            ('Work was a success', 9, 'Rest', 80),
+        ):
+            with self.subTest(text=text, importance=importance):
+                self.run_world(f'''
+set_value('energy', 80)
+set_value('current_satisfaction', 72)
+character.create_memory({text!r}, None, {importance})
+controller.update_game_state(1)
+rows = controller.action_resolver.execution_history
+assert [(row['action_name'], row['source'], row['success']) for row in rows] == [({action!r}, 'daily', True)]
+assert character.current_satisfaction == graph.G.nodes[character]['current_satisfaction'] == {satisfaction}
+assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
+''')
+
+
+    def test_activity_memory_does_not_make_a_blocked_action_eligible(self):
+        self.run_world('''
+set_value('energy', 80)
+set_value('current_satisfaction', 72)
+character.create_memory('Leisure Activity was a success', None, 9)
+request = strategy.create_daily_request(character)
+candidates = [a for a in strategy.request_candidates(request) if a.name in ('Rest', 'Leisure Activity')]
+leisure = next(a for a in candidates if a.name == 'Leisure Activity')
+leisure.preconditions = [Condition('Closed today', 'energy', None, 101)]
+assert controller.queue_plan_request(request)
+with patch.object(strategy, 'request_candidates', return_value=candidates):
+    controller.update_game_state(1)
+assert [(r['action_name'], r['success']) for r in controller.action_resolver.execution_history] == [('Rest', True)]
+assert graph.G.nodes[character]['current_satisfaction'] == 80
+''')
+
+    def test_new_memory_does_not_replace_a_running_daily_plan(self):
+        self.run_world('''
+set_value('current_satisfaction', 0)
+controller.update_game_state(1)
+before = controller.get_plan_execution_state(character)
+assert before['phase'] == 'RUNNING' and before['cursor'] == 1
+character.create_memory('Leisure Activity was a success', None, 9)
+controller.update_game_state(1)
+after = controller.get_plan_execution_state(character)
+assert after['cursor'] == 2
+first, second = controller.action_resolver.execution_history
+assert first['plan']['revision'] == second['plan']['revision']
+assert first['plan']['request_id'] == second['plan']['request_id']
+assert first['action_name'] == second['action_name'] == 'Rest'
+
+for _ in range(6):
+    controller.update_game_state(1)
+assert controller.get_plan_execution_state(character)['phase'] == 'COMPLETE'
+set_value('energy', 80)
+set_value('current_satisfaction', 72)
+controller.update_game_state(1)
+next_choice = controller.action_resolver.execution_history[-1]
+assert next_choice['action_name'] == 'Leisure Activity' and next_choice['success']
+assert graph.G.nodes[character]['current_satisfaction'] == 84
+''')
+
+
 class TestVisualPlanExecution(FreshPythonTestCase):
     def test_dummy_sdl_map_movement_invalidates_old_drop_offer(self):
         self.run_python(WORLD_SETUP.replace("'headless': True", "'headless': False") + '''
