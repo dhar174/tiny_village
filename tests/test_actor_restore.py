@@ -298,17 +298,19 @@ other = second_actor()
 template = stage_input(actor, other)
 template['relationships'].append({
     'id': 'deferred-partner', 'kind': 'partner',
-    'source_id': str(actor.uuid), 'target_id': str(other.uuid), 'state': {},
+    'source_id': str(actor.uuid), 'target_id': str(other.uuid), 'state': {'tags': ['family']},
 })
 document = persisted(template)
-staged = restore_actors(document, time_manager=restored_clock())
-assert staged.relationships == document['relationships']
-assert staged.relationships is not document['relationships']
 candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
 try:
     restored = candidate.graph_manager
     a, b = (restored.resolve_node(villager.uuid, 'character') for villager in (actor, other))
     assert list(restored.G[a][b]) == ['character_character']
+    deferred, = candidate._restored_relationships
+    saved_partner = document['relationships'][1]
+    assert deferred == saved_partner and deferred is not saved_partner
+    deferred['state']['tags'].append('candidate-only')
+    assert saved_partner['state']['tags'] == ['family']
     edge = restored.G[a][b]['character_character']
     assert edge['interactions'] == ['planting'] and 'interaction_log' not in edge
     assert a.get_friendship_grid()[0]['relationship_strength'] == 50
