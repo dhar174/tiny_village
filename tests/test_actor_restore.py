@@ -472,6 +472,7 @@ for field, change in (
 
     def test_partners_are_canonical_and_recapture_tracks_graph_changes(self):
         self.run_world(FIXTURE + '''
+from social_model import SocialModel
 from tiny_characters import PersonalityTraits
 
 other = second_actor()
@@ -513,11 +514,17 @@ try:
     assert not any(offer['action'].target is c for offer in offers if offer['name'] == 'Talk')
     assert any(offer['action'].target is a for offer in restored.get_possible_actions(b) if offer['name'] == 'Talk')
     partner_before = a.get_partners()
+    raw_partner = deepcopy(restored.G[a][c]['partner'])
+    direct_model = SocialModel(restored.world_state)
+    assert set(direct_model.retrieve_characters_relationships(a)) == {b}
     restored.update_relationship_status(a, c, {'trust': .2})
-    restored.update_relationship_status(a, b, {'trust': .1})
+    direct_model.update_relationship_status(a, c, {'trust': .2})
+    restored.update_relationship_status(a, b, {'trust': .125})
+    direct_model.update_relationship_status(a, b, {'trust': .125})
     restored.update_social_relationships(1)
     assert a.get_partners() == partner_before
-    assert restored.G[a][b]['character_character']['trust'] == .35
+    assert restored.G[a][b]['character_character']['trust'] == .5
+    assert restored.G[a][c]['partner'] == raw_partner
 
     restored.remove_character_partner(a, b)
     restored.set_character_partner(a, c, state={'exclusive': True, 'tags': ['orchard']})
@@ -525,7 +532,7 @@ try:
     rows = {(row['kind'], row['source_id'], row['target_id']): row for row in second['relationships']}
     assert ('partner', str(a.uuid), str(b.uuid)) not in rows
     assert rows['partner', str(a.uuid), str(c.uuid)] == dict(exclusive_row, state={'exclusive': True, 'tags': ['orchard']})
-    assert rows['social', str(a.uuid), str(b.uuid)]['state']['trust'] == .35
+    assert rows['social', str(a.uuid), str(b.uuid)]['state']['trust'] == .5
     assert first_rows['partner', str(actor.uuid), str(passive.uuid)]['state']['tags'] == ['shared garden']
     final = GameplayController.from_actor_snapshot(second, time_manager=restored_clock(), config=config)
     try:
@@ -536,6 +543,44 @@ try:
         assert final_a.define_descriptors()['relationship_status'] == 'single'
     finally:
         final.close()
+finally:
+    candidate.close()
+''')
+
+    def test_targetless_talk_selects_the_same_actor_after_restore(self):
+        self.run_world(FIXTURE + '''
+from actions import TalkAction
+from tiny_characters import PersonalityTraits
+
+other = second_actor()
+third = Character('Other Talk target', 28, graph_manager=graph, memory_mode='basic',
+                  personality_traits=PersonalityTraits(), gametime_manager=controller.gametime_manager)
+template = stage_input(actor, other, third)
+graph.G.remove_edge(actor, other, key='character_character')
+preferred, alternate = sorted((other, third), key=lambda villager: villager.uuid)
+for recipient in (alternate, preferred):
+    graph.G.add_edge(actor, recipient, key='character_character', type='character_character',
+                     strength=40, trust=.4)
+assert list(graph.G.successors(actor))[-2:] == [alternate, preferred]
+before = controller.action_resolver.resolve_action('Talk', actor)
+assert before.target is preferred
+
+candidate = GameplayController.from_actor_snapshot(persisted(template), time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.graph_manager
+    a, b, c = (restored.resolve_node(villager.uuid, 'character') for villager in (actor, preferred, alternate))
+    assert list(restored.G.successors(a))[-2:] == [b, c]
+    after = candidate.action_resolver.resolve_action('Talk', a)
+    assert after.target is b and after.target.uuid == before.target.uuid
+    explicit = candidate.action_resolver.resolve_action({'name': 'Talk', 'target': str(c.uuid)}, a)
+    assert explicit.target is c
+    alternate_edge = deepcopy(restored.G[a][c]['character_character'])
+    candidate.paused = False
+    # Like the social quest hook, use the selected villager with the native Talk action.
+    assert candidate._execute_single_action(a, TalkAction(a, after.target, graph_manager=restored))
+    selected_edge = restored.G[a][b]['character_character']
+    assert selected_edge.get('interaction_count') == 1, selected_edge
+    assert restored.G[a][c]['character_character'] == alternate_edge
 finally:
     candidate.close()
 ''')

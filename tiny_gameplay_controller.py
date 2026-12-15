@@ -1213,7 +1213,9 @@ class ActionResolver:
                     return None
                 return TalkAction(actor, neighbor, graph_manager=self.graph_manager)
             offers = self.graph_manager.get_possible_actions(actor)
-            return next((offer["action"] for offer in offers if isinstance(offer["action"], TalkAction)), None)
+            talks = (offer["action"] for offer in offers if isinstance(offer["action"], TalkAction))
+            # Graph adjacency order can change when a saved world is rebuilt.
+            return min(talks, key=lambda action: action.target.uuid, default=None)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             logger.warning("Could not bind Talk: %s", error)
             return None

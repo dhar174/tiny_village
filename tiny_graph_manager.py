@@ -93,7 +93,8 @@ except ImportError:
 from tiny_time_manager import GameTimeManager as tiny_time_manager
 import importlib
 from social_model import (
-    SocialModel, relationship_strength_fraction, relationship_strength_points, relationship_strength_scale,
+    PARTNER_EDGE_TYPE, SocialModel, relationship_strength_fraction, relationship_strength_points,
+    relationship_strength_scale,
 )
 
 # Import the new GOAP evaluator
@@ -738,7 +739,7 @@ class _GraphManagerSingleton(type):
 
 
 class GraphManager(metaclass=_GraphManagerSingleton):
-    PARTNER_EDGE = "partner"
+    PARTNER_EDGE = PARTNER_EDGE_TYPE
     _instance = None
 
     @classmethod
@@ -3555,10 +3556,10 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         possible_actions = []
         outgoing = {neighbor: None for neighbor, edges in self.G[character].items()
                     if any(key != self.PARTNER_EDGE for key in edges)}
-        incoming_partners = (actor for actor in self.G.predecessors(character)
-                             if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
-                             and self._relationship_key(actor, character) is not None)
-        for neighbor in (*outgoing, *incoming_partners):
+        incoming_social = (actor for actor in self.G.predecessors(character)
+                           if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
+                           and self._relationship_key(actor, character) is not None)
+        for neighbor in (*outgoing, *incoming_social):
             node_type = self.G.nodes[neighbor].get("type")
             if node_type not in {"character", "location", "object", "item", "event"}:
                 continue

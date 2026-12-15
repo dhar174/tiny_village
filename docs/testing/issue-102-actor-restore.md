@@ -33,7 +33,7 @@ July's hunger and wealth goals carry distinct requirements and outcomes. Today t
 
 - `social` and `partner` rows each describe one directed edge between saved actor IDs. Capture replaces those rows with live graph state, reuses saved row IDs when available, and carries other kinds through as detached data.
 - Social edges retain standing units, trust, and history. An optional `state.interaction_log` is a JSON object keyed by numeric timestamp strings. Each entry carries weight, emotion before, emotion after, and end time. The graph restores numeric keys and tuples for Talk. Sparse edges start at neutral standing, and the historical bond uses the graph’s 0–100 range.
-- Partner edges preserve their metadata. The optional boolean `state.exclusive` defaults to false, and each actor can have one outgoing exclusive partner. `Character.get_partners()` resolves canonical partners, including passive actors. Friendship, decay, and Talk discovery use social edges. Invalid links fail before a candidate controller is returned.
+- Partner edges preserve their metadata. The optional boolean `state.exclusive` defaults to false, and each actor can have one outgoing exclusive partner. `Character.get_partners()` resolves canonical partners, including passive actors. Friendship, decay, and Talk discovery use social edges. A Talk choice with no explicit target uses actor UUID order so the same choice survives graph reconstruction. Invalid links fail before a candidate controller is returned.
 
 ## Integration handoffs
 
