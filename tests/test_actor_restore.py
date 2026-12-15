@@ -217,7 +217,7 @@ template = stage_input(actor, other)
 forward_row = template['relationships'][0]
 forward_row['state'].update(
     relationship_type='friend', strength=.65, strength_scale=1, emotional=.4,
-    historical=25, interaction_count=1, interaction_frequency=.3,
+    historical=99, interaction_count=1, interaction_frequency=.3,
     interaction_log={'1700000000.25': [1, .1, .4, 1700000001.25]},
 )
 template['relationships'].append({
@@ -254,6 +254,10 @@ try:
         assert view['character_id'] is right and view['relationship_strength'] == strength
         assert view['trust_level'] == trust
         assert restored.get_character_relationships(left)[right.uuid]['strength'] == strength
+    assert restored.analyze_character_relationships(a)['relationship_types'] == {'friend': 1}
+    assert restored.analyze_character_relationships(b)['relationship_types'] == {'acquaintance': 1}
+    assert candidate.action_resolver.resolve_action('Talk', a).target is b
+    assert candidate.action_resolver.resolve_action('Talk', b).target is a
     before_forward, before_reverse = (dict(edge['interaction_log']) for edge in (forward, reverse))
 
     candidate.weather_system['current_weather'] = 'clear'
@@ -266,6 +270,9 @@ try:
     assert restored.G[a][b]['character_character'] is forward
     assert forward['interaction_count'] == len(forward['interaction_log']) == 2
     assert before_forward.items() <= forward['interaction_log'].items()
+    interaction, = forward['interaction_log'].keys() - before_forward.keys()
+    _, emotion_before, emotion_after, _ = forward['interaction_log'][interaction]
+    assert emotion_after > emotion_before
     assert reverse['interaction_count'] == 1 and reverse['interaction_log'] == before_reverse
     strengths = forward['strength'], reverse['strength']
     histories = dict(forward['interaction_log']), dict(reverse['interaction_log'])
@@ -274,8 +281,46 @@ try:
     assert isclose(forward['strength'], strengths[0] - .0005)
     assert isclose(reverse['strength'], strengths[1] + .05)
     assert (forward['interaction_log'], reverse['interaction_log']) == histories
+    trust = forward['trust']
+    assert restored.update_character_character_edge(a, b, impact_factor=1, impact_value=-.1)
+    assert forward['trust'] < trust
     assert document == original_document
     assert not candidate._runtime_halted()
+finally:
+    candidate.close()
+''')
+
+    def test_sparse_restored_relationship_reads_neutral_before_talk(self):
+        self.run_world(FIXTURE + '''
+from math import isclose
+
+other = second_actor()
+template = stage_input(actor, other)
+template['relationships'].append({
+    'id': 'deferred-partner', 'kind': 'partner',
+    'source_id': str(actor.uuid), 'target_id': str(other.uuid), 'state': {},
+})
+document = persisted(template)
+staged = restore_actors(document, time_manager=restored_clock())
+assert staged.relationships == document['relationships']
+assert staged.relationships is not document['relationships']
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.graph_manager
+    a, b = (restored.resolve_node(villager.uuid, 'character') for villager in (actor, other))
+    assert list(restored.G[a][b]) == ['character_character']
+    edge = restored.G[a][b]['character_character']
+    assert edge['interactions'] == ['planting'] and 'interaction_log' not in edge
+    assert a.get_friendship_grid()[0]['relationship_strength'] == 50
+
+    candidate.weather_system['current_weather'] = 'clear'
+    candidate.paused = False
+    decision = {'type': 'character_action', 'character_id': a.uuid,
+                'action': {'name': 'Talk', 'target': str(b.uuid)}}
+    assert candidate.apply_decision(decision, None)
+    candidate.update_game_state(1)
+    assert edge['interaction_count'] == len(edge['interaction_log']) == 1
+    assert isclose(a.get_friendship_grid()[0]['relationship_strength'], 50.9)
 finally:
     candidate.close()
 ''')
@@ -292,6 +337,11 @@ source_edges = [(left, right, key, deepcopy(state))
 for field, change in (
     ('target_id', lambda rows: rows[0].update(target_id='missing-villager')),
     ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'bad-timestamp': [1, 0, 0, 0]})),
+    ('interaction_frequency', lambda rows: rows[0]['state'].update(interaction_frequency=10**400)),
+    ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'0': [1, 0, 0, 10**400]})),
+    ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'-1e308': [1, 0, 0, 1e308]})),
+    ('historical', lambda rows: rows[0]['state'].update(historical=200)),
+    ('relationship_type', lambda rows: rows[0]['state'].update(relationship_type=[])),
     ('strength_scale', lambda rows: rows[0]['state'].update(strength_scale=2)),
     ('directed', lambda rows: rows.append(dict(rows[0], id='duplicate-direction'))),
 ):
