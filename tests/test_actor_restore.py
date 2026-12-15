@@ -59,6 +59,9 @@ other = second_actor()
 passive = Character('Passive villager', 28, graph_manager=graph, memory_mode='basic',
                     personality_traits=PersonalityTraits(), gametime_manager=controller.gametime_manager)
 template = stage_input(actor, other, passive)
+bond = template['relationships'][0]['state']
+bond['strength'] = .6
+graph.G.add_edge(actor, other, key='character_character', type='character_character', **deepcopy(bond))
 controller.characters = {other.uuid: other, actor.uuid: actor}
 jobs = JobManager()
 for villager in (actor, other):
@@ -175,7 +178,6 @@ try:
     assert first.equipped_tool_id == tool.uuid and first.has_investment()
     assert jobs.career_checkpoint(first) == jobs.career_checkpoint(actor)
     assert candidate._restored_world.buildings['workshop'].owner is first
-    assert candidate._restored_relationships == document['relationships']
     assert candidate._restored_economy == document['economy']
     assert random.getstate() == before_rng
     assert persisted(template)['actors'] == document['actors']
@@ -186,9 +188,6 @@ try:
     restored_talk.effects[0]['targets'].append('target')
     restored_talk.add_effect({'targets': ['initiator'], 'attribute': 'energy', 'change_value': 1})
     assert original_talk.effects == original_effects
-    assert first.get_friendship_grid() == []
-    candidate.graph_manager.G.add_edge(first, second, key='character_character',
-                                       type='character_character', trust=.25, strength=.6)
     friendship, = first.get_friendship_grid()
     assert friendship['trust_level'] == .25 and friendship['character_id'] is second
     assert first.define_descriptors()['friendship_count'] == 1
@@ -206,6 +205,161 @@ try:
            'owned_stacks': len(new_stacks), 'actors_ticked': len(updated)})
 finally:
     candidate.close()
+''')
+
+    def test_restored_relationships_drive_talk_and_decay(self):
+        self.run_world(FIXTURE + '''
+from actions import TalkAction
+from math import isclose
+
+other = second_actor()
+template = stage_input(actor, other)
+forward_row = template['relationships'][0]
+forward_row['state'].update(
+    relationship_type='friend', strength=.65, strength_scale=1, emotional=.4,
+    historical=99, interaction_count=1, interaction_frequency=.3,
+    interaction_log={'1700000000.25': [1, .1, .4, 1700000001.25]},
+)
+template['relationships'].append({
+    'id': 'reverse-bond', 'kind': 'social',
+    'source_id': str(other.uuid), 'target_id': str(actor.uuid),
+    'state': {
+        'relationship_type': 'acquaintance', 'strength': 29., 'strength_scale': 100,
+        'trust': .7, 'emotional': -.3, 'historical': 15,
+        'interaction_count': 1, 'interaction_frequency': .2,
+        'interaction_log': {'1700000002.5': [2, -.1, -.3, 1700000004.5]},
+    },
+})
+document = persisted(template)
+original_document = deepcopy(document)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    assert candidate.paused
+    restored = candidate.graph_manager
+    a, b = (restored.resolve_node(villager.uuid, 'character') for villager in (actor, other))
+    assert a is not actor and b is not other
+    assert list(restored.G.get_edge_data(a, b, default={})) == ['character_character']
+    assert list(restored.G.get_edge_data(b, a, default={})) == ['character_character']
+    forward, reverse = (restored.G[left][right]['character_character']
+                        for left, right in ((a, b), (b, a)))
+    for row, edge in zip(document['relationships'], (forward, reverse)):
+        for key, value in row['state'].items():
+            if key == 'interaction_log':
+                assert edge[key] == {float(time): tuple(entry) for time, entry in value.items()}
+            else:
+                assert edge[key] == value
+    assert candidate.get_social_networks()['relationships'] == {a.uuid: {b.uuid: 65}, b.uuid: {a.uuid: 29}}
+    for left, right, strength, trust in ((a, b, 65, .25), (b, a, 29, .7)):
+        view, = left.get_friendship_grid()
+        assert view['character_id'] is right and view['relationship_strength'] == strength
+        assert view['trust_level'] == trust
+        assert restored.get_character_relationships(left)[right.uuid]['strength'] == strength
+    assert restored.analyze_character_relationships(a)['relationship_types'] == {'friend': 1}
+    assert restored.analyze_character_relationships(b)['relationship_types'] == {'acquaintance': 1}
+    assert candidate.action_resolver.resolve_action('Talk', a).target is b
+    assert candidate.action_resolver.resolve_action('Talk', b).target is a
+    before_forward, before_reverse = (dict(edge['interaction_log']) for edge in (forward, reverse))
+
+    candidate.weather_system['current_weather'] = 'clear'
+    candidate.paused = False
+    talk = TalkAction(a, b, graph_manager=restored)
+    assert candidate.apply_decision({'type': 'character_action', 'character_id': a.uuid, 'action': talk}, None)
+    candidate.update_game_state(1)
+    talks = [row for row in candidate.action_resolver.execution_history if row['action_name'] == 'Talk']
+    assert len(talks) == 1 and talks[0]['success'], talks
+    assert restored.G[a][b]['character_character'] is forward
+    assert forward['interaction_count'] == len(forward['interaction_log']) == 2
+    assert before_forward.items() <= forward['interaction_log'].items()
+    interaction, = forward['interaction_log'].keys() - before_forward.keys()
+    _, emotion_before, emotion_after, _ = forward['interaction_log'][interaction]
+    assert emotion_after > emotion_before
+    assert reverse['interaction_count'] == 1 and reverse['interaction_log'] == before_reverse
+    strengths = forward['strength'], reverse['strength']
+    histories = dict(forward['interaction_log']), dict(reverse['interaction_log'])
+
+    candidate.update_game_state(.5)
+    assert isclose(forward['strength'], strengths[0] - .0005)
+    assert isclose(reverse['strength'], strengths[1] + .05)
+    assert (forward['interaction_log'], reverse['interaction_log']) == histories
+    trust = forward['trust']
+    assert restored.update_character_character_edge(a, b, impact_factor=1, impact_value=-.1)
+    assert forward['trust'] < trust
+    assert document == original_document
+    assert not candidate._runtime_halted()
+finally:
+    candidate.close()
+''')
+
+    def test_sparse_restored_relationship_reads_neutral_before_talk(self):
+        self.run_world(FIXTURE + '''
+from math import isclose
+
+other = second_actor()
+template = stage_input(actor, other)
+template['relationships'].append({
+    'id': 'deferred-partner', 'kind': 'partner',
+    'source_id': str(actor.uuid), 'target_id': str(other.uuid), 'state': {'tags': ['family']},
+})
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.graph_manager
+    a, b = (restored.resolve_node(villager.uuid, 'character') for villager in (actor, other))
+    assert list(restored.G[a][b]) == ['character_character']
+    deferred, = candidate._restored_relationships
+    saved_partner = document['relationships'][1]
+    assert deferred == saved_partner and deferred is not saved_partner
+    deferred['state']['tags'].append('candidate-only')
+    assert saved_partner['state']['tags'] == ['family']
+    edge = restored.G[a][b]['character_character']
+    assert edge['interactions'] == ['planting'] and 'interaction_log' not in edge
+    assert a.get_friendship_grid()[0]['relationship_strength'] == 50
+
+    candidate.weather_system['current_weather'] = 'clear'
+    candidate.paused = False
+    decision = {'type': 'character_action', 'character_id': a.uuid,
+                'action': {'name': 'Talk', 'target': str(b.uuid)}}
+    assert candidate.apply_decision(decision, None)
+    candidate.update_game_state(1)
+    assert edge['interaction_count'] == len(edge['interaction_log']) == 1
+    assert isclose(a.get_friendship_grid()[0]['relationship_strength'], 50.9)
+finally:
+    candidate.close()
+''')
+
+    def test_invalid_relationships_leave_the_source_controller_untouched(self):
+        self.run_world(FIXTURE + '''
+from tiny_globals import get_global_graph_manager
+
+other = second_actor()
+document = persisted(stage_input(actor, other))
+source_global = get_global_graph_manager()
+source_edges = [(left, right, key, deepcopy(state))
+                for left, right, key, state in graph.G.edges(keys=True, data=True)]
+for field, change in (
+    ('target_id', lambda rows: rows[0].update(target_id='missing-villager')),
+    ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'bad-timestamp': [1, 0, 0, 0]})),
+    ('interaction_frequency', lambda rows: rows[0]['state'].update(interaction_frequency=10**400)),
+    ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'0': [1, 0, 0, 10**400]})),
+    ('interaction_log', lambda rows: rows[0]['state'].update(interaction_log={'-1e308': [1, 0, 0, 1e308]})),
+    ('historical', lambda rows: rows[0]['state'].update(historical=200)),
+    ('relationship_type', lambda rows: rows[0]['state'].update(relationship_type=[])),
+    ('strength_scale', lambda rows: rows[0]['state'].update(strength_scale=2)),
+    ('directed', lambda rows: rows.append(dict(rows[0], id='duplicate-direction'))),
+):
+    invalid = deepcopy(document)
+    change(invalid['relationships'])
+    try:
+        unexpected = GameplayController.from_actor_snapshot(invalid, time_manager=restored_clock(), config=config)
+    except SnapshotFormatError as error:
+        assert 'relationships' in str(error) and field in str(error), str(error)
+    else:
+        unexpected.close()
+        raise AssertionError(f'Invalid relationship {field} was published')
+    assert get_global_graph_manager() is source_global
+    assert controller.graph_manager is graph
+    assert list(graph.G.edges(keys=True, data=True)) == source_edges
+    assert not controller._runtime_halted()
 ''')
 
     def test_daily_plan_resumes_at_saved_cursor_and_interval_fraction(self):

@@ -1,8 +1,10 @@
 """Capture actor records and stage a detached roster on the restored v1 world."""
 from copy import deepcopy
 from dataclasses import dataclass
+from math import isfinite
 
 from actions import ActionSystem
+from social_model import relationship_strength_scale
 from tiny_actor_goals import (EntityReferences, capture_goal, capture_plans, pack_data,
                               restore_goal, restore_plans, unpack_data)
 from tiny_buildings import Building
@@ -340,6 +342,71 @@ def _restore_actor(row, world, entities, stacks, actions, clock, jobs, memory_mo
                      memory_mode=memory_mode, _restored_fields=fields)
 
 
+def _restore_interaction_log(saved, path):
+    history = {}
+    for key, record in _object(saved, path).items():
+        entry_path = f'{path}[{key!r}]'
+        try:
+            stamp = float(key)
+        except ValueError:
+            _fail(entry_path, 'expected a numeric timestamp key')
+        _runtime_real(stamp, entry_path)
+        if stamp in history:
+            _fail(entry_path, 'duplicate interaction timestamp')
+        entry = _array(record, entry_path)
+        if len(entry) != 4:
+            _fail(entry_path, 'expected weight, before, after, and end timestamp')
+        values = tuple(_runtime_real(value, f'{entry_path}[{index}]')
+                       for index, value in enumerate(entry))
+        if not isfinite(values[3] - stamp):
+            _fail(entry_path, 'interaction duration exceeds the runtime float range')
+        history[stamp] = values
+    return history
+
+
+def _restore_relationships(records, actors, graph):
+    """Install the v1 social records in their normal directed gameplay slots."""
+    key = 'character_character'
+    for row in records:
+        path = f"relationships[{row['id']!r}]"
+        if row['kind'] != 'social':
+            continue  # Preserve the detached payload for the later restoration stage.
+        source, target = actors[row['source_id']], actors[row['target_id']]
+        if source is target or graph.G.has_edge(source, target, key=key):
+            _fail(path, 'expected one relationship per distinct, directed actor pair')
+
+        state = deepcopy(row['state'])
+        if 'relationship_type' in state:
+            relationship_type = state['relationship_type']
+            # The graph writer can retain its numeric default when supplied a log.
+            if type(relationship_type) is not int or relationship_type != 0:
+                _text(relationship_type, f'{path}.state.relationship_type')
+        if 'strength_scale' in state and (type(state['strength_scale']) is not int
+                                          or state['strength_scale'] not in (1, 100)):
+            _fail(f'{path}.state.strength_scale', 'expected 1 or 100')
+        if 'strength' not in state:
+            state.setdefault('strength_scale', 100)
+            state['strength'] = state['strength_scale'] / 2
+        strength = _runtime_real(state['strength'], f'{path}.state.strength')
+        if not 0 <= strength <= relationship_strength_scale(state):
+            _fail(f'{path}.state.strength', 'standing is outside its saved scale')
+        for field, lower, upper in (('trust', 0, 1), ('emotional', -1, 1),
+                                    ('historical', 0, 100),
+                                    ('interaction_frequency', 0, float('inf'))):
+            if field in state and not lower <= _runtime_real(state[field], f'{path}.state.{field}') <= upper:
+                _fail(f'{path}.state.{field}', 'value is outside its supported range')
+        if 'interaction_log' in state:
+            state['interaction_log'] = _restore_interaction_log(state['interaction_log'],
+                                                               f'{path}.state.interaction_log')
+        if 'interaction_count' in state:
+            _integer(state['interaction_count'], f'{path}.state.interaction_count')
+            if state['interaction_count'] < len(state.get('interaction_log', {})):
+                _fail(f'{path}.state.interaction_count', 'count precedes the saved history')
+        state['type'] = key
+        graph.G.add_edge(source, target, key=key)
+        graph.G[source][target][key].update(state)
+
+
 def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredActors:
     """Stage real actors and plan records. No live controller or globals are installed."""
     if not isinstance(time_manager, GameTimeManager) or memory_mode != 'basic':
@@ -410,6 +477,7 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
     for building_id, actor_id in world.owner_ids.items():
         world.buildings[building_id].set_owner(actors[actor_id])
 
+    _restore_relationships(document['relationships'], actors, graph)
     active = {identifier: actors[identifier] for identifier in document['active_actor_ids']}
     strategy = StrategyManager(graph_manager=graph, use_llm=False)
     plans = restore_plans(document['plans'], active, strategy, references)
