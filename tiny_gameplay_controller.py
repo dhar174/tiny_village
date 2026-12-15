@@ -3567,6 +3567,147 @@ class GameplayController:
                          'presentation': journal.render_incident, 'actor': journal.actor_incident,
                          'history': tuple(journal.history)})
 
+    def get_system_health_report(self) -> Dict[str, Any]:
+        """Return a shareable snapshot of initialization and recovery status.
+
+        A healthy subsystem here means it is initialized, not that its behavior
+        or performance has been independently qualified.
+        """
+        systems = self.recovery_manager.get_system_status()
+        for name in ('gametime_manager', 'animation_system'):
+            systems[name] = 'healthy' if getattr(self, name, None) is not None else 'failed'
+        recovery = self.get_recovery_status()
+        required = ('graph_manager', 'strategy_manager', 'event_handler', 'action_system',
+                    'gametime_manager', 'characters')
+        actor_incident = recovery['actor']
+        actor_unresolved = (actor_incident is not None
+                            and actor_incident['disposition'] not in ('recovered', 'complete'))
+        if recovery['state'] == 'halted' or any(systems[name] == 'failed' for name in required):
+            overall = 'critical'
+        elif (actor_unresolved
+              or any(status in ('failed', 'degraded') for status in systems.values())):
+            overall = 'degraded'
+        else:
+            overall = 'healthy'
+
+        counters = ('actions_executed', 'actions_failed', 'characters_created', 'errors_recovered')
+        statistics = {}
+        for name in counters:
+            value = self.game_statistics.get(name)
+            statistics[name] = value if type(value) is int and value >= 0 else None
+        return {
+            'systems': systems,
+            'overall_health': overall,
+            'character_count': len(self.characters) if self.characters is not None else None,
+            'game_statistics': statistics,
+            'initialization_error_count': len(self.initialization_errors),
+            'recovery': {
+                'state': recovery['state'],
+                'safe_actions': list(recovery['safe_actions']),
+                'actor_incident': actor_incident is not None,
+                'presentation_incident': recovery['presentation'] is not None,
+                'history_count': len(recovery['history']),
+            },
+        }
+
+    @staticmethod
+    def _shareable_configuration_values(config, *, legacy=False):
+        """Validate and copy only values supported by the settings exchange."""
+        if type(config) is not dict or any(type(key) is not str for key in config):
+            raise ValueError('config must be a JSON object')
+        if not legacy:
+            if set(config) - {'target_fps', 'render'}:
+                raise ValueError('config contains unsupported fields')
+            if set(config) != {'target_fps', 'render'}:
+                raise ValueError('config must contain target_fps and render')
+
+        values = {}
+        if 'target_fps' in config:
+            fps = config['target_fps']
+            if type(fps) is not int or fps <= 0:
+                raise ValueError('config.target_fps must be a positive integer')
+            try:
+                float(fps)  # pygame's clock converts this value to a C double.
+            except OverflowError:
+                raise ValueError('config.target_fps is too large for frame timing') from None
+            values['target_fps'] = fps
+
+        if 'render' in config:
+            render = config['render']
+            if type(render) is not dict or any(type(key) is not str for key in render):
+                raise ValueError('config.render must be a JSON object')
+            if not legacy:
+                if set(render) - {'background_color'}:
+                    raise ValueError('config.render contains unsupported fields')
+                if 'background_color' not in render:
+                    raise ValueError('config.render must contain background_color')
+            if 'background_color' in render:
+                color = render['background_color']
+                if (type(color) is not list or len(color) != 3
+                        or any(type(channel) is not int or not 0 <= channel <= 255
+                               for channel in color)):
+                    raise ValueError('config.render.background_color must be an array of three integers from 0 to 255')
+                values['background_color'] = color.copy()
+
+        if not values:
+            raise ValueError('config must contain a supported setting')
+        return values
+
+    def export_configuration(self) -> Dict[str, Any]:
+        """Export detached, validated settings without runtime or environment data."""
+        render = self.config.get('render', {})
+        if type(render) is not dict:
+            raise ValueError('config.render must be a JSON object')
+        color = render.get('background_color', [20, 50, 80])
+        # Python callers may have configured pygame with a tuple; JSON uses arrays.
+        if type(color) is tuple:
+            color = list(color)
+        values = self._shareable_configuration_values({
+            'target_fps': self.config.get('target_fps', 60),
+            'render': {'background_color': color},
+        })
+        return {'version': 1, 'config': {
+            'target_fps': values['target_fps'],
+            'render': {'background_color': values['background_color']},
+        }}
+
+    def import_configuration(self, document: Dict[str, Any]) -> bool:
+        """Apply validated shareable settings, or leave the controller unchanged.
+
+        Version 1 is a strict envelope. Archived version '1.0' may contain
+        other historical fields; only supported fields present there are used.
+        Rejections are logged without including supplied keys or values.
+        """
+        try:
+            if type(document) is not dict or any(type(key) is not str for key in document):
+                raise ValueError('document must be a JSON object')
+            version = document.get('version')
+            if type(version) is int and version == 1:
+                legacy = False
+                if set(document) - {'version', 'config'}:
+                    raise ValueError('document contains unsupported fields')
+            elif type(version) is str and version == '1.0':
+                legacy = True
+            else:
+                raise ValueError('version must be 1 or the archived version 1.0')
+            if 'config' not in document:
+                raise ValueError('document must contain config')
+            values = self._shareable_configuration_values(document['config'], legacy=legacy)
+            if type(self.config) is not dict:
+                raise ValueError('current config must be an object')
+            if ('background_color' in values and 'render' in self.config
+                    and type(self.config['render']) is not dict):
+                raise ValueError('current config.render must be an object')
+        except ValueError as error:
+            logger.warning('Configuration import rejected: %s', error)
+            return False
+
+        if 'target_fps' in values:
+            self.config['target_fps'] = values['target_fps']
+        if 'background_color' in values:
+            self.config.setdefault('render', {})['background_color'] = values['background_color']
+        return True
+
     def export_recovery_diagnostics(self, filepath=None):
         """Export failure metadata, never a save or raw prompt/exception contents."""
         temporary_path = None
