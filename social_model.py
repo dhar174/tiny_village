@@ -831,6 +831,8 @@ class SocialModel:
         
     def _has_edge(self, node1, node2):
         """Check if edge exists between two nodes."""
+        if hasattr(self.world_state, '_relationship_key'):
+            return self.world_state._relationship_key(node1, node2) is not None
         if hasattr(self.world_state, 'has_edge'):
             return self.world_state.has_edge(node1, node2)
         elif hasattr(self.world_state, 'G'):
@@ -839,6 +841,9 @@ class SocialModel:
         
     def _get_edge_attributes(self, node1, node2):
         """Get all edge attributes between two nodes."""
+        if hasattr(self.world_state, '_relationship_key'):
+            key = self.world_state._relationship_key(node1, node2)
+            return {} if key is None else dict(self.world_state.G[node1][node2][key])
         if hasattr(self.world_state, 'get_edge_data'):
             data = self.world_state.get_edge_data(node1, node2)
             return self._normalize_edge_attributes(data)
@@ -856,6 +861,11 @@ class SocialModel:
         
     def _set_edge_attribute(self, node1, node2, attr_name, value):
         """Set specific edge attribute."""
+        if hasattr(self.world_state, '_relationship_key'):
+            key = self.world_state._relationship_key(node1, node2)
+            if key is not None:
+                self.world_state.G[node1][node2][key][attr_name] = value
+            return
         if hasattr(self.world_state, 'G') and self.world_state.G.has_edge(node1, node2):
             edge_data = self.world_state.G.get_edge_data(node1, node2)
             normalized = self._coerce_edge_mapping(edge_data)

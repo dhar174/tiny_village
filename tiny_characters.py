@@ -2266,8 +2266,6 @@ class Character:
             self.prompt_builder.memory_manager = self.memory_manager
             self.prompt_builder.context_manager.memory_manager = self.memory_manager
             self.friendship_grid = []
-            self.romantic_relationships = []
-            self.exclusive_relationship = None
             self.goals = []
             self.state = self.get_state()
             return
@@ -2355,9 +2353,7 @@ class Character:
         self.goals = []
 
         self.state = self.get_state()
-        self.romantic_relationships = []
         self.romanceable = romanceable
-        self.exclusive_relationship = None
         self.base_libido = self.calculate_base_libido() if rng is None else self.calculate_base_libido(rng=rng)
         self.monogamy = 0
         self.investment_portfolio = InvestmentPortfolio([])
@@ -2779,36 +2775,58 @@ class Character:
                 
         return chosen_building, decision_factors
 
+    def get_partners(self):
+        """Return current partner objects and detached metadata from the graph."""
+        graph = getattr(self, "graph_manager", None)
+        return graph.get_character_partners(self) if graph is not None and self in graph.G else {}
+
+    @property
+    def romantic_relationships(self):
+        return list(self.get_partners())
+
+    @property
+    def exclusive_relationship(self):
+        return next((other for other, state in self.get_partners().items() if state.get("exclusive")), None)
+
+    def _partner_names(self):
+        partners = self.get_partners()
+        exclusive = next((other.name for other, state in partners.items() if state.get("exclusive")), None)
+        return [other.name for other in partners], exclusive
+
     def __repr__(self):
-        return f"Character({self.name}, {self.age}, {self.pronouns}, {self.job}, {self.health_status}, {self.hunger_level}, {self.wealth_money}, {self.mental_health}, {self.social_wellbeing}, {self.job_performance}, {self.community}, {self.recent_event}, {self.long_term_goal}, {self.home}, {self.inventory}, {self.motives}, {self.personality_traits}, {self.skills}, {self.career_goals}, {self.possible_interactions}, {self.move_speed}, {self.location}, {self.energy}, {self.romanceable}, {self.romantic_relationships}, {self.exclusive_relationship}, {self.base_libido}, {self.monogamy}, {self.investment_portfolio}, {self.goals}, {self.needed_items}, {self.stamina}, {self.current_satisfaction}, {self.current_mood}, {self.current_activity}, {self.speed}, {self.path}, {self.destination})"
+        partners, exclusive = self._partner_names()
+        return f"Character({self.name}, {self.age}, {self.pronouns}, {self.job}, {self.health_status}, {self.hunger_level}, {self.wealth_money}, {self.mental_health}, {self.social_wellbeing}, {self.job_performance}, {self.community}, {self.recent_event}, {self.long_term_goal}, {self.home}, {self.inventory}, {self.motives}, {self.personality_traits}, {self.skills}, {self.career_goals}, {self.possible_interactions}, {self.move_speed}, {self.location}, {self.energy}, {self.romanceable}, {partners}, {exclusive}, {self.base_libido}, {self.monogamy}, {self.investment_portfolio}, {self.goals}, {self.needed_items}, {self.stamina}, {self.current_satisfaction}, {self.current_mood}, {self.current_activity}, {self.speed}, {self.path}, {self.destination})"
 
     def __str__(self):
         from tiny_buildings import House
 
+        partners, exclusive = self._partner_names()
+
         if not isinstance(self.home, House):
             site = self.site if getattr(self, 'site', None) is not None else self.location
-            return f"{self.name}, age {self.age}, at {site.name} {self.coordinates_location}"
+            summary = f"{self.name}, age {self.age}, at {site.name} {self.coordinates_location}"
+            return f"{summary}. Partners: {', '.join(partners)}." if partners else summary
         return f"\n{self.name} is a {self.age}-year-old {self.pronouns}. {pronoun_mapper[self.pronouns][0].capitalize()} is a {self.job.job_title if isinstance(self.job, JobRoles) else self.job} with {self.wealth_money} money. {pronoun_mapper[self.pronouns][0].capitalize()} is feeling {self.current_mood}. {pronoun_mapper[self.pronouns][0].capitalize()} is currently located at {self.location.name} with coordinates {self.location.get_coordinates()}. \n \
           {self.name} has the following investment portfolio: {self.investment_portfolio}. \n \
           {self.name} has the following motives: {self.motives}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following skills: {self.skills.get_skills_as_list_of_strings()}. \n \
           {self.name} has the following career goals: {[goal for goal in self.career_goals]}.\n \
           {self.name} has the following long-term goals: {self.long_term_goal}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following recent event: {self.recent_event}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following inventory: {self.inventory}. \n \
           {self.name} has the following personality traits: {self.personality_traits}. \n \
-          {self.name} has the following romantic relationships: {self.romantic_relationships}. \n \
-          {self.name} is currently in an exclusive relationship: {self.exclusive_relationship}. \n \
+          {self.name} has the following romantic relationships: {partners}. \n \
+          {self.name} is currently in an exclusive relationship: {exclusive}. \n \
           {self.name} has the following investment portfolio: {self.investment_portfolio}. \n \
           {self.name} lives at {self.home.name} at {self.home.address} with a shelter level of {self.home.shelter_value} and a beauty level of {self.home.beauty_value}, with {self.home.bedrooms} bedrooms, {self.home.bathrooms} bathrooms, {self.home.stories} stories, and {self.home.area_val} square feet with a price of {self.home.price} and is located on the map at {self.home.get_coordinates()}.\n \
           {self.name} has the following energy: {self.energy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following health status: {self.health_status}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following hunger level: {self.hunger_level}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following mental health: {self.mental_health}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following social wellbeing: {self.social_wellbeing}.\n \
           {self.name} has the following job performance: {self.job_performance}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following community: {self.community}. {pronoun_mapper[self.pronouns][0].capitalize()} has the current mood: {self.current_mood}{pronoun_mapper[self.pronouns][0].capitalize()} has the following stamina: {self.stamina}.\n \
           {self.name} has the following current satisfaction: {self.current_satisfaction}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following current activity: {self.current_activity}. \n \
           {self.name} has the following speed: {self.speed}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following path: {self.path}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following destination: {self.destination}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following move speed: {self.move_speed}. \n \
-          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following monogamy level: {self.monogamy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following base libido: {self.base_libido}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {[f'Exclusive with {self.exclusive_relationship}' if self.exclusive_relationship else 'Not exclusive']}.\n \
+          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following monogamy level: {self.monogamy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following base libido: {self.base_libido}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {[f'Exclusive with {exclusive}' if exclusive else 'Not exclusive']}.\n \
           {self.name} has the following luxury level: {self.luxury}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following success level: {self.success}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following control level: {self.control}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following hope level: {self.hope}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following happiness level: {self.happiness}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following stability level: {self.stability}.\n \
           {self.name} has the following shelter level: {self.shelter}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following beauty level: {self.beauty}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following state: {self.state}. \n \
           {self.name} has the following goals: {[goal[1].name for goal in self.goals]}.  \n \
           {pronoun_mapper[self.pronouns][0].capitalize()} has the following needed items: {self.needed_items}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following friendship grid: {self.get_friendship_grid()}. \n \
           {self.name} has the following id: {self.uuid}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following character actions: {[action_name.name for action_name in self.character_actions]}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following possible interactions: {[action_name.name for action_name in self.possible_interactions]}.\n \
-          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following romantic relationships: {self.romantic_relationships}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {self.exclusive_relationship}.\n\n\n"
+          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following romantic relationships: {partners}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {exclusive}.\n\n\n"
 
     def get_char_attribute(self, attribute):
         if attribute in self.__dict__:
@@ -2970,6 +2988,7 @@ class Character:
         Creates comprehensive descriptors for the character based on their attributes,
         personality, relationships, and current state.
         """
+        partners, exclusive = self._partner_names()
         descriptors = {
             # Basic information
             "name": self.name,
@@ -3036,11 +3055,9 @@ class Character:
             "beauty": getattr(self, "beauty", 0),
             # Relationships
             "friendship_count": len(self.get_friendship_grid() or ()),
-            "relationship_status": (
-                "in_relationship"
-                if getattr(self, "exclusive_relationship", None)
-                else "single"
-            ),
+            "relationship_status": "in_relationship" if partners else "single",
+            "partners": partners,
+            "exclusive_partner": exclusive,
             "romanceable": getattr(self, "romanceable", True),
             # Goals and aspirations
             "goals_count": len(self.goals) if self.goals else 0,
@@ -3915,6 +3932,7 @@ class Character:
         return self.graph_manager.calculate_motives(self)
 
     def to_dict(self):
+        partners, exclusive = self._partner_names()
         return {
             "name": self.name,
             "age": self.age,
@@ -3945,8 +3963,8 @@ class Character:
             "motives": self.motives,
             "base_libido": self.base_libido,
             "monogamy": self.monogamy,
-            "romantic_relationships": self.romantic_relationships,
-            "exclusive_relationship": self.exclusive_relationship,
+            "romantic_relationships": partners,
+            "exclusive_relationship": exclusive,
             "skills": self.skills,
             "education_credentials": self.education_credentials,
             "job_experience_hours": self.job_experience_hours,

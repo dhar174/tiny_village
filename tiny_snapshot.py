@@ -247,9 +247,10 @@ def validate_snapshot(document: dict) -> None:
             _fail('world.items', f'stack {item_id!r} has no owner or location')
 
     for edge in _records(document.get('relationships'), 'relationships').values():
-        _text(edge.get('kind'), 'relationships.kind')
-        _ref(edge.get('source_id'), actors, 'relationships.source_id')
-        _ref(edge.get('target_id'), actors, 'relationships.target_id')
+        path = f"relationships[{edge['id']!r}]"
+        _text(edge.get('kind'), f'{path}.kind')
+        _ref(edge.get('source_id'), actors, f'{path}.source_id')
+        _ref(edge.get('target_id'), actors, f'{path}.target_id')
     economy = _object(document.get('economy'), 'economy')
     accounts = _records(economy.get('accounts'), 'economy.accounts', key='actor_id')
     if accounts.keys() != actors.keys():
