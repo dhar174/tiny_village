@@ -3067,7 +3067,7 @@ class Character:
             "item_count": self.inventory.count_total_items() if self.inventory else 0,
             "material_goods": getattr(self, "material_goods", 0),
             # Location
-            "current_location": self.location.name if self.location else "Unknown",
+            "current_location": getattr(getattr(self, 'site', None) or self.location, 'name', "Unknown"),
             "coordinates": (
                 self.coordinates_location
                 if hasattr(self, "coordinates_location")

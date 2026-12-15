@@ -863,6 +863,13 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         anchor = getattr(actor, '_movement_anchor', None)
         if anchor is not None and anchor is actor.location:
             anchor.set_coordinates(*point)
+            site = actor.site
+            if site is None or not site.contains_point(*point):
+                sites = [location for location in self.locations.values() if location.contains_point(*point)]
+                site = sites[0] if len(sites) == 1 else None
+                if site is not actor.site:
+                    self.update_node_attribute(actor, "site", site)
+                    actor.site = site
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)

@@ -1,11 +1,12 @@
 """Portable records for supported native goals and scheduled actor actions."""
 import ast
 from copy import deepcopy
+from uuid import UUID
 
-from actions import Condition, _ATTRIBUTE_ALIASES
+from actions import Condition, _ATTRIBUTE_ALIASES, _canonical_attribute, _resolve_action_entity
 from tiny_characters import Goal
 from tiny_items import ItemInventory
-from tiny_snapshot import SnapshotFormatError, _array, _fail, _integer, _json_data, _object, _text
+from tiny_snapshot import _array, _fail, _integer, _json_data, _object, _text
 from tiny_strategy_manager import PlanRequest
 from tiny_utility_functions import UtilityGoal
 from tiny_world_restore import _boolean, _runtime_real
@@ -14,7 +15,8 @@ from tiny_world_restore import _boolean, _runtime_real
 class EntityReferences:
     """Translate between typed saved IDs and the exact objects in one world."""
 
-    def __init__(self):
+    def __init__(self, graph):
+        self.graph = graph
         self.objects = {}
         self.ids = {}
 
@@ -26,8 +28,10 @@ class EntityReferences:
         if entity is None or type(entity) is str and entity in markers:
             return entity
         try:
+            if isinstance(entity, (str, UUID)):
+                entity, _ = _resolve_action_entity(self.graph, entity)
             kind, identifier = self.ids[id(entity)]
-        except KeyError:
+        except (KeyError, ValueError):
             _fail(path, 'entity is absent from the snapshot')
         return {'kind': kind, 'id': identifier}
 
@@ -80,6 +84,7 @@ _SCALAR_CONDITIONS = frozenset(_ATTRIBUTE_ALIASES) | {
 _INVENTORY_PREDICATES = {
     'check_has_item_by_type', 'check_has_item_by_name', 'check_has_item_by_attribute_value',
 }
+_BOOLEAN_CONDITIONS = {'has_investment', 'has_job', 'romanceable'}
 _OPERATORS = {'eq', 'ne', 'lt', 'le', 'gt', 'ge'}
 _MARKERS = ('initiator', 'target')
 _OPERATOR_SYMBOLS = {'==', '!=', '<', '<=', '>', '>='}
@@ -134,12 +139,24 @@ def _condition_attribute(attribute, path):
     _fail(path, f'unsupported condition attribute {attribute!r}')
 
 
+def _condition_value(attribute, value, operator, path):
+    if operator not in _OPERATORS:
+        _fail(path, 'unsupported condition operator')
+    if attribute.startswith('inventory.') or attribute in _BOOLEAN_CONDITIONS:
+        if operator not in {'eq', 'ne'}:
+            _fail(path, 'boolean condition requires an equality operator')
+        return _boolean(value, path)
+    return _runtime_real(value, path)
+
+
 def _capture_condition(condition, entities, path):
+    attribute = _condition_attribute(condition.attribute, f'{path}.attribute')
+    value = _condition_value(condition.attribute, condition.satisfy_value, condition.operator, f'{path}.value')
     return {
         'name': _text(condition.name, f'{path}.name'),
-        'attribute': _condition_attribute(condition.attribute, f'{path}.attribute'),
+        'attribute': attribute,
         'target': entities.capture(condition.target, f'{path}.target', markers=_MARKERS),
-        'value': pack_data(condition.satisfy_value, f'{path}.value'),
+        'value': value,
         'operator': condition.operator,
         'weight': _runtime_real(condition.weight, f'{path}.weight'),
     }
@@ -163,14 +180,9 @@ def _restore_condition(record, entities, path):
     target = entities.restore(record['target'], f'{path}.target', markers=_MARKERS)
     if type(record['target']) is dict and record['target']['kind'] == 'buildings':
         _fail(f'{path}.target', 'building conditions are outside the graph condition contract')
-    try:
-        return Condition(_text(record.get('name'), f'{path}.name'), attribute, target,
-                         unpack_data(record['value'], f'{path}.value'), op,
-                         _runtime_real(record.get('weight'), f'{path}.weight'))
-    except SnapshotFormatError:
-        raise
-    except (TypeError, ValueError) as error:
-        _fail(f'{path}.value', str(error))
+    value = _condition_value(attribute, record['value'], op, f'{path}.value')
+    return Condition(_text(record.get('name'), f'{path}.name'), attribute, target,
+                     value, op, _runtime_real(record.get('weight'), f'{path}.weight'))
 
 
 def _goal_callbacks(actor):
@@ -360,7 +372,7 @@ def _validate_source(source, path):
         _fail(f'{path}.source', 'event or scenario request requires full scheduler restoration')
 
 
-def _restore_execution(data, actor, catalog, entities, path):
+def _restore_execution(data, actor, catalog, entities, state, path):
     def restore_actions(values, where):
         actions = []
         for value in _array(values, where):
@@ -392,14 +404,23 @@ def _restore_execution(data, actor, catalog, entities, path):
     if type(reason) is not str:
         _fail(f'{path}.reason', 'expected a string')
     request = None
-    if data['request'] is not None:
+    if data['request'] is None:
+        if source != 'sequence' or not actions or revision != 1:
+            _fail(f'{path}.request', 'only a valid action sequence can omit its request')
+        if phase == 'COMPLETE' and cursor != len(actions):
+            _fail(f'{path}.cursor', 'a completed action sequence must have consumed its actions')
+    else:
         spec = _object(data['request'], f'{path}.request')
         if spec.get('source') != source:
             _fail(f'{path}.request.source', 'inconsistent request source')
         if phase == 'READY' and actions:
             _fail(f'{path}.actions', 'a ready goal request cannot have an installed plan')
-        request = PlanRequest(actor.uuid, restore_goal(spec.get('goal'), actor, entities, f'{path}.request.goal'),
-                              source, _priority(spec.get('priority'), f'{path}.request.priority'),
+        goal = restore_goal(spec.get('goal'), actor, entities, f'{path}.request.goal')
+        if isinstance(goal, UtilityGoal):
+            for attribute in goal.target_effects:
+                where = f'{path}.request.goal.effects.{attribute}'
+                _runtime_real(state.get(_canonical_attribute(attribute), state.get(attribute)), where)
+        request = PlanRequest(actor.uuid, goal, source, _priority(spec.get('priority'), f'{path}.request.priority'),
                               restore_actions(spec.get('extra_actions'), f'{path}.request.extra_actions'),
                               request_id=_text(spec.get('id'), f'{path}.request.id'))
     return dict(request=request, actions=actions, cursor=cursor, phase=phase, reason=reason,
@@ -421,11 +442,12 @@ def restore_plans(records, active, strategy, entities):
         if not 0 <= fraction < 1:
             _fail(f'{path}.interval_fraction', 'expected a fraction in [0, 1)')
         catalog = _action_catalog(strategy, actor)
+        state = strategy.goap_planner._planning_snapshot(strategy.get_character_planning_state(actor))
         if 'active' not in data:
             _fail(f'{path}.active', 'required field')
         current = (None if data['active'] is None else
-                   _restore_execution(data['active'], actor, catalog, entities, f'{path}.active'))
-        pending = [_restore_execution(entry, actor, catalog, entities, f'{path}.pending[{index}]')
+                   _restore_execution(data['active'], actor, catalog, entities, state, f'{path}.active'))
+        pending = [_restore_execution(entry, actor, catalog, entities, state, f'{path}.pending[{index}]')
                    for index, entry in enumerate(_array(data.get('pending'), f'{path}.pending'))]
         for entry in pending if current is None else [current, *pending]:
             request = entry['request']

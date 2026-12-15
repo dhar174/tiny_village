@@ -15,6 +15,7 @@ from collections import deque
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakSet
 
 from action_outcomes import (
     ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
@@ -1659,6 +1660,8 @@ class SystemRecoveryManager:
 
 
 class GameplayController:
+    _visual_sessions = WeakSet()
+
     @classmethod
     def from_actor_snapshot(cls, document, *, time_manager, config=None, memory_mode='basic'):
         """Build a paused controller for the actor/world stage of portable restoration."""
@@ -1820,6 +1823,7 @@ class GameplayController:
 
         if not self.headless:
             self._initialize_rendering(None if _restored is None else _restored.world)
+            self._visual_sessions.add(self)
 
         # Initialize ActionResolver
         self.action_resolver = None
@@ -1895,7 +1899,7 @@ class GameplayController:
         self.economic_simulation = self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
         self._runtime_economy = self.economic_simulation
         if _restored is not None:
-            self._install_restored_plans(_restored.plans)
+            self._install_restored_plans(_restored.plans, _restored.request_counter)
 
         # Log initialization status
         if self.initialization_errors:
@@ -1922,15 +1926,13 @@ class GameplayController:
                 actor.position = pygame.Vector2(actor.position)
             self.map_controller.characters.update(self.characters)
 
-    def _install_restored_plans(self, records):
+    def _install_restored_plans(self, records, request_counter):
         for identity, saved in records.items():
             self._plan_records[identity] = {
                 'actor': saved['actor'], 'accumulator': saved['interval_fraction'] * self._action_interval,
                 'active': saved['active'], 'pending': saved['pending'],
             }
-        self._request_counter = max(
-            (entry['arrival'] for record in self._plan_records.values()
-             for entry in (record['active'], *record['pending']) if entry is not None), default=0)
+        self._request_counter = request_counter
         self._execution_bindings = (self.graph_manager, self.strategy_manager)
 
     def _initialize_rendering(self, restored_world=None):
@@ -1974,16 +1976,24 @@ class GameplayController:
         """Release owned resources; safe for headless, failed and repeated cleanup."""
         self.running = False
         self._clear_plan_execution()
+        self._visual_sessions.discard(self)
         if pygame is not None:
-            if self._owns_display:
-                pygame.display.quit()
-            elif self._owns_display_surface and pygame.display.get_surface() is self.screen:
-                # Pygame releases its window through display.quit(). Restore
-                # the host's previously initialized, windowless subsystem.
-                pygame.display.quit()
-                pygame.display.init()
-            if self._owns_font:
-                pygame.font.quit()
+            successor = next((session for session in self._visual_sessions
+                              if self.screen is not None and session.screen is self.screen), None)
+            if successor is not None:
+                # The candidate and source hold the same process-wide display and fonts.
+                successor._owns_display |= self._owns_display
+                successor._owns_display_surface |= self._owns_display_surface
+                successor._owns_font |= self._owns_font
+            else:
+                if self._owns_display:
+                    pygame.display.quit()
+                elif self._owns_display_surface and pygame.display.get_surface() is self.screen:
+                    # Restore a host display subsystem that began without a window.
+                    pygame.display.quit()
+                    pygame.display.init()
+                if self._owns_font:
+                    pygame.font.quit()
         self._owns_display = self._owns_font = False
         self._owns_display_surface = False
         self.screen = self.clock = self.map_controller = None

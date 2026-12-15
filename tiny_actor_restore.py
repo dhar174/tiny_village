@@ -32,6 +32,7 @@ class RestoredActors:
     relationships: list
     economy: dict
     elapsed_seconds: float
+    request_counter: int
 
 
 _NUMBERS = (
@@ -146,6 +147,8 @@ def _capture_actor(actor, identifier, entities, graph, jobs, stack_ids):
     native = graph.get_character_state(actor)
     state = {key: native.get(key, getattr(actor, key)) for key in _NUMBERS + _TEXT_FIELDS}
     state.update({key: getattr(actor, key, False) for key in _FLAGS})
+    if 'safety' in native or hasattr(actor, 'safety'):
+        state['safety'] = native.get('safety', getattr(actor, 'safety', None))
     state.update(age=native['age'], physical_beauty=actor.physical_beauty,
                  traits=actor.personality_traits.to_dict(),
                  motives={key: motive.to_dict() for key, motive in actor.motives.to_dict().items()},
@@ -160,7 +163,7 @@ def _capture_actor(actor, identifier, entities, graph, jobs, stack_ids):
     state['destination'] = (None if destination is None else
                             {'point': list(destination)} if isinstance(destination, (tuple, list)) else
                             entities.capture(destination, f'{path}.state.destination'))
-    career = jobs.career_checkpoint(actor)
+    career = deepcopy(jobs.career_checkpoint(actor))
     if native['job'] is None:
         career['role'] = None
     career['education_credentials'] = list(career['education_credentials'])
@@ -176,6 +179,7 @@ def _capture_actor(actor, identifier, entities, graph, jobs, stack_ids):
     if site is None and entities.ids.get(id(actor.location), (None,))[0] == 'locations':
         site = actor.location
     location = entities.capture(site, f'{path}.location_id')
+    state['anchor_name'] = actor.name if actor.location is site else actor.location.name
     return {
         'id': identifier, 'name': actor.name, 'location_id': None if location is None else location['id'],
         'position': list(native['coordinates_location']), 'job': career['role'],
@@ -196,7 +200,7 @@ def capture_actors(document, controller):
         _fail('actors', 'controller has no coherent live world')
     result = deepcopy(document)
     graph = controller.graph_manager
-    entities = EntityReferences()
+    entities = EntityReferences(graph)
     world = result['world']
     restored_world = getattr(controller, '_restored_world', None)
     buildings = (restored_world.buildings.values() if restored_world is not None else
@@ -247,6 +251,7 @@ def capture_actors(document, controller):
         result['economy']['accounts'].append(account)
     result['plans'] = capture_plans(controller, actor_ids, entities)
     result['clock']['elapsed_seconds'] = controller._planning_time
+    result['clock']['plan_request_counter'] = controller._request_counter
     validate_snapshot(result)
     return result
 
@@ -258,6 +263,8 @@ def _restore_actor(row, world, entities, stacks, actions, clock, jobs, memory_mo
     fields = {key: _runtime_real(state.get(key), f'{path}.{key}') for key in _NUMBERS}
     fields.update({key: _string(state.get(key), f'{path}.{key}') for key in _TEXT_FIELDS})
     fields.update({key: _boolean(state.get(key), f'{path}.{key}') for key in _FLAGS})
+    if 'safety' in state:
+        fields['safety'] = _runtime_real(state['safety'], f'{path}.safety')
     for key in ('speed', 'move_speed'):
         if fields[key] < 0:
             _fail(f'{path}.{key}', 'expected nonnegative speed')
@@ -307,7 +314,8 @@ def _restore_actor(row, world, entities, stacks, actions, clock, jobs, memory_mo
         _fail(f'{path}.home', 'expected a canonical world location or building')
     site = world.locations.get(row['location_id'])
     point = _point(row['position'], f'actors[{identifier!r}].position')
-    anchor = Location(site.name if site is not None else row['name'], *point, 0, 0, actions,
+    anchor_name = _string(state.get('anchor_name', row['name']), f'{path}.anchor_name')
+    anchor = Location(anchor_name, *point, 0, 0, actions,
                       location_id=runtime_uuid('actor-anchors', identifier))
     destination = _required(state, 'destination', path)
     if isinstance(destination, dict) and set(destination) == {'point'}:
@@ -340,7 +348,7 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
     graph = world.graph
     actions = ActionSystem(graph_manager=graph)
     actions.setup_actions()
-    references = EntityReferences()
+    references = EntityReferences(graph)
     for kind, objects in (('locations', world.locations), ('buildings', world.buildings),
                           ('items', world.ground_items)):
         for identifier, entity in objects.items():
@@ -370,9 +378,7 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
                 item = _restore_stack(item_record, f'{path}.inventory[{item_id!r}]', actions)
                 if item.name in known_uuids:
                     _fail(f'{path}.inventory[{item_id!r}].name', 'item name shadows a runtime identity')
-                graph.add_object_node(item, registry_key=item.uuid)
-                if graph.objects.get(item.uuid) is not item:
-                    _fail(f'{path}.inventory[{item_id!r}]', 'owned stack registration failed')
+                # Inventory owns these stacks. Only ground stacks enter the world registry.
                 references.add('items', item_id, item)
                 stacks[item_id] = item
             actor = _restore_actor(row, world, references, stacks, actions, time_manager, jobs, memory_mode)
@@ -381,6 +387,8 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
                 _fail(path, 'actor registration failed')
             node = graph.G.nodes[actor]
             node.update(skills=actor.skills, site=actor.site, home=actor.home)
+            if hasattr(actor, 'safety'):
+                node['safety'] = actor.safety
             node.update({slot: getattr(actor, slot) for slot in _EQUIPMENT if hasattr(actor, slot)})
             actors[identifier] = actor
             references.add('actors', identifier, actor)
@@ -405,6 +413,15 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
     active = {identifier: actors[identifier] for identifier in document['active_actor_ids']}
     strategy = StrategyManager(graph_manager=graph, use_llm=False)
     plans = restore_plans(document['plans'], active, strategy, references)
+    latest_arrival = max(
+        (entry['arrival'] for record in plans.values()
+         for entry in (record['active'], *record['pending']) if entry is not None), default=0,
+    )
+    clock = document['clock']
+    request_counter = clock.get('plan_request_counter', latest_arrival)
+    _integer(request_counter, 'clock.plan_request_counter')
+    if request_counter < latest_arrival:
+        _fail('clock.plan_request_counter', 'counter precedes a saved execution')
     return RestoredActors(world, actors, tuple(active.values()), plans, time_manager, actions, strategy,
                           deepcopy(document['relationships']), deepcopy(document['economy']),
-                          _runtime_real(document['clock']['elapsed_seconds'], 'clock.elapsed_seconds'))
+                          _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds'), request_counter)

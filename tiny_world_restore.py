@@ -179,6 +179,11 @@ def _restore_stack(record, path, actions, *, location=None):
     if category not in _ITEM_TYPES or record['kind'].strip().casefold() == 'door':
         _fail(path, 'unsupported item kind')
     constructor, fields = _ITEM_TYPES[category]
+    if location is None:
+        if 'usability' not in state:
+            _fail(f'{path}.usability', 'required field for an owned stack')
+        if 'stack_type' in state and state['stack_type'] != 'generic':
+            _fail(f'{path}.stack_type', 'unsupported owned stack type')
     if location is None and state.get('stack_type') == 'generic':
         item_type = _text(state.get('item_type'), f'{path}.item_type')
         if ItemInventory._category(item_type) != category:
