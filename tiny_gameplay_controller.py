@@ -4124,10 +4124,10 @@ class GameplayController:
         quests = getattr(self, "quest_system", {}).get("active_quests", {}).get(character.uuid, [])
         if not any(isinstance(quest, dict) and quest.get("type") == "social" for quest in quests):
             return None
-        partner = next((actor for actor in self.characters.values() if actor is not character), None)
-        if partner is None:
+        offer = self.action_resolver.resolve_action("Talk", character)
+        if offer is None:
             return None
-        return self.action_resolver.resolve_action({"name": "Talk", "target": partner.uuid}, character)
+        return TalkAction(character, offer.target, graph_manager=self.graph_manager)
 
     def _advance_character_plan(self, character, dt):
         record = self._actor_execution_record(character)

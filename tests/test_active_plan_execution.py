@@ -851,9 +851,21 @@ def fail_after_edge_write(*args, **kwargs):
     assert edge['interaction_count'] == prior[-1]['interaction_count'] + 1
     raise ValueError('relationship verification failed after write')
 
-with patch.object(graph, 'update_character_character_edge', side_effect=fail_after_edge_write):
+run_action = controller._run_selected_action
+settled_edges = []
+def observe_settlement(action, actor, **kwargs):
+    success = run_action(action, actor, **kwargs)
+    if actor is a and isinstance(action, TalkAction):
+        settled_edges.append(deepcopy(edge))
+    return success
+
+with (
+    patch.object(graph, 'update_character_character_edge', side_effect=fail_after_edge_write),
+    patch.object(controller, '_run_selected_action', side_effect=observe_settlement),
+):
     assert not talk(b)['success']
-assert len(prior) == 1 and edge == prior[0]
+assert len(prior) == 1 and settled_edges == prior
+assert isclose(edge['strength'], prior[0]['strength'] - .1)
 assert (a.social_wellbeing, b.social_wellbeing, edge['interaction_log']) == before
 assert graph.G.nodes[a]['social_wellbeing'] == a.social_wellbeing
 assert graph.G.nodes[b]['social_wellbeing'] == b.social_wellbeing
@@ -986,7 +998,16 @@ with patch('tiny_gameplay_controller.random.random', return_value=0), patch(
     controller._update_quest_timers(0)
 quest, = controller.quest_system['active_quests'][character.uuid]
 assert quest['type'] == 'social' and quest['progress'] == 0
+partner = next(actor for actor in controller.characters.values() if actor is not character)
+key = graph._relationship_key(character, partner)
+relationship = dict(graph.G[character][partner][key])
+graph.G.remove_edge(character, partner, key)
 with patch('tiny_gameplay_controller.random.random', return_value=1):
+    controller.update_game_state(1)
+    assert quest['progress'] == 0
+    assert not [row for row in controller.action_resolver.execution_history
+                if row['character_id'] == character.uuid]
+    graph.G.add_edge(character, partner, key=key, **relationship)
     for _ in range(7):
         controller.update_game_state(1)
 rows = [row for row in controller.action_resolver.execution_history
