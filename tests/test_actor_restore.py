@@ -549,6 +549,15 @@ try:
     assert first.define_descriptors()['current_location'] == 'Outdoors'
     assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
     assert not any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
+
+    first.set_coordinates_location((61, 15))
+    assert world.G.nodes[first]['coordinates_location'] == (125, 15)
+    world.update_location(first, first.get_coordinates_location())
+    assert first.site is world.G.nodes[first]['site'] is candidate._restored_world.locations['market-square']
+    assert handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    recaptured = candidate.capture_actor_snapshot(document)
+    row = next(row for row in recaptured['actors'] if row['id'] == str(first.uuid))
+    assert row['location_id'] == 'market-square' and row['position'] == [61, 15]
 finally:
     candidate.close()
 ''')
