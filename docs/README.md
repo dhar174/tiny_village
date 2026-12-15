@@ -23,6 +23,8 @@ User-facing documentation for getting started and using the system.
 ### 📖 `/reference/` - Technical Reference
 Current technical documentation and API references for the system's components.
 
+- **[Legacy gameplay regressions](reference/legacy-gameplay-regressions.md)** - Audit evidence, API migration and repair ownership
+
 - **[runtime-units.md](reference/runtime-units.md)** - Canonical need/resource units, aliases and utility boundaries (#740)
 
 - **AGENTS.md** - Supplemental developer-agent architecture background (see root `/AGENTS.md` for the canonical guide)
