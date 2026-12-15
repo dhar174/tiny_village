@@ -1943,7 +1943,6 @@ class GameplayController:
         self.building_manager = restored.world.building_manager
         self.characters = {actor.uuid: actor for actor in restored.active_actors}
         self._restored_world = restored.world
-        self._restored_relationships = restored.relationships
         self._restored_economy = restored.economy
         if self.map_controller is not None:
             for actor in restored.active_actors:
