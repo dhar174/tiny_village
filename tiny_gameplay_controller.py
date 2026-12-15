@@ -5358,28 +5358,36 @@ class GameplayController:
                     logger.warning("Unknown decision type: %s", decision_type)
                 return None
 
+            from tiny_goap_system import Plan
+
+            # A Plan executes its own queue, bypassing this scheduler's cadence.
+            if isinstance(decision, Plan):
+                return False
             references = []
             if isinstance(decision, Mapping):
                 if 'actions' not in decision:
                     return False
                 actions = decision['actions']
-                references.extend(decision.get(key) for key in ('character', 'character_id')
+                references.extend(decision.get(key) for key in ('character', 'character_id', 'initiator')
                                   if decision.get(key) is not None)
             elif isinstance(decision, (list, tuple)):
                 actions = decision
+            elif hasattr(decision, 'actions'):
+                actions = decision.actions
+                references.extend(getattr(decision, key, None) for key in ('character', 'character_id', 'initiator')
+                                  if getattr(decision, key, None) is not None)
             elif callable(getattr(decision, 'execute', None)):
                 actions = (decision,)
             else:
-                actions = getattr(decision, 'actions', None)
-                references.extend(getattr(decision, key, None) for key in ('character', 'character_id')
-                                  if getattr(decision, key, None) is not None)
+                return False
 
             if not isinstance(actions, (list, tuple)) or not actions:
                 return False
             for action in actions:
-                if not callable(getattr(action, 'execute', None)):
+                if (isinstance(action, Plan) or hasattr(action, 'actions')
+                        or not callable(getattr(action, 'execute', None))):
                     return False
-                references.extend(getattr(action, key, None) for key in ('character_id', 'initiator')
+                references.extend(getattr(action, key, None) for key in ('character', 'character_id', 'initiator')
                                   if getattr(action, key, None) is not None)
 
             if not references or not self._validate_live_world(actors=True):

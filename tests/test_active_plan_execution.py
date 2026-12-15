@@ -80,6 +80,105 @@ run({'actions': [LegacyAction('Inferred mapping', 9, character.uuid)]}, [('Infer
 run(SimpleNamespace(actions=[native('Inferred object', 10, character)]), [('Inferred object', 10)])
 ''')
 
+    def test_legacy_executable_wrapper_stages_children_not_wrapper(self):
+        self.run_world('''
+from actions import CompositeAction
+set_value('tokens', 0)
+def step(name, amount):
+    return Action(name, [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':amount}],
+                  graph_manager=graph)
+class Wrapper:
+    def __init__(self):
+        self.character = character
+        self.actions = [step('Child one', 2), step('Child two', 3)]
+        self.calls = 0
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        raise AssertionError('The wrapper must not execute')
+
+wrapper = Wrapper()
+assert controller.apply_decision(wrapper) is True
+assert wrapper.calls == 0 and character.tokens == 0
+assert len(controller.get_plan_execution_state(character)['pending']) == 1
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 2
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 5
+assert wrapper.calls == 0
+assert [row['action_name'] for row in controller.action_resolver.execution_history] == ['Child one', 'Child two']
+bare = CompositeAction()
+bare.initiator = character
+bare.actions = [step('Composite child', 4)]
+assert controller.apply_decision(bare) is True
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 9
+assert controller.action_resolver.execution_history[-1]['action_name'] == 'Composite child'
+''')
+
+    def test_legacy_executable_character_binding_and_conflict(self):
+        self.run_world('''
+neighbor = next(actor for actor in controller.characters.values() if actor is not character)
+set_value('tokens', 0)
+apply_attribute_change(neighbor, graph, 'tokens', lambda _: 0)
+class BoundAction:
+    name = 'Bound action'
+    def __init__(self, actor):
+        self.character, self.calls = actor, 0
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        apply_attribute_change(self.character, graph_manager, 'tokens', lambda value: value + 1)
+        return True
+
+standalone = BoundAction(character)
+assert controller.apply_decision(standalone) is True
+assert standalone.calls == 0
+controller.update_game_state(1)
+assert standalone.calls == 1
+assert character.tokens == graph.G.nodes[character]['tokens'] == 1
+
+conflicting = BoundAction(neighbor)
+before_nodes = [(node, dict(data)) for node, data in graph.G.nodes(data=True)]
+before_edges = [(source, target, key, dict(data)) for source, target, key, data in graph.G.edges(keys=True, data=True)]
+before_actors = [(actor.energy, actor.tokens) for actor in (character, neighbor)]
+before_queues = [controller.get_plan_execution_state(actor) for actor in (character, neighbor)]
+before_history = list(controller.action_resolver.execution_history)
+assert controller.apply_decision({'character': character, 'actions': [conflicting]}) is False
+assert conflicting.calls == 0
+assert [(actor.energy, actor.tokens) for actor in (character, neighbor)] == before_actors
+assert [controller.get_plan_execution_state(actor) for actor in (character, neighbor)] == before_queues
+assert controller.action_resolver.execution_history == before_history
+assert [(node, dict(data)) for node, data in graph.G.nodes(data=True)] == before_nodes
+assert [(source, target, key, dict(data)) for source, target, key, data in graph.G.edges(keys=True, data=True)] == before_edges
+''', with_neighbor=True)
+
+    def test_legacy_admission_rejects_nested_composites_and_plans(self):
+        self.run_world('''
+from actions import CompositeAction
+from tiny_goap_system import Plan
+set_value('tokens', 0)
+def step(name):
+    return Action(name, [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':1}],
+                  initiator=character, graph_manager=graph)
+good = step('Flat step')
+composite = CompositeAction()
+composite.initiator = character
+composite.actions = [step('Nested composite one'), step('Nested composite two')]
+plan = Plan('Nested plan', graph_manager=graph)
+plan.character_id = character.uuid
+plan.add_action(step('Nested plan one'))
+plan.add_action(step('Nested plan two'))
+before_node = dict(graph.G.nodes[character])
+before_queue = controller.get_plan_execution_state(character)
+before_history = list(controller.action_resolver.execution_history)
+for decision in (plan, [good, plan], [good, composite],
+                 {'character': character, 'actions': [good, plan]},
+                 {'character': character, 'actions': [good, composite]}):
+    assert controller.apply_decision(decision) is False
+    assert controller.get_plan_execution_state(character) == before_queue
+    assert controller.action_resolver.execution_history == before_history
+    assert character.tokens == 0 and dict(graph.G.nodes[character]) == before_node
+''')
+
     def test_legacy_admission_rejects_invalid_or_mixed_actors_atomically(self):
         self.run_world('''
 from copy import copy
