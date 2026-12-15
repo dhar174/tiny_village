@@ -1007,13 +1007,15 @@ assert quest['progress'] == 90
 with TemporaryDirectory() as temp:
     path = str(Path(temp) / 'before.json')
     assert controller.save_game_state(path)
-    execute(TalkAction(character, neighbor, graph_manager=graph))
+    offered = controller.action_resolver.resolve_action('Talk', character)
+    assert isinstance(offered, TalkAction) and offered.target is neighbor
+    execute({'name': 'Talk', 'target': str(neighbor.uuid)})
     assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 20.3
     assert character.current_satisfaction == 25
     assert controller.load_game_state(path)
     assert controller.quest_system['active_quests'][character.uuid] == []
     assert controller.quest_system['completed_quests'][character.uuid] == [quest]
-    execute(TalkAction(character, neighbor, graph_manager=graph))
+    execute({'name': 'Talk', 'target': str(neighbor.uuid)})
     assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 20.3
     assert character.current_satisfaction == 25
 ''', with_neighbor=True)
@@ -1040,6 +1042,17 @@ execute_talk()
 assert active == [invalid] and invalid['progress'] == 90
 assert character.wealth_money == 20.125 and character.current_satisfaction == 15
 assert controller.quest_system['completed_quests'][character.uuid] == [valid]
+set_value('wealth_money', 1e16)
+imprecise = {**common, 'id': 'imprecise', 'name': 'Inexact award',
+             'reward': {'credits': 1.01, 'satisfaction': 5}}
+active.append(imprecise)
+execute_talk()
+assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 1e16
+assert character.current_satisfaction == 15
+assert imprecise in active and imprecise['progress'] == 90
+assert controller.quest_system['completed_quests'][character.uuid] == [valid]
+active.remove(imprecise)
+set_value('wealth_money', 20.125)
 bad_write = {**common, 'id': 'fault', 'name': 'Payout fault', 'reward': {'credits': 5}}
 active.append(bad_write)
 with patch.object(Action, 'execute_atomic_for_actor', side_effect=WorldIntegrityError('uncertain payout')):
@@ -1061,23 +1074,25 @@ set_value('wealth_money', 20.125)
 set_value('current_satisfaction', 10)
 old = {'name': 'Earlier collection', 'type': 'collection', 'progress': 100,
        'target': 100, 'assigned_time': _ticks_ms()}
-controller.quest_system['active_quests'][character.uuid] = [old]
+pending = {**old, 'name': 'Pending collection', 'progress': 90}
+controller.quest_system['active_quests'][character.uuid] = [old, pending]
 collection = {'name': 'Gather Resources', 'description': 'Gathering', 'type': 'collection'}
-supported = controller.quest_system['quest_templates'][0]
+supported = next(row for row in controller.quest_system['quest_templates'] if row['type'] == 'skill')
 controller.quest_system['quest_templates'] = [collection, supported]
 with TemporaryDirectory() as temp:
     path = str(Path(temp) / 'legacy.json')
     assert controller.save_game_state(path)
     assert controller.load_game_state(path)
     assert controller._execute_single_action(character, Action('Observe', [], [], graph_manager=graph))
-assert controller.quest_system['active_quests'][character.uuid] == []
+assert controller.quest_system['active_quests'][character.uuid] == [pending]
 assert controller.quest_system['completed_quests'][character.uuid] == [old]
 assert character.wealth_money == 20.125 and character.current_satisfaction == 10
 with patch('tiny_gameplay_controller.random.random', return_value=0), patch(
     'tiny_gameplay_controller.random.choice', side_effect=lambda rows: rows[0],
 ):
     controller._update_quest_timers(0)
-assigned, = controller.quest_system['active_quests'][character.uuid]
+retained, assigned = controller.quest_system['active_quests'][character.uuid]
+assert retained == pending and retained['progress'] == 90
 assert assigned['type'] == supported['type'] != 'collection'
 ''')
 
@@ -1142,6 +1157,28 @@ assert graph.G.nodes[character]['current_satisfaction'] == 84
 with patch.object(strategy, '_get_planning_actions', side_effect=AssertionError('satisfied goal')):
     assert strategy.plan_daily_activities(character) == []
 ''')
+
+    def test_memory_integrity_failure_halts_scheduled_daily_planning(self):
+        self.run_world("""
+from runtime_recovery import WorldIntegrityError
+
+set_value('energy', 80)
+set_value('current_satisfaction', 72)
+
+def broken_recall():
+    yield None
+    raise WorldIntegrityError('untrusted memory binding')
+
+with patch.object(character, 'recall_recent_memories', side_effect=broken_recall), patch.object(
+    strategy, '_remembered_daily_activity', wraps=strategy._remembered_daily_activity,
+) as preference:
+    controller.update_game_state(1)
+    preference.assert_called_once_with(character)
+fatal = controller.get_recovery_status()['fatal']
+assert fatal['phase'] == 'actor_update'
+assert 'untrusted memory binding' in fatal['reason']
+assert not controller.action_resolver.execution_history
+""")
 
     def test_preferred_non_goal_cannot_displace_goal_at_expansion_limit(self):
         self.run_world('''

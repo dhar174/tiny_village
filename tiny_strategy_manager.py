@@ -1467,6 +1467,8 @@ class StrategyManager:
             if result is None:
                 return PlanProposal(request, 'NO_PLAN', reason='No sequence within planner bounds')
             return PlanProposal(request, 'PLAN' if result else 'SATISFIED', tuple(result))
+        except WorldIntegrityError:
+            raise
         except Exception as error:
             logger.warning('Planning request %s failed: %s', request.request_id, error)
             return PlanProposal(request, 'ERROR', reason=f'{type(error).__name__}: {error}')

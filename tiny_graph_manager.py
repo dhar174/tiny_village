@@ -3513,7 +3513,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         return utility
 
     def get_possible_actions(self, character_name):
-        """Return interactions offered by adjacent entities, preserving the Action."""
+        """Return executable interactions offered by adjacent entities."""
+        from actions import TalkAction
+
         character = self.resolve_node(character_name, 'character')
         possible_actions = []
         for neighbor in self.G.neighbors(character):
@@ -3525,6 +3527,10 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 continue
             actions = interactions(character) if node_type == "location" else interactions()
             for action in actions:
+                if node_type == "character" and neighbor is not character and action.name == "Talk":
+                    effects = [dict(effect) for effect in action.effects if "attribute" in effect]
+                    action = TalkAction(character, neighbor, preconditions=action.preconditions,
+                                        effects=effects, cost=action.cost, graph_manager=self)
                 possible_actions.append({
                     "action": action, "name": action.name, "cost": action.cost,
                     "effects": action.effects, "preconditions": action.preconditions,

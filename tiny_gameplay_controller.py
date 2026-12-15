@@ -1156,6 +1156,11 @@ class ActionResolver:
             if isinstance(action_data, Action):
                 return action_data
 
+            name = action_data.get("name") if isinstance(action_data, dict) else action_data
+            if self.graph_manager is not None and isinstance(name, str) and name.strip().casefold() == "talk":
+                target = action_data.get("target") if isinstance(action_data, dict) else None
+                return self._resolve_talk(character, target)
+
             cache_key = self._generate_cache_key(action_data, character)
             if cache_key in self.action_cache:
                 logger.debug(f"Using cached action for {cache_key}")
@@ -1190,6 +1195,21 @@ class ActionResolver:
         except Exception as e:
             logger.error(f"Error resolving action {action_data}: {e}")
             return self.get_fallback_action(character)
+
+    def _resolve_talk(self, character, target):
+        """Bind a normal Talk choice to a distinct live villager on each request."""
+        try:
+            actor = resolve_registered_actor(self.graph_manager, character)
+            if target is not None:
+                neighbor = resolve_registered_actor(self.graph_manager, target)
+                if neighbor is actor:
+                    return None
+                return TalkAction(actor, neighbor, graph_manager=self.graph_manager)
+            offers = self.graph_manager.get_possible_actions(actor)
+            return next((offer["action"] for offer in offers if isinstance(offer["action"], TalkAction)), None)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            logger.warning("Could not bind Talk: %s", error)
+            return None
 
     def _generate_cache_key(self, action_data, character):
         """Generate a cache key for action data."""
@@ -3835,8 +3855,9 @@ class GameplayController:
 
             current_time = _ticks_ms()
             # Collection has no funded gather action in the live economy.
+            playable_types = ("social", "skill") if len(self.characters) > 1 else ("skill",)
             templates = [template for template in self.quest_system.get("quest_templates", [])
-                         if template.get("type") in ("social", "skill")]
+                         if template.get("type") in playable_types]
 
             # Generate new quests for characters with no active quests
             for char_id in self.characters.keys():
@@ -3850,10 +3871,10 @@ class GameplayController:
                         if current_time - q.get("assigned_time", 0) < 300000
                     ]
 
-                    # Assign new quest if character has none
-                    if (
-                        templates and len(active_quests) == 0 and random.random() < 0.1
-                    ):  # 10% chance per update
+                    # Preserve unfinished collection data until expiry and keep the
+                    # assignment slot open for a quest that can still be played.
+                    has_playable_quest = any(quest.get("type") in playable_types for quest in active_quests)
+                    if templates and not has_playable_quest and random.random() < 0.1:
                         template = random.choice(templates)
                         quest = {
                             "id": str(uuid4()),
@@ -4582,8 +4603,9 @@ class GameplayController:
                 raise ValueError("Invalid quest account balance")
             awarded = Decimal(str(balance)) + Decimal(amount).scaleb(-2)
             updated = float(awarded)
-            # Graph balances use native floats, including prior arithmetic residue.
-            if not balance < updated < math.inf:
+            # Allow sub-cent float residue while requiring the intended cent delta.
+            if (not balance < updated < math.inf
+                    or abs(Decimal(str(updated)) - awarded) >= Decimal("0.005")):
                 raise ValueError("Quest balance change is not representable")
             effects.append({"targets": ["initiator"], "attribute": "wealth_money",
                             "change_value": f"set:{updated}"})
