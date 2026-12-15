@@ -478,7 +478,8 @@ class SelectedCharacterPanel(UIPanel):
             status = controller.get_plan_execution_state(char)
             if status['phase'] != 'IDLE':
                 action = status['next_action']
-                return f"{status['phase']}: {action.name if action else status['reason'] or 'goal satisfied'}"
+                label = action_label(action) if action is not None else status['reason'] or 'goal satisfied'
+                return f"{status['phase']}: {label}"
             # Try to get current action from various sources
             if hasattr(char, 'current_action'):
                 return str(char.current_action)
@@ -4306,7 +4307,7 @@ class GameplayController:
                         self.plan_request_receipts.append({
                             'phase': 'CANCELLED_PREEMPTED', 'source': active['source'],
                             'actor_uuid': str(character.uuid), 'cursor': active['cursor'],
-                            'remaining_actions': tuple(action.name for action in active['actions'][active['cursor']:])})
+                            'remaining_actions': tuple(action_label(action) for action in active['actions'][active['cursor']:])})
                 active = record['active'] = candidate
         if (active is not None and active['phase'] == 'COMPLETE' and
                 (active['source'] != 'daily' or getattr(character, 'use_llm_decisions', False))):

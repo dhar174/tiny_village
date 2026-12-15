@@ -783,6 +783,8 @@ named = Action('First', [], [{'targets':['initiator'],'attribute':'energy','chan
 assert controller._stage_action_sequence(character, [named, NoNameAction()])
 controller.update_game_state(1)
 assert character.energy == graph.G.nodes[character]['energy'] == 22
+from tiny_gameplay_controller import SelectedCharacterPanel
+assert SelectedCharacterPanel('selected')._get_character_action(character, controller) == 'RUNNING: Legacy step'
 controller.update_game_state(1)
 assert character.energy == graph.G.nodes[character]['energy'] == 25
 rows = controller.action_resolver.execution_history
@@ -989,6 +991,44 @@ assert any(receipt['phase']=='CANCELLED_PREEMPTED' and receipt['cursor']==1 for 
 controller.update_game_state(1)
 assert character.tokens == 1
 assert 'Second' not in [item['action_name'] for item in controller.action_resolver.execution_history]
+''')
+
+    def test_preemption_labels_nameless_tail_and_executes_urgent_request(self):
+        self.run_world('''
+from tiny_strategy_manager import PlanRequest
+set_value('tokens', 0)
+class NamelessTail:
+    def __init__(self):
+        self.calls = 0
+    def __str__(self):
+        return 'Deferred legacy step'
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        apply_attribute_change(character, graph_manager, 'tokens', lambda value: value + 100)
+        raise AssertionError('A cancelled tail must never execute')
+
+first = Action('First', [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':1}],
+               initiator=character, graph_manager=graph)
+tail = NamelessTail()
+assert controller.apply_decision([first, tail]) is True
+assert character.tokens == 0 and tail.calls == 0
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 1
+status = controller.get_plan_execution_state(character)
+assert status['phase'] == 'RUNNING' and status['cursor'] == 1 and status['next_action'] is tail
+urgent = PlanRequest(character.uuid, full_goal('energy', 35), priority=(9, 0), source='urgent')
+assert controller.queue_plan_request(urgent)
+controller.update_game_state(1)
+assert character.energy == graph.G.nodes[character]['energy'] == 35
+status = controller.get_plan_execution_state(character)
+assert status['source'] == 'urgent' and status['phase'] == 'COMPLETE'
+receipts = [receipt for receipt in controller.plan_request_receipts if receipt['phase'] == 'CANCELLED_PREEMPTED']
+assert len(receipts) == 1
+assert receipts[0]['cursor'] == 1 and receipts[0]['remaining_actions'] == ('Deferred legacy step',)
+controller.update_game_state(1)
+assert tail.calls == 0 and character.tokens == graph.G.nodes[character]['tokens'] == 1
+assert [row['action_name'] for row in controller.action_resolver.execution_history[:2]] == ['First', 'Rest']
+assert not controller.get_recovery_status()['fatal']
 ''')
 
     def test_recovery_delay_survives_preemption(self):
