@@ -29,7 +29,8 @@ def stage_input(*villagers):
     for index, villager in enumerate(villagers):
         villager.site = villager.home = site
         point = (8 + 4 * index, 15)
-        villager.set_coordinates_location(point)
+        # Give the source actor a movement anchor without shifting its registered home region.
+        villager.location = Location(villager.location.name, *point, 0, 0, controller.action_system)
         graph.update_location(villager, point)
         villager.position = point
     if len(villagers) > 1:
@@ -259,7 +260,7 @@ finally:
 
     def test_owned_stock_can_be_dropped_after_a_partial_drop_and_restore(self):
         self.run_world(FIXTURE + '''
-from tiny_items import FoodItem, ItemInventory
+from tiny_items import FoodItem, ItemInventory, ItemObject
 
 template = stage_input(actor)
 stock = FoodItem('Plum', 'Ripe plum', 2, False, 1, 3, controller.action_system, calories=100)
@@ -300,6 +301,21 @@ for field in ('usability', 'stack_type'):
         assert field in str(error) and str(stock.uuid) in str(error), str(error)
     else:
         raise AssertionError(f'Invalid owned {field} accepted')
+
+generic = ItemObject('Scraps', 'An unsorted stack', 1, 1, 1, item_type='miscellaneous',
+                     action_system=controller.action_system)
+actor.inventory.add_item(generic)
+generic_document = persisted(template)
+restored = restore_actors(generic_document, time_manager=restored_clock()).actors[str(actor.uuid)]
+assert restored.inventory.check_has_item_by_attribute_value('item_type', 'miscellaneous', '==')
+generic_record = next(row for row in generic_document['world']['items'] if row['id'] == str(generic.uuid))
+del generic_record['state']['stack_type']
+try:
+    restore_actors(generic_document, time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert str(generic.uuid) in str(error) and '.stack_type' in str(error), str(error)
+else:
+    raise AssertionError('Generic stack with a missing discriminator was accepted')
 ''')
 
     def test_native_condition_targets_and_safety_survive_the_first_tick(self):
@@ -342,6 +358,16 @@ except SnapshotFormatError as error:
     assert str(actor.uuid) in str(error) and '.value' in str(error), str(error)
 else:
     raise AssertionError('Invalid numeric condition operand was accepted')
+
+missing = deepcopy(document)
+missing['plans'] = []
+del missing['actors'][0]['state']['safety']
+try:
+    restore_actors(missing, time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert str(actor.uuid) in str(error) and '.target.safety' in str(error), str(error)
+else:
+    raise AssertionError('Full goal with a missing safety input was accepted')
 ''')
 
     def test_discarded_requests_do_not_reset_the_arrival_counter(self):
@@ -474,9 +500,12 @@ finally:
 
     def test_shared_site_targets_and_crossing_use_canonical_location(self):
         self.run_world(FIXTURE + '''
+from tiny_storytelling_engine import CharacterActionTrigger
+
 other = second_actor()
 template = stage_input(actor, other)
 template['world']['locations'][0]['state']['name'] = 'Home'
+actor.location.name = 'Home'
 template['world']['locations'].append({
     'id': 'market-square', 'kind': 'outdoor',
     'state': {'name': 'Market', 'position': [60, 0], 'size': [60, 60]},
@@ -495,7 +524,12 @@ try:
     assert same_site.execute(first, world)
     assert second.social_wellbeing == initial + 1
     assert any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
+    handler = candidate.event_handler
+    trigger = CharacterActionTrigger({'Greet nearby'}, location_conditions={'location_name': 'Market'})
+    handler.add_character_action_monitor('market-greeting', trigger)
+    assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
     candidate.map_controller.update_character_position(first.uuid, 100)
+    assert handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
     assert first.site is candidate._restored_world.locations['market-square']
     assert world.G.nodes[first]['site'] is first.site and first.define_descriptors()['current_location'] == 'Market'
     assert first.home is second.site is candidate._restored_world.locations['location-home']
@@ -505,6 +539,13 @@ try:
     recaptured = candidate.capture_actor_snapshot(document)
     row = next(row for row in recaptured['actors'] if row['id'] == str(first.uuid))
     assert row['location_id'] == 'market-square' and row['position'] == [61, 15]
+
+    first.path = [(125, 15)]
+    candidate.map_controller.update_character_position(first.uuid, 100)
+    assert first.site is None and world.G.nodes[first]['site'] is None
+    assert first.define_descriptors()['current_location'] == 'Outdoors'
+    assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    assert not any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
 finally:
     candidate.close()
 ''')

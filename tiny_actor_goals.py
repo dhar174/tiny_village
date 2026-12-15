@@ -162,7 +162,7 @@ def _capture_condition(condition, entities, path):
     }
 
 
-def _restore_condition(record, entities, path):
+def _restore_condition(record, entities, path, *, actor, goal_target):
     record = _object(record, path)
     attribute_path = f'{path}.attribute'
     typed = _object(record.get('attribute'), attribute_path)
@@ -181,6 +181,18 @@ def _restore_condition(record, entities, path):
     if type(record['target']) is dict and record['target']['kind'] == 'buildings':
         _fail(f'{path}.target', 'building conditions are outside the graph condition contract')
     value = _condition_value(attribute, record['value'], op, f'{path}.value')
+    if attribute == 'safety':
+        subject = target
+        if subject is None or type(subject) is str and subject == 'initiator':
+            subject = actor
+        elif type(subject) is str and subject == 'target':
+            subject = goal_target
+        try:
+            subject, node = _resolve_action_entity(entities.graph, subject)
+        except (KeyError, ValueError) as error:
+            _fail(f'{path}.target', str(error))
+        live = entities.graph.G.nodes[node]
+        _runtime_real(live.get('safety', getattr(subject, 'safety', None)), f'{path}.target.safety')
     return Condition(_text(record.get('name'), f'{path}.name'), attribute, target,
                      value, op, _runtime_real(record.get('weight'), f'{path}.weight'))
 
@@ -257,6 +269,7 @@ def restore_goal(record, actor, entities, path):
             bound[slot] = None
         elif identifier != slot:
             _fail(f'{path}.callbacks.{slot}', 'unknown callback')
+    target = entities.restore(record['target'], f'{path}.target')
     conditions = {}
     for index, bucket in enumerate(_array(record.get('conditions'), f'{path}.conditions')):
         where = f'{path}.conditions[{index}]'
@@ -265,7 +278,7 @@ def restore_goal(record, actor, entities, path):
         if status in conditions:
             _fail(where, 'duplicate condition bucket')
         conditions[status] = [
-            _restore_condition(condition, entities, f'{where}[{position}]')
+            _restore_condition(condition, entities, f'{where}[{position}]', actor=actor, goal_target=target)
             for position, condition in enumerate(_array(bucket.get('conditions'), where))
         ]
     criteria = unpack_data(_array(record.get('criteria'), f'{path}.criteria'), path)
@@ -273,7 +286,7 @@ def restore_goal(record, actor, entities, path):
         _object(criterion, f'{path}.criteria')
     try:
         goal = Goal(description=description, character=actor, name=name, score=score,
-                    target=entities.restore(record['target'], f'{path}.target'),
+                    target=target,
                     completion_conditions=conditions, criteria=criteria, graph_manager=actor.graph_manager,
                     goal_type=_text(record.get('goal_type'), f'{path}.goal_type'), target_effects=effects,
                     **bound)

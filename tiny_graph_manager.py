@@ -870,6 +870,9 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 if site is not actor.site:
                     self.update_node_attribute(actor, "site", site)
                     actor.site = site
+                    if site is None:
+                        # A known departure leaves the old site's name behind.
+                        anchor.name = "Outdoors"
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)

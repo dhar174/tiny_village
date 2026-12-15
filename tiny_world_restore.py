@@ -182,8 +182,8 @@ def _restore_stack(record, path, actions, *, location=None):
     if location is None:
         if 'usability' not in state:
             _fail(f'{path}.usability', 'required field for an owned stack')
-        if 'stack_type' in state and state['stack_type'] != 'generic':
-            _fail(f'{path}.stack_type', 'unsupported owned stack type')
+        if ('stack_type' in state or 'item_type' in state) and state.get('stack_type') != 'generic':
+            _fail(f'{path}.stack_type', 'expected the generic discriminator for this owned stack')
     if location is None and state.get('stack_type') == 'generic':
         item_type = _text(state.get('item_type'), f'{path}.item_type')
         if ItemInventory._category(item_type) != category:
