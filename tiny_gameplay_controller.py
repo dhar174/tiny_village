@@ -13,6 +13,7 @@ import time
 import tempfile
 import traceback
 from collections import deque
+from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -4043,13 +4044,16 @@ class GameplayController:
             record.pop('autonomous_failure', None)
         return accepted
 
-    def _stage_action_sequence(self, character, actions):
+    def _stage_action_sequence(self, character, actions, *, executable_only=False):
         if not self._validate_live_world(actors=True):
             return False
         record = self._actor_execution_record(character)
         resolved = []
         for action in actions:
-            if not isinstance(action, Action):
+            if executable_only:
+                if not callable(getattr(action, 'execute', None)):
+                    raise ValueError('Cannot stage a non-executable action')
+            elif not isinstance(action, Action):
                 action = self.action_resolver.resolve_action(action, record['actor'])
             if action is None:
                 raise ValueError('Cannot stage an unresolved action')
@@ -5197,33 +5201,57 @@ class GameplayController:
         logger.warning("_process_events_and_update_strategy is deprecated. Event processing is now integrated into update_game_state.")
         # No operation - functionality moved to _process_events_and_drive_strategy
 
-    def apply_decision(self, decision, game_state):
-        """Apply a strategic decision to the game state."""
+    def apply_decision(self, decision, game_state=None):
+        """Admit a typed decision or one legacy executable sequence for later ticks."""
         try:
-            if not decision:
-                return
+            if isinstance(decision, Mapping) and 'type' in decision:
+                decision_type = decision.get('type')
+                if decision_type == 'character_action':
+                    action = decision.get('action')
+                    if action:
+                        return self._stage_action_sequence(decision.get('character_id'), (action,))
+                elif decision_type == 'event_response':
+                    logger.info("Responding to event %s: %s", decision.get('event_id'),
+                                decision.get('response'))
+                else:
+                    logger.warning("Unknown decision type: %s", decision_type)
+                return None
 
-            # Apply the decision based on its type
-            decision_type = decision.get("type", "unknown")
-            
-            if decision_type == "character_action":
-                character_id = decision.get("character_id")
-                action = decision.get("action")
-                
-                if action:
-                    return self._stage_action_sequence(character_id, (action,))
-                        
-            elif decision_type == "event_response":
-                # Handle event-based decisions
-                event_id = decision.get("event_id")
-                response = decision.get("response")
-                logger.info(f"Responding to event {event_id}: {response}")
-                
+            references = []
+            if isinstance(decision, Mapping):
+                if 'actions' not in decision:
+                    return False
+                actions = decision['actions']
+                references.extend(decision.get(key) for key in ('character', 'character_id')
+                                  if decision.get(key) is not None)
+            elif isinstance(decision, (list, tuple)):
+                actions = decision
+            elif callable(getattr(decision, 'execute', None)):
+                actions = (decision,)
             else:
-                logger.warning(f"Unknown decision type: {decision_type}")
-                
-        except Exception as e:
-            logger.error(f"Error applying decision: {e}")
+                actions = getattr(decision, 'actions', None)
+                references.extend(getattr(decision, key, None) for key in ('character', 'character_id')
+                                  if getattr(decision, key, None) is not None)
+
+            if not isinstance(actions, (list, tuple)) or not actions:
+                return False
+            for action in actions:
+                if not callable(getattr(action, 'execute', None)):
+                    return False
+                references.extend(getattr(action, key, None) for key in ('character_id', 'initiator')
+                                  if getattr(action, key, None) is not None)
+
+            if not references or not self._validate_live_world(actors=True):
+                return False
+            actors = [resolve_registered_actor(self.graph_manager, reference) for reference in references]
+            actor = actors[0]
+            if (any(other is not actor for other in actors)
+                    or not any(registered is actor for registered in self.characters.values())):
+                return False
+            return self._stage_action_sequence(actor, actions, executable_only=True)
+        except Exception as error:
+            logger.warning("Decision rejected: %s", error)
+            return False
 
     def render(self):
         """Render the game with modular UI system and error handling."""

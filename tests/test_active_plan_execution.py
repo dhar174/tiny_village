@@ -5,13 +5,19 @@ from tests.test_goap_graph_contracts import WORLD_SETUP
 
 
 class TestActivePlanExecution(FreshPythonTestCase):
-    def run_world(self, source, *, with_neighbor=False):
+    def run_world(self, source, *, with_neighbor=False, with_second_neighbor=False):
         setup = WORLD_SETUP
         if with_neighbor:
             setup = setup.replace("'count': 1", "'count': 2").replace(
                 "'job': 'unemployed', 'energy': 20}]}",
                 "'job': 'unemployed', 'energy': 20}, "
                 "{'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+            )
+        if with_second_neighbor:
+            setup = setup.replace("'count': 2", "'count': 3").replace(
+                "'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+                "'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}, "
+                "{'name': 'Third', 'age': 32, 'job': 'unemployed', 'energy': 20}]}",
             )
         return self.run_python(setup + '\ntry:\n' + textwrap.indent('''
 character = next(iter(controller.characters.values()))
@@ -27,6 +33,150 @@ def full_goal(attribute, value):
         None, None, None, None, None, None, [], graph, 'Basic Needs',
         {attribute: value})
 ''' + textwrap.dedent(source), '    ') + '\nfinally:\n    controller.close()\n')
+
+    def test_legacy_decisions_stage_executables_in_order_on_real_ticks(self):
+        self.run_world('''
+from collections import UserDict
+from types import SimpleNamespace
+
+set_value('tokens', 0)
+class LegacyAction:
+    def __init__(self, name, delta, actor=None):
+        self.name, self.delta, self.character_id = name, delta, actor
+        # The legacy resolver treats this list as a malformed mapping. Admission
+        # must retain the executable rather than substituting a fallback.
+        self.preconditions = ['owned by the action']
+    def execute(self, character=None, graph_manager=None):
+        apply_attribute_change(character, graph_manager, 'tokens', lambda value: value + self.delta)
+        return True
+
+def native(name, delta, actor=None):
+    return Action(name, [], [{'targets': ['initiator'], 'attribute': 'tokens',
+                              'change_value': delta}], initiator=actor, graph_manager=graph)
+def actor_rows():
+    return [r for r in controller.action_resolver.execution_history if r['character_id'] == character.uuid]
+def run(decision, steps, *, explicit_state=False):
+    previous_rows = len(actor_rows())
+    initial = character.tokens
+    accepted = controller.apply_decision(decision, None) if explicit_state else controller.apply_decision(decision)
+    assert accepted is True
+    assert character.tokens == initial and len(actor_rows()) == previous_rows
+    assert len(controller.get_plan_execution_state(character)['pending']) == 1
+    for index, (name, delta) in enumerate(steps):
+        controller.update_game_state(1)
+        assert character.tokens == graph.G.nodes[character]['tokens'] == initial + sum(x[1] for x in steps[:index+1])
+        assert [r['action_name'] for r in actor_rows()[previous_rows:]] == [x[0] for x in steps[:index+1]]
+        assert actor_rows()[-1]['success']
+
+run(native('Native single', 1, character), [('Native single', 1)])
+run(LegacyAction('Legacy single', 2, str(character.uuid)), [('Legacy single', 2)])
+run([native('List first', 3, character.name), LegacyAction('List second', 4)],
+    [('List first', 3), ('List second', 4)])
+run(UserDict(actions=[native('Mapping first', 5), LegacyAction('Mapping second', 6)],
+             character=str(character.uuid)), [('Mapping first', 5), ('Mapping second', 6)], explicit_state=True)
+run(SimpleNamespace(actions=(LegacyAction('Object first', 7), native('Object second', 8)),
+                    character=character), [('Object first', 7), ('Object second', 8)])
+run({'actions': [LegacyAction('Inferred mapping', 9, character.uuid)]}, [('Inferred mapping', 9)])
+run(SimpleNamespace(actions=[native('Inferred object', 10, character)]), [('Inferred object', 10)])
+''')
+
+    def test_legacy_admission_rejects_invalid_or_mixed_actors_atomically(self):
+        self.run_world('''
+from copy import copy
+from types import SimpleNamespace
+neighbor = next(actor for actor in controller.characters.values() if actor is not character)
+stale = copy(character)
+def action(actor):
+    return Action('Attempt', [], [{'targets':['initiator'], 'attribute':'energy', 'change_value':1}],
+                  initiator=actor, graph_manager=graph)
+good, other, obsolete = action(character), action(neighbor), action(stale)
+conflicting = action(character)
+conflicting.character_id = neighbor.uuid
+for decision in (
+    None, [], {}, {'actions': []}, {'actions': good, 'character': character},
+    {'actions': [good, None]}, {'actions': [good, {'name':'Rest'}]},
+    {'actions': [good, 'Rest']}, {'actions': [action(None)]},
+    [good, other], [conflicting], {'character': neighbor, 'actions': [good]},
+    {'actions': [good, action('missing villager')]},
+    {'character': character, 'actions': [good, obsolete]},
+    SimpleNamespace(character=character, actions=[good, SimpleNamespace(execute=1)]),
+):
+    assert controller.apply_decision(decision) is False, repr(decision)
+    assert controller.get_plan_execution_state(character)['pending'] == ()
+    assert controller.get_plan_execution_state(neighbor)['pending'] == ()
+    assert not controller.action_resolver.execution_history
+assert controller.apply_decision({'type':'event_response', 'event_id':'festival', 'response':'join'}) is None
+assert controller.get_plan_execution_state(character)['pending'] == ()
+''', with_neighbor=True)
+
+    def test_social_scoring_uses_mean_outgoing_strength_and_real_motive_units(self):
+        self.run_world('''
+from tiny_utility_functions import calculate_importance
+others = [actor for actor in controller.characters.values() if actor is not character]
+neighbor, third = others
+for actor in others:
+    for source, target in ((character, actor), (actor, character)):
+        if graph.G.has_edge(source, target):
+            for key in list(graph.G[source][target]):
+                graph.G.remove_edge(source, target, key)
+for key, value in (('health_status', 80), ('hunger_level', 30), ('social_wellbeing', 40)):
+    set_value(key, value)
+character.motives.social_wellbeing_motive.score = 8
+planner = strategy.goap_planner
+social = full_goal('energy', 100)
+social.goal_type = 'Social'
+basic = full_goal('energy', 100)
+basic.goal_type = 'basic'
+def score(goal):
+    return planner.evaluate_goal_importance(character, goal, graph)
+base, basic_base = score(social), score(basic)
+# Reverse and unrelated edges must not influence this actor's social score.
+graph.G.add_edge(neighbor, character, key='character_character', type='character_character', strength=1.)
+graph.G.add_edge(character, neighbor, key='unrelated', type='unrelated', strength=1.)
+assert math.isclose(score(social), base) and math.isclose(score(basic), basic_base)
+graph.G.add_edge(character, neighbor, key='character_character', type='character_character',
+                 strength=25, strength_scale=100)
+one = score(social)
+expected = calculate_importance(health=.8, hunger=.3, social_needs=.4,
+    current_activity=character.current_activity, social_factor=.25,
+    event_participation_factor=0, goal_importance=.5*.4 + .3*.25 + .2*.8)
+assert math.isclose(one, expected, abs_tol=1e-9)
+assert math.isclose(one - base, 1.4*.25, abs_tol=1e-9)
+assert math.isclose(score(basic), basic_base)
+graph.G.add_edge(character, third, key='character_character', type='character_character',
+                 strength=.75, strength_scale=1)
+assert math.isclose(score(social) - base, 1.4*.5, abs_tol=1e-9)
+assert math.isclose(score(basic), basic_base)
+assert 'total_relationships' in graph.analyze_character_relationships(character)
+assert neighbor in graph.retrieve_characters_relationships(character)
+''', with_neighbor=True, with_second_neighbor=True)
+
+    def test_registered_native_event_does_not_break_goal_refresh_on_tick(self):
+        self.run_world('''
+from datetime import datetime
+from tiny_event_handler import Event
+planner = strategy.goap_planner
+goal = full_goal('energy', 100)
+goal.goal_type = 'Social'
+goal.evaluate_utility_function = planner.evaluate_goal_importance
+character.goals = [(0, goal)]
+before = goal.evaluate_utility()
+event = Event('Registered festival', datetime.now(), 'festival', 5, 0,
+              action_system=controller.action_system)
+graph.add_event_node(event)
+assert event in graph.events.values() and event.is_active is False
+assert math.isclose(goal.evaluate_utility(), before)
+updates = []
+update_goals = controller._update_character_goals
+def record_update(actor):
+    result = update_goals(actor)
+    updates.append((actor, result))
+    return result
+with patch.object(controller, '_update_character_goals', side_effect=record_update):
+    controller.update_game_state(.5)
+assert any(actor is character and result is True for actor, result in updates)
+assert not controller.get_recovery_status()['fatal']
+''', with_neighbor=True)
 
     def test_subsecond_update_does_not_execute(self):
         self.run_world('''
