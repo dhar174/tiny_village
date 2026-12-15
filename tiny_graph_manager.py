@@ -3518,7 +3518,11 @@ class GraphManager(metaclass=_GraphManagerSingleton):
 
         character = self.resolve_node(character_name, 'character')
         possible_actions = []
-        for neighbor in self.G.neighbors(character):
+        outgoing = set(self.G.successors(character))
+        incoming_partners = (actor for actor in self.G.predecessors(character)
+                             if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
+                             and self._relationship_key(actor, character) is not None)
+        for neighbor in (*self.G.successors(character), *incoming_partners):
             node_type = self.G.nodes[neighbor].get("type")
             if node_type not in {"character", "location", "object", "item", "event"}:
                 continue
@@ -3527,6 +3531,8 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 continue
             actions = interactions(character) if node_type == "location" else interactions()
             for action in actions:
+                if neighbor not in outgoing and action.name != "Talk":
+                    continue  # An incoming relationship offers conversation in either direction.
                 if node_type == "character" and neighbor is not character and action.name == "Talk":
                     effects = [dict(effect) for effect in action.effects if "attribute" in effect]
                     action = TalkAction(character, neighbor, preconditions=action.preconditions,

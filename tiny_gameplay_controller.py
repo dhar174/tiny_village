@@ -4118,6 +4118,17 @@ class GameplayController:
         elif can_search:
             self._install_proposal(execution)
 
+    def _social_quest_action(self, character):
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return None
+        quests = getattr(self, "quest_system", {}).get("active_quests", {}).get(character.uuid, [])
+        if not any(isinstance(quest, dict) and quest.get("type") == "social" for quest in quests):
+            return None
+        partner = next((actor for actor in self.characters.values() if actor is not character), None)
+        if partner is None:
+            return None
+        return self.action_resolver.resolve_action({"name": "Talk", "target": partner.uuid}, character)
+
     def _advance_character_plan(self, character, dt):
         record = self._actor_execution_record(character)
         record['accumulator'] += dt
@@ -4171,6 +4182,14 @@ class GameplayController:
             if request is not None:
                 if self._goal_is_satisfied(active, character):
                     active['phase'] = 'COMPLETE'
+                    if active['source'] == 'daily' and not pending:
+                        # A conversation commits two actors and an edge through its
+                        # own settlement after the actor-local daily goal is met.
+                        talk = self._social_quest_action(character)
+                        if talk is not None:
+                            return self._run_selected_action(
+                                talk, character, context=ActionAttemptContext('quest:social'),
+                            )
                     return True
                 if active['phase'] == 'ERROR':
                     return True

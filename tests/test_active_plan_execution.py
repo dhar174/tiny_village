@@ -973,6 +973,34 @@ assert isclose(character.wealth_money, balance)
 assert controller.quest_system['completed_quests'][character.uuid] == [quest]
 ''')
 
+    def test_default_scheduler_completes_an_assigned_social_quest(self):
+        self.run_world("""
+set_value('energy', 80)
+set_value('current_satisfaction', 80)
+set_value('wealth_money', 10)
+assert not character.use_llm_decisions
+with patch('tiny_gameplay_controller.random.random', return_value=0), patch(
+    'tiny_gameplay_controller.random.choice',
+    side_effect=lambda rows: next(row for row in rows if row['type'] == 'social'),
+):
+    controller._update_quest_timers(0)
+quest, = controller.quest_system['active_quests'][character.uuid]
+assert quest['type'] == 'social' and quest['progress'] == 0
+with patch('tiny_gameplay_controller.random.random', return_value=1):
+    for _ in range(7):
+        controller.update_game_state(1)
+rows = [row for row in controller.action_resolver.execution_history
+        if row['character_id'] == character.uuid]
+assert [(row['action_name'], row['source'], row['success']) for row in rows] == [
+    ('Talk', 'quest:social', True),
+] * 7
+assert controller.quest_system['active_quests'][character.uuid] == []
+assert controller.quest_system['completed_quests'][character.uuid] == [quest]
+assert quest['progress'] == quest['target'] == 100
+assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 30
+assert character.current_satisfaction == graph.G.nodes[character]['current_satisfaction'] == 95
+""", with_neighbor=True)
+
     def test_partial_checkpoint_cannot_replay_quest_reward(self):
         self.run_world('''
 from pathlib import Path
@@ -1007,8 +1035,9 @@ assert quest['progress'] == 90
 with TemporaryDirectory() as temp:
     path = str(Path(temp) / 'before.json')
     assert controller.save_game_state(path)
-    offered = controller.action_resolver.resolve_action('Talk', character)
-    assert isinstance(offered, TalkAction) and offered.target is neighbor
+    for actor, partner in ((character, neighbor), (neighbor, character)):
+        offered = controller.action_resolver.resolve_action('Talk', actor)
+        assert isinstance(offered, TalkAction) and offered.target is partner
     execute({'name': 'Talk', 'target': str(neighbor.uuid)})
     assert character.wealth_money == graph.G.nodes[character]['wealth_money'] == 20.3
     assert character.current_satisfaction == 25
