@@ -678,24 +678,24 @@ class JobManager:
                 'job_experience_hours': state.get('job_experience_hours', {}),
                 'job_performance': state['job_performance']}
 
-    def prepare_career_restore(self, character, record):
-        """Validate a checkpoint and prepare an atomic replacement for this actor."""
-        from actions import Action, ActionSkill, JobSkill, Skill
+    def career_state_from_record(self, record):
+        """Validate a v1 career record and build independent runtime values."""
+        from actions import ActionSkill, JobSkill, Skill
         from tiny_characters import CharacterSkills
 
         if not isinstance(record, dict) or type(record.get('version')) is not int or record['version'] != 1:
             raise ValueError('Unsupported career checkpoint')
-        role = self.get_job_role_details(record['role'])
+        role = None if record['role'] is None else self.get_job_role_details(record['role'])
         if type(record['available']) is not bool:
             raise ValueError('Invalid career availability flag')
-        job = role if role.job_name == 'Unemployed' else self._job_instance(role)
+        job = role if role is None or role.job_name == 'Unemployed' else self._job_instance(role)
         if isinstance(job, Job):
             job.available = record['available']
         performance = record['job_performance']
         if type(performance) not in (int, float) or not 0 <= performance <= 100:
             raise ValueError('Invalid checkpoint job performance')
         changes = {
-            'job': job, 'job_performance': f'set:{performance}',
+            'job': job, 'job_performance': performance,
             'education_credentials': normalize_education_credentials(record['education_credentials']),
             'job_experience_hours': normalize_job_experience_hours(record['job_experience_hours']),
         }
@@ -717,6 +717,16 @@ class JobManager:
             else:
                 skills.append(Skill(name, level))
         changes['skills'] = CharacterSkills(skills)
+        return changes
+
+    def prepare_career_restore(self, character, record):
+        """Validate a checkpoint and prepare an atomic replacement for this actor."""
+        from actions import Action
+
+        if isinstance(record, dict) and 'role' in record and record['role'] is None:
+            raise ValueError('Invalid job role: None')
+        changes = self.career_state_from_record(record)
+        changes['job_performance'] = f"set:{changes['job_performance']}"
         return Action('Restore Career', [], [
             {'targets': ['initiator'], 'attribute': field, 'change_value': value}
             for field, value in changes.items()

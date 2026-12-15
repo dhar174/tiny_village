@@ -858,8 +858,25 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         point = tuple(location)
         if len(point) != 2 or any(type(axis) not in (int, float) or not math.isfinite(axis) for axis in point):
             raise ValueError("Actor coordinates must be a finite point")
+        previous_point = self.G.nodes[actor].get("coordinates_location")
         self.update_node_attribute(actor, "coordinates_location", point)
         actor.coordinates_location = point
+        anchor = getattr(actor, '_movement_anchor', None)
+        if anchor is None or anchor is not actor.location:
+            return
+        anchor.set_coordinates(*point)
+        if point == previous_point:
+            return
+        containing = (location for location in self.locations.values() if location.contains_point(*point))
+        # Prefer the specific site inside a larger region. Keep the current site on equal area.
+        site = min(containing,
+                   key=lambda location: (location.get_area(), location is not actor.site, str(location.uuid)),
+                   default=None)
+        if site is not actor.site:
+            self.update_node_attribute(actor, "site", site)
+            actor.site = site
+            if site is None:
+                anchor.name = "Outdoors"
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)

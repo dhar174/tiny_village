@@ -1,0 +1,628 @@
+"""Round-trip real villagers and their in-progress execution on an isolated world."""
+from tests.test_runtime_recovery import RecoveryWorld
+
+
+FIXTURE = '''
+from copy import deepcopy
+from tiny_actor_restore import restore_actors
+from tiny_snapshot import SnapshotFormatError, decode_snapshot, encode_snapshot
+from tests.test_world_restore import saved_village
+from tiny_locations import Location
+from tiny_time_manager import GameCalendar, GameTimeManager
+from tiny_world_restore import runtime_uuid
+
+config = {'headless': controller.headless, 'checkpoint': {'auto_enabled': False}}
+
+def stage_input(*villagers):
+    document = saved_village()
+    site = Location('Orchard', 0, 0, 60, 60, controller.action_system,
+                    location_id=runtime_uuid('locations', 'location-home'))
+    graph.add_location_node(site)
+    document['actors'] = []
+    document['plans'] = []
+    document['economy']['accounts'] = []
+    document['events']['pending'] = []
+    document['memory'] = []
+    document['relationships'] = []
+    first = str(villagers[0].uuid)
+    document['world']['buildings'][0]['state']['owner_id'] = first
+    for index, villager in enumerate(villagers):
+        villager.site = villager.home = site
+        point = (8 + 4 * index, 15)
+        # Give the source actor a movement anchor without shifting its registered home region.
+        villager.location = Location(villager.location.name, *point, 0, 0, controller.action_system)
+        graph.update_location(villager, point)
+        villager.position = point
+    if len(villagers) > 1:
+        document['relationships'] = [{'id': 'old-friends', 'kind': 'social',
+                                     'source_id': first, 'target_id': str(villagers[1].uuid),
+                                     'state': {'trust': .25, 'interactions': ['planting']}}]
+    return document
+
+def persisted(template):
+    return decode_snapshot(encode_snapshot(controller.capture_actor_snapshot(template)))
+
+def restored_clock():
+    return GameTimeManager(GameCalendar(start_year=2027))
+'''
+
+
+class TestRestoreActors(RecoveryWorld):
+    def test_profile_goals_and_stock_keep_villagers_distinct(self):
+        self.run_world(FIXTURE + '''
+from actions import JobSkill
+from tiny_characters import CharacterSkills, PersonalityTraits, motive_to_goals
+from tiny_items import FoodItem, ItemInventory, ItemObject, Stock, ToolItem
+from tiny_jobs import JobManager
+
+other = second_actor()
+passive = Character('Passive villager', 28, graph_manager=graph, memory_mode='basic',
+                    personality_traits=PersonalityTraits(), gametime_manager=controller.gametime_manager)
+template = stage_input(actor, other, passive)
+controller.characters = {other.uuid: other, actor.uuid: actor}
+jobs = JobManager()
+for villager in (actor, other):
+    for key, value in (('hunger_level', 35), ('energy', 30), ('health_status', 88),
+                       ('mental_health', 77), ('social_wellbeing', 66), ('wealth_money', 40)):
+        assert apply_attribute_change(villager, graph, key, lambda _, value=value: value)
+actor.motives.get_hunger_motive().set_score(9)
+actor.motives.get_wealth_motive().set_score(2)
+other.motives.get_hunger_motive().set_score(1)
+actor.motives.get_family_motive().set_score(3.75)
+actor.motives.get_social_wellbeing_motive().set_score(4.25)
+other.motives.get_wealth_motive().set_score(8)
+other.motives.get_family_motive().set_score(1.75)
+other.motives.get_social_wellbeing_motive().set_score(1.25)
+actor.personality_traits.set_openness(4.123)
+actor.romanceable, actor.base_libido, actor.monogamy = False, 17, 82.5
+other.romanceable, other.base_libido, other.monogamy = True, 61, 12.5
+actor.physical_appearance, actor.physical_beauty, actor.beauty = 'Paint-stained apron', 83, 2
+other.physical_appearance, other.physical_beauty = 'Green scarf', 26
+actor.recent_event, actor.long_term_goal = 'Recovered an heirloom', 'Open a kitchen'
+other.recent_event, other.long_term_goal = 'Sold a wheelbarrow', 'Fund the orchard'
+actor.career_goals, actor.short_term_goals = ['Learn baking'], ['Find flour']
+other.career_goals, other.short_term_goals = ['Become a farmer'], ['Get a job']
+a_food = FoodItem('Soup', 'soup', 2, False, 1, 1, controller.action_system, calories=90, cooked=True)
+b_food = FoodItem('Soup', 'soup', 2, False, 1, 1, controller.action_system, calories=90, cooked=True)
+tool = ToolItem('Trowel', 'garden tool', 5, 1, 1, controller.action_system,
+                tool_type='trowel', durability=72, efficiency=1)
+fiber = ItemObject('Flax', 'raw fiber', 2, 1, 3, item_type='materials', action_system=controller.action_system)
+bag = ItemInventory(food_items=[a_food, b_food], tools_items=[tool], resources_items=[fiber])
+assert apply_attribute_change(actor, graph, 'inventory', lambda _: bag)
+assert apply_attribute_change(actor, graph, 'equipped_tool_id', lambda _: tool.uuid)
+assert apply_attribute_change(actor, graph, 'skills', lambda _: CharacterSkills([JobSkill('Gardening', 2, 'Gardener')]))
+assert apply_attribute_change(actor, graph, 'job', lambda _: jobs.get_job_role_details('Gardener'))
+assert apply_attribute_change(actor, graph, 'job_experience_hours', lambda _: {'Gardener': 52})
+passive.job = graph.G.nodes[passive]['job'] = None
+actor.investment_portfolio.add_stock(Stock('Orchard shares', 9, 2, 'Seed capital'))
+for villager in (actor, other):
+    villager.goals = [
+        (priority, goal)
+        for motive, priority in ((villager.motives.get_hunger_motive(), 3), (villager.motives.get_wealth_motive(), 5))
+        for _, goal in motive_to_goals(motive, villager, graph, villager.goap_planner, villager.prompt_builder)
+    ]
+other.goals[-1][1].target = actor
+actor.goals[0][1].target = graph.locations['Orchard']
+actor.goals[1][1].target = tool
+# The palette and equipment remain independent of profile and economy.
+actor.color = (10, 20, 30)
+
+def observations(villager):
+    context = villager.prompt_builder.context_manager
+    profile = villager.define_descriptors()
+    prompt = context.gather_character_context()
+    goals = context.gather_goal_context()
+    eligibility = jobs.apply_for_job(villager, 'Farmer', auto_accept=False)
+    return {
+        'ranking': [(score, goal.name) for score, goal in villager.evaluate_goals()],
+        'conditions': [(goal.name, goal.check_completion()) for _, goal in villager.goals],
+        'profile': {key: profile[key] for key in ('personality_summary', 'physical_appearance',
+                     'physical_beauty', 'beauty', 'recent_event', 'long_term_goal',
+                     'career_goals', 'short_term_goals')},
+        'prompt': (prompt['motivations'], prompt['motives'], prompt['inventory'],
+                   [(score, goal.name) for score, goal in goals['active_goals']], goals['needs_priorities']),
+        'social': (villager.romanceable, villager.base_libido, villager.monogamy,
+                   villager.motives.get_family_motive().score,
+                   villager.motives.get_social_wellbeing_motive().score),
+        'eligibility': eligibility,
+    }
+
+def relationship_score(left, right):
+    social = left.graph_manager.social_model
+    compatibility = social.calculate_romance_compatibility(left, right, .4)
+    return social.calculate_romance_interest(left, right, compatibility, .5, 'friend', .6, .4, .25, .5, .3)
+
+expected = [observations(villager) for villager in (actor, other)]
+assert [expected[index]['ranking'][0][1] for index in range(2)] == ['Find Food', 'Earn Money'], expected
+assert dict(expected[0]['conditions'])['Cook']
+assert not dict(expected[1]['conditions'])['Cook']
+assert dict(expected[0]['conditions'])['Invest']
+assert not dict(expected[1]['conditions'])['Invest']
+social_before = relationship_score(actor, other)
+captured = controller.capture_actor_snapshot(template)
+career = next(row for row in captured['actors'] if row['id'] == str(actor.uuid))['state']['career']
+live_hours = graph.get_character_state(actor)['job_experience_hours']
+career['job_experience_hours']['Gardener'] = 200
+assert live_hours['Gardener'] == 52
+live_hours['Gardener'] = 53
+assert career['job_experience_hours']['Gardener'] == 200
+live_hours['Gardener'] = 52
+document = persisted(template)
+before_rng = random.getstate()
+clock = restored_clock()
+candidate = GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)
+try:
+    recollected = [candidate.graph_manager.resolve_node(villager.uuid, 'character') for villager in (actor, other)]
+    first, second = recollected
+    assert [observations(villager) for villager in recollected] == expected
+    assert candidate.paused and list(candidate.characters) == [other.uuid, actor.uuid]
+    assert passive.uuid not in candidate.characters
+    assert candidate.graph_manager.resolve_node(passive.uuid, 'character').job is None
+    assert relationship_score(first, second) == social_before
+    assert second.goals[-1][1].target is first
+    assert first.goals[0][1].target is first.site
+    assert [priority for priority, _ in first.goals] == [priority for priority, _ in actor.goals]
+    assert first.memory_manager is not second.memory_manager and first.gametime_manager is clock
+    assert first.memory_manager is not actor.memory_manager
+    old_stacks = actor.inventory.get_all_items()
+    new_stacks = first.inventory.get_all_items()
+    assert [item.uuid for item in new_stacks] == [item.uuid for item in old_stacks]
+    assert all(new is not old for new, old in zip(new_stacks, old_stacks))
+    assert new_stacks[0] is not new_stacks[1] and new_stacks[0].quantity == new_stacks[1].quantity == 1
+    assert first.goals[1][1].target is new_stacks[2]
+    assert not candidate.graph_manager.world_state.has_node(tool.uuid)
+    assert type(new_stacks[3]) is ItemObject and new_stacks[3].item_type == 'materials'
+    assert first.equipped_tool_id == tool.uuid and first.has_investment()
+    assert jobs.career_checkpoint(first) == jobs.career_checkpoint(actor)
+    assert candidate._restored_world.buildings['workshop'].owner is first
+    assert candidate._restored_relationships == document['relationships']
+    assert candidate._restored_economy == document['economy']
+    assert random.getstate() == before_rng
+    assert persisted(template)['actors'] == document['actors']
+    assert candidate.capture_actor_snapshot(document)['actors'] == document['actors']
+    original_talk = next(action for action in actor.character_actions if action.name == 'Talk')
+    restored_talk = next(action for action in first.character_actions if action.name == 'Talk')
+    original_effects = deepcopy(original_talk.effects)
+    restored_talk.effects[0]['targets'].append('target')
+    restored_talk.add_effect({'targets': ['initiator'], 'attribute': 'energy', 'change_value': 1})
+    assert original_talk.effects == original_effects
+    assert first.get_friendship_grid() == []
+    candidate.graph_manager.G.add_edge(first, second, key='character_character',
+                                       type='character_character', trust=.25, strength=.6)
+    friendship, = first.get_friendship_grid()
+    assert friendship['trust_level'] == .25 and friendship['character_id'] is second
+    assert first.define_descriptors()['friendship_count'] == 1
+    candidate.paused = False
+    with patch.object(candidate, '_update_character', wraps=candidate._update_character) as update_actor:
+        candidate.update_game_state(.1)
+    updated = [call.args[0].uuid for call in update_actor.call_args_list]
+    assert updated == [second.uuid, first.uuid] and passive.uuid not in updated
+    print({'actor_goal_order': [[name for _, name in profile['ranking']] for profile in expected],
+           'completion': [profile['conditions'] for profile in expected],
+           'owned_stacks': len(new_stacks), 'actors_ticked': len(updated)})
+finally:
+    candidate.close()
+''')
+
+    def test_daily_plan_resumes_at_saved_cursor_and_interval_fraction(self):
+        self.run_world(FIXTURE + '''
+from tiny_utility_functions import UtilityGoal
+
+template = stage_input(actor)
+request = controller.strategy_manager.create_daily_request(actor)
+assert controller.queue_plan_request(request)
+assert apply_attribute_change(actor, graph, 'current_satisfaction', lambda _: 0) == 0
+for _ in range(4):
+    controller.update_game_state(1)
+assert [row['action_name'] for row in controller.action_resolver.execution_history] == ['Rest'] * 4
+controller.update_game_state(.375)
+for identifier, energy in (('queued-one', 95), ('queued-two', 96)):
+    pending = PlanRequest(actor.uuid, UtilityGoal(identifier, {'energy': energy}), priority=(-1, 0),
+                          request_id=identifier)
+    assert controller.queue_plan_request(pending)
+document = persisted(template)
+assert document['plans'][0]['state']['interval_fraction'] == .375
+assert apply_attribute_change(actor, graph, 'energy', lambda _: 33)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+assert apply_attribute_change(actor, graph, 'energy', lambda _: 80)
+try:
+    villager = next(iter(candidate.characters.values()))
+    status = candidate.get_plan_execution_state(villager)
+    record = candidate._plan_records[villager.uuid]
+    assert status['cursor'] == 4 and status['next_action'].name == 'Leisure Activity'
+    assert [entry['request'].request_id for entry in record['pending']] == ['queued-one', 'queued-two']
+    assert candidate._request_counter == max(entry['arrival'] for entry in record['pending'])
+    assert candidate.paused and candidate.graph_manager is not graph and villager.energy == 80
+    before = (status['accumulator'], candidate._planning_time, villager.current_satisfaction)
+    candidate.update_game_state(30)
+    after = (record['accumulator'], candidate._planning_time, villager.current_satisfaction)
+    assert before == after and not candidate.action_resolver.execution_history
+    candidate.paused = False
+    for simulation in (controller, candidate):
+        simulation.update_game_state(.5)
+        simulation.update_game_state(.125)
+    uninterrupted = controller.action_resolver.execution_history[-1]
+    resumed, = candidate.action_resolver.execution_history
+    assert resumed['action_name'] == uninterrupted['action_name'] == 'Leisure Activity'
+    for key in ('cursor', 'revision', 'request_id'):
+        assert resumed['plan'][key] == uninterrupted['plan'][key]
+    assert resumed['plan']['request_id'] == request.request_id and resumed['plan']['cursor'] == 4
+    assert candidate.get_plan_execution_state(villager)['cursor'] == 5
+    assert (villager.energy, villager.current_satisfaction) == (80, 44)
+    assert (villager.energy, villager.current_satisfaction, villager.happiness) == (
+        actor.energy, actor.current_satisfaction, actor.happiness)
+    assert candidate._planning_time == controller._planning_time
+    print({'before_pause': before, 'resumed': resumed['action_name'], 'attempt_cursor': resumed['plan']['cursor'],
+           'after_cursor': 5, 'energy': villager.energy, 'satisfaction': villager.current_satisfaction})
+finally:
+    candidate.close()
+''')
+
+    def test_owned_stock_can_be_dropped_after_a_partial_drop_and_restore(self):
+        self.run_world(FIXTURE + '''
+from tiny_items import FoodItem, ItemInventory, ItemObject
+
+template = stage_input(actor)
+stock = FoodItem('Plum', 'Ripe plum', 2, False, 1, 3, controller.action_system, calories=100)
+assert apply_attribute_change(actor, graph, 'inventory', lambda _: ItemInventory(food_items=[stock]))
+economy = controller.economic_simulation
+assert any(action.choice_kind == 'drop_item' for action in economy.decision_view(actor).offers)
+owned = next(row for row in persisted(template)['world']['items'] if row['id'] == str(stock.uuid))
+assert economy.drop_item(actor, stock.uuid, 1)
+ground = graph.get_item('Plum')
+assert ground.quantity == 1 and stock.quantity == 2
+ground_record = {**deepcopy(owned), 'id': str(ground.uuid), 'quantity': 1, 'location_id': 'location-home'}
+ground_record['state']['position'] = list(ground.coordinates_location)
+template['world']['items'].append(ground_record)
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.characters[actor.uuid]
+    economy = candidate.economic_simulation
+    assert candidate.graph_manager.get_item('Plum') is candidate._restored_world.ground_items[str(ground.uuid)]
+    assert {action.target for action in economy.decision_view(restored).offers
+            if action.choice_kind == 'drop_item'} == {stock.uuid}
+    assert economy.drop_item(restored, stock.uuid, 2)
+    assert not restored.inventory.get_food_items()
+    assert stock.quantity == 2 and graph.get_item('Plum') is ground
+finally:
+    candidate.close()
+
+for field in ('usability', 'stack_type'):
+    bad = deepcopy(document)
+    item = next(row for row in bad['world']['items'] if row['id'] == str(stock.uuid))
+    if field == 'usability':
+        del item['state'][field]
+    else:
+        item['state'][field] = 'unrecognized'
+    try:
+        restore_actors(bad, time_manager=restored_clock())
+    except SnapshotFormatError as error:
+        assert field in str(error) and str(stock.uuid) in str(error), str(error)
+    else:
+        raise AssertionError(f'Invalid owned {field} accepted')
+
+generic = ItemObject('Scraps', 'An unsorted stack', 1, 1, 1, item_type='miscellaneous',
+                     action_system=controller.action_system)
+actor.inventory.add_item(generic)
+generic_document = persisted(template)
+restored = restore_actors(generic_document, time_manager=restored_clock()).actors[str(actor.uuid)]
+assert restored.inventory.check_has_item_by_attribute_value('item_type', 'miscellaneous', '==')
+generic_record = next(row for row in generic_document['world']['items'] if row['id'] == str(generic.uuid))
+del generic_record['state']['stack_type']
+try:
+    restore_actors(generic_document, time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert str(generic.uuid) in str(error) and '.stack_type' in str(error), str(error)
+else:
+    raise AssertionError('Generic stack with a missing discriminator was accepted')
+''')
+
+    def test_native_condition_targets_and_safety_survive_the_first_tick(self):
+        self.run_world(FIXTURE + '''
+from tiny_utility_functions import UtilityGoal
+
+template = stage_input(actor)
+actor.site = None
+actor.location = Location('North Road', 8, 15, 0, 0, controller.action_system)
+assert apply_attribute_change(actor, graph, 'safety', lambda _: 90) == 90
+condition_targets = (actor.name, actor.uuid)
+goal = Goal('Stay safe', actor, actor.name, 1, 'Safe',
+            {False: [Condition('safe', 'safety', target, 80) for target in condition_targets]},
+            actor.goap_planner.evaluate_goal_importance, None, None, None, None, None, [],
+            graph, 'basic', {'safety': 80})
+actor.goals = [(1, goal)]
+assert goal.check_completion()
+assert controller.queue_plan_request(PlanRequest(actor.uuid, UtilityGoal('Safe', {'safety': 80})))
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.characters[actor.uuid]
+    assert restored.site is None and restored.define_descriptors()['current_location'] == 'North Road'
+    assert restored.safety == candidate.graph_manager.G.nodes[restored]['safety'] == 90
+    restored_goal = restored.goals[0][1]
+    assert restored_goal.target is restored and restored_goal.check_completion()
+    assert all(condition.target is restored for condition in restored_goal.iter_completion_conditions())
+    candidate.paused = False
+    controller.update_game_state(1)
+    candidate.update_game_state(1)
+    assert candidate.get_plan_execution_state(restored)['phase'] == controller.get_plan_execution_state(actor)['phase'] == 'COMPLETE'
+finally:
+    candidate.close()
+
+invalid = deepcopy(document)
+invalid['actors'][0]['goals'][0]['goal']['conditions'][0]['conditions'][0]['value'] = []
+try:
+    restore_actors(invalid, time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert str(actor.uuid) in str(error) and '.value' in str(error), str(error)
+else:
+    raise AssertionError('Invalid numeric condition operand was accepted')
+
+missing = deepcopy(document)
+missing['plans'] = []
+del missing['actors'][0]['state']['safety']
+try:
+    restore_actors(missing, time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert str(actor.uuid) in str(error) and '.target.safety' in str(error), str(error)
+else:
+    raise AssertionError('Full goal with a missing safety input was accepted')
+''')
+
+    def test_discarded_requests_do_not_reset_the_arrival_counter(self):
+        self.run_world(FIXTURE + '''
+from tiny_utility_functions import UtilityGoal
+
+template = stage_input(actor)
+daily = controller.strategy_manager.create_daily_request(actor)
+assert controller.queue_plan_request(daily)
+controller.update_game_state(1)
+assert controller.get_plan_execution_state(actor)['phase'] == 'RUNNING'
+extra = PlanRequest(actor.uuid, UtilityGoal('Satisfied', {'energy': 1}), priority=(9, 0))
+assert controller.queue_plan_request(extra)
+controller.update_game_state(1)
+assert controller.get_plan_execution_state(actor)['phase'] == 'COMPLETE'
+controller.update_game_state(1)
+record = controller._plan_records[actor.uuid]
+assert record['active']['arrival'] == 1 and record['pending'] == [] and controller._request_counter == 2
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.characters[actor.uuid]
+    next_request = PlanRequest(actor.uuid, UtilityGoal('Another goal', {'energy': 99}), priority=(9, 0))
+    for engine in (controller, candidate):
+        assert engine.queue_plan_request(next_request)
+        arrived, = engine._plan_records[actor.uuid]['pending']
+        assert arrived['arrival'] == 3
+finally:
+    candidate.close()
+
+for phase in ('RUNNING', 'COMPLETE'):
+    bad = deepcopy(document)
+    active = bad['plans'][0]['state']['active']
+    active['phase'], active['request'] = phase, None
+    try:
+        restore_actors(bad, time_manager=restored_clock())
+    except SnapshotFormatError as error:
+        assert str(actor.uuid) in str(error) and '.request' in str(error), str(error)
+    else:
+        raise AssertionError(f'Requestless {phase} daily plan was accepted')
+''')
+
+    def test_incomplete_legacy_records_and_dangling_references_are_rejected(self):
+        self.run_world(FIXTURE + '''
+try:
+    restore_actors(saved_village(), time_manager=restored_clock())
+except SnapshotFormatError as error:
+    assert 'actor-emma' in str(error) and '.state.wealth_money' in str(error), str(error)
+else:
+    raise AssertionError('Incomplete fixture was accepted for actor restoration')
+template = stage_input(actor)
+document = persisted(template)
+controller.queue_plan_request(controller.strategy_manager.create_daily_request(actor))
+plan_document = persisted(template)
+for name, edit in (
+    ('home', lambda save: save['actors'][0]['state'].__setitem__('home', {'kind': 'locations', 'id': 'missing'})),
+    ('motives', lambda save: save['actors'][0]['state']['motives'].pop('family')),
+    ('energy', lambda save: save['actors'][0]['state'].__setitem__('energy', True)),
+    ('career', lambda save: save['actors'][0]['state']['career'].__setitem__('role', 'Unknown')),
+    ('wealth_money', lambda save: save['actors'][0]['state'].__setitem__('wealth_money', 9999)),
+    ('effects', lambda save: save['plans'][0]['state']['pending'][0]['request']['goal']['effects'].__setitem__('energy', 'bad')),
+    ('actions', lambda save: save['plans'][0]['state']['pending'][0].__setitem__('actions', ['unknown'])),
+):
+    malformed = deepcopy(plan_document if name in ('actions', 'effects') else document)
+    edit(malformed)
+    try:
+        restore_actors(malformed, time_manager=restored_clock())
+    except SnapshotFormatError as error:
+        assert str(actor.uuid) in str(error) and name in str(error), str(error)
+    else:
+        raise AssertionError(f'Malformed {name} was accepted')
+''')
+
+    def test_cold_restore_leaves_default_graph_and_rng_untouched(self):
+        self.run_python('''
+import random
+import sys
+from tiny_actor_restore import restore_actors
+from tiny_globals import has_global_graph_manager
+from tiny_graph_manager import GraphManager
+from tiny_time_manager import GameCalendar, GameTimeManager
+from tests.test_world_restore import saved_village
+from tiny_snapshot import SnapshotFormatError
+before = random.getstate()
+try:
+    restore_actors(saved_village(), time_manager=GameTimeManager(GameCalendar()))
+except SnapshotFormatError:
+    pass
+else:
+    raise AssertionError('old codec fixture must fail actor validation')
+assert not has_global_graph_manager() and GraphManager._instance is None
+assert 'pygame' not in sys.modules and random.getstate() == before
+''')
+
+
+class TestRestoredActorMap(RecoveryWorld):
+    visual = True
+
+    def test_move_one_actor_preserves_shared_site_home_and_other_route(self):
+        self.run_world(FIXTURE + '''
+other = second_actor()
+template = stage_input(actor, other)
+actor.path = [(9, 15), (10, 15)]
+actor.destination = (10, 15)
+actor.current_activity = 'Walking to the orchard'
+actor.speed = 2
+other.path = [(13, 15)]
+other.destination = (13, 15)
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored_map = candidate.map_controller
+    first, second = restored_map.characters.values()
+    site = candidate._restored_world.locations['location-home']
+    bounds = site.get_bounding_box()
+    assert first.home is second.home is first.site is second.site is site
+    assert first.location is not second.location and first.location is not site
+    restored_map.update_character_position(first.uuid, .5)
+    assert tuple(first.position) == first.get_coordinates_location() == (9, 15)
+    assert candidate.graph_manager.get_character_state(first)['coordinates_location'] == (9, 15)
+    assert first.path == [(10, 15)] and first.destination == (10, 15)
+    assert first.current_activity == 'Walking to the orchard'
+    assert tuple(second.position) == second.get_coordinates_location() == (12, 15)
+    assert second.path == [(13, 15)] and site.get_bounding_box() == bounds
+    print({'first': tuple(first.position), 'second': tuple(second.position),
+           'remaining_path': first.path, 'site': bounds})
+finally:
+    candidate.close()
+''')
+
+    def test_shared_site_targets_and_crossing_use_canonical_location(self):
+        self.run_world(FIXTURE + '''
+from tiny_storytelling_engine import CharacterActionTrigger
+
+other = second_actor()
+template = stage_input(actor, other)
+template['world']['locations'][0]['state']['name'] = 'Home'
+actor.location.name = 'Home'
+template['world']['locations'].extend([
+    {'id': 'market-square', 'kind': 'outdoor',
+     'state': {'name': 'Market', 'position': [60, 0], 'size': [60, 60]}},
+    {'id': 'village-region', 'kind': 'outdoor',
+     'state': {'name': 'Village', 'position': [0, 0], 'size': [120, 80]}},
+])
+actor.path = [(61, 15)]
+actor.destination = (61, 15)
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    world = candidate.graph_manager
+    first, second = candidate.characters.values()
+    same_site = Action('Greet nearby', [], [
+        {'targets': ['target_character_in_location'], 'attribute': 'social_wellbeing', 'change_value': 1},
+    ], target=second.uuid, graph_manager=world)
+    initial = second.social_wellbeing
+    assert same_site.execute(first, world)
+    assert second.social_wellbeing == initial + 1
+    assert any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
+    handler = candidate.event_handler
+    trigger = CharacterActionTrigger({'Greet nearby'}, location_conditions={'location_name': 'Market'})
+    handler.add_character_action_monitor('market-greeting', trigger)
+    assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    candidate.map_controller.update_character_position(first.uuid, 100)
+    assert handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    assert candidate._restored_world.locations['village-region'].contains_point(*first.coordinates_location)
+    assert first.site is candidate._restored_world.locations['market-square']
+    assert world.G.nodes[first]['site'] is first.site and first.define_descriptors()['current_location'] == 'Market'
+    assert first.home is second.site is candidate._restored_world.locations['location-home']
+    assert not any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
+    same_site.execute(first, world)
+    assert second.social_wellbeing == initial + 1
+    recaptured = candidate.capture_actor_snapshot(document)
+    row = next(row for row in recaptured['actors'] if row['id'] == str(first.uuid))
+    assert row['location_id'] == 'market-square' and row['position'] == [61, 15]
+
+    first.path = [(125, 15)]
+    candidate.map_controller.update_character_position(first.uuid, 100)
+    assert first.site is None and world.G.nodes[first]['site'] is None
+    assert first.define_descriptors()['current_location'] == 'Outdoors'
+    assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    assert not any(action.name == 'Sleep' for action in candidate.strategy_manager._build_daily_action_candidates(first))
+
+    first.set_coordinates_location((61, 15))
+    assert world.G.nodes[first]['coordinates_location'] == (125, 15)
+    world.update_location(first, first.get_coordinates_location())
+    assert first.site is world.G.nodes[first]['site'] is candidate._restored_world.locations['market-square']
+    assert handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    recaptured = candidate.capture_actor_snapshot(document)
+    row = next(row for row in recaptured['actors'] if row['id'] == str(first.uuid))
+    assert row['location_id'] == 'market-square' and row['position'] == [61, 15]
+finally:
+    candidate.close()
+''')
+
+    def test_candidate_can_render_after_source_controller_closes(self):
+        self.run_world(FIXTURE + '''
+import pygame
+
+document = persisted(stage_input(actor))
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    assert candidate.screen is controller.screen
+    controller.close()
+    assert pygame.display.get_surface() is candidate.screen and pygame.font.get_init()
+    candidate.map_controller.render(candidate.screen)
+    pygame.display.flip()
+finally:
+    candidate.close()
+''')
+
+    def test_late_actor_registration_failure_keeps_running_controller_intact(self):
+        self.run_world(FIXTURE + '''
+other = second_actor()
+template = stage_input(actor, other)
+controller.queue_plan_request(controller.strategy_manager.create_daily_request(actor))
+document = persisted(template)
+plan = controller.get_plan_execution_state(actor)
+world_before = graph.G.copy()
+def live_fingerprint():
+    actors_and_plans = encode_snapshot(controller.capture_actor_snapshot(template))
+    locations = tuple((location.uuid, location.get_bounding_box(),
+                       tuple(actor.uuid for actor in location.current_visitors))
+                      for location in graph.locations.values())
+    return actors_and_plans, locations
+
+fingerprint = live_fingerprint()
+clock = controller.gametime_manager
+incoming_clock = restored_clock()
+def clock_state(manager):
+    calendar = manager.get_calendar()
+    return (calendar.game_start_time, calendar.real_time_begin, calendar.accumulated_timer,
+            tuple(manager.get_scheduled_behaviors()))
+time_before = (controller._planning_time, clock_state(clock), clock_state(incoming_clock))
+map_before, actor_before, rng_before = controller.map_controller, dict(controller.characters), random.getstate()
+original = GraphManager.add_character_node
+
+def register_then_fail(candidate, villager):
+    original(candidate, villager)
+    if candidate is not graph and villager.name == other.name:
+        raise RuntimeError('late actor registration failed')
+
+with patch.object(GraphManager, 'add_character_node', register_then_fail):
+    try:
+        GameplayController.from_actor_snapshot(document, time_manager=incoming_clock, config=config)
+    except SnapshotFormatError as error:
+        assert str(other.uuid) in str(error) and 'late actor registration' in str(error)
+    else:
+        raise AssertionError('late actor registration unexpectedly succeeded')
+assert controller.graph_manager is graph and graph.G.nodes == world_before.nodes
+assert list(graph.G.edges(data=True)) == list(world_before.edges(data=True))
+assert controller.map_controller is map_before and controller.gametime_manager is clock
+assert list(controller.characters) == list(actor_before) and all(
+    controller.characters[key] is saved for key, saved in actor_before.items())
+assert controller.get_plan_execution_state(actor) == plan
+assert time_before == (controller._planning_time, clock_state(clock), clock_state(incoming_clock))
+assert live_fingerprint() == fingerprint
+assert random.getstate() == rng_before
+''')

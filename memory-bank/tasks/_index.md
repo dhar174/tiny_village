@@ -1,7 +1,7 @@
 ## Tasks Index
 
 ## In Progress
-- [TASK042](TASK042-world-restore-103.md) P7-02 world restoration (#103) — #847 stages the saved world and includes review fixes for metadata and wide-map routing (Updated: 2026-12-14 America/New_York).
+- [TASK043](TASK043-actor-restore-102.md) P7-03 actor restoration (#102) — v1 actor capture and paused controller staging with ordered plan progress (Updated: 2026-12-14 America/New_York).
 - [TASK041](TASK041-versioned-snapshots-755.md) P7-01 snapshot contract and atomic saves (#755) — #846 includes validation against lossy Unicode and RNG states; portable runtime restore remains separate (Updated: 2026-12-10 America/New_York).
 - [TASK040](TASK040-economic-integration-198.md) P6-04 economic integration (#198) — one graph-backed work, trade, and consumption path. #750/#751 and final integration remain separate (Updated: 2026-12-05 America/New_York).
 - [TASK039](TASK039-job-qualifications-199.md) Job qualifications and promotions (#199, #203) — implemented on `phase6/199-job-qualifications`; limits and verification commands recorded. #198 remains separate (Updated: 2026-12-05 America/New_York).
@@ -24,6 +24,7 @@
 - No additional pending task files.
 
 ## Completed
+- [TASK042](TASK042-world-restore-103.md) P7-02 world restoration (#103) — #847 merged at `1f0dd37c`, and #103 was closed as completed (Updated: 2026-12-14 America/New_York).
 - [TASK027](TASK027-stable-entity-identity-799.md) Stable graph entity identity (#799) - PR #815 merged at 67a8abd and #799 closed (Updated: 2026-11-13)
 - [TASK025](TASK025-pr-ownership-project-737.md) PR ownership and Project configuration (#737) - both authenticated receipts verified,806 then737 completed,3 final Readiness updates confirmed; evidence PR813,738 remains Pending (Updated: 2026-10-23 America/New_York)
 - [TASK024](TASK024-functional-test-review-736.md) Functional-test consolidation (#736) - #804 merged at6cc576e; core72+3 probes/dev20 pass; #736 and9 superseded PRs closed under D030; runtime gaps open, next #737; #805 walkthrough review corrected (Updated: 2026-10-22 America/New_York)

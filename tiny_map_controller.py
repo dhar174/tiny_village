@@ -968,7 +968,7 @@ class MapController:
             movement_modifier = self.get_terrain_movement_modifier(current_pos)
             modified_speed = character.speed * movement_modifier
             
-            if direction.length() < modified_speed * dt:
+            if direction.length() <= modified_speed * dt:
                 character.position = pygame.math.Vector2(next_node)
                 character.path.pop(0)
             else:

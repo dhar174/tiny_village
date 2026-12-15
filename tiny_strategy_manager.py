@@ -961,7 +961,8 @@ class StrategyManager:
         char_location_name = "Unknown"  # Default value
 
         if hasattr(character, 'location'):
-            char_location_name = getattr(character.location, "name", "Unknown") if character.location else "Unknown"
+            location = getattr(character, 'site', None) or character.location
+            char_location_name = getattr(location, "name", "Unknown")
         elif isinstance(character, dict):
             char_location_name = character.get("location", "Unknown")
             

@@ -170,16 +170,27 @@ _ITEM_TYPES = {
 }
 
 
-def _ground_stack(record, path, actions, location):
+def _restore_stack(record, path, actions, *, location=None):
     state = record['state']
     point = _position(state.get('position'), f'{path}.position')
-    if not location.contains_point(*point):
+    if location is not None and not location.contains_point(*point):
         _fail(path, 'item falls outside its saved location')
     category = ItemInventory._category(record['kind'])
     if category not in _ITEM_TYPES or record['kind'].strip().casefold() == 'door':
-        _fail(path, 'unsupported ground item kind')
+        _fail(path, 'unsupported item kind')
     constructor, fields = _ITEM_TYPES[category]
-    metadata = {field: check(state.get(field), f'{path}.{field}') for field, check in fields.items()}
+    if location is None:
+        if 'usability' not in state:
+            _fail(f'{path}.usability', 'required field for an owned stack')
+        if ('stack_type' in state or 'item_type' in state) and state.get('stack_type') != 'generic':
+            _fail(f'{path}.stack_type', 'expected the generic discriminator for this owned stack')
+    if location is None and state.get('stack_type') == 'generic':
+        item_type = _text(state.get('item_type'), f'{path}.item_type')
+        if ItemInventory._category(item_type) != category:
+            _fail(f'{path}.item_type', 'item type disagrees with its category')
+        constructor, metadata = ItemObject, {'item_type': item_type}
+    else:
+        metadata = {field: check(state.get(field), f'{path}.{field}') for field, check in fields.items()}
     description = state.get('description')
     if not isinstance(description, str):
         _fail(path, 'expected an item description')
@@ -189,6 +200,9 @@ def _ground_stack(record, path, actions, location):
                        quantity=record['quantity'], coordinates_location=point,
                        action_system=actions, **metadata)
     item.set_id(runtime_uuid('items', record['id']))
+    if 'subtype' in state:
+        item.item_subtype = _optional_text(state['subtype'], f'{path}.subtype')
+    _runtime_real(record['quantity'], f'{path}.quantity')
     item.status = _text(state.get('status', 'new'), f'{path}.status')
     item.usability = _boolean(state.get('usability', True), f'{path}.usability')
     history_path = f'{path}.ownership_history'
@@ -259,7 +273,7 @@ def restore_world(document: dict) -> RestoredWorld:
                 continue
             path = f"world.items[{row['id']}]"
             location = locations[row['location_id']]
-            item = _ground_stack(row, path, actions, location)
+            item = _restore_stack(row, path, actions, location=location)
             graph.add_object_node(item, registry_key=item.uuid)
             graph.add_location_item_edge(location, item, 1, 1)
             if (graph.objects.get(item.uuid) is not item

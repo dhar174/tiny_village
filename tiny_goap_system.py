@@ -1165,7 +1165,11 @@ class GOAPPlanner:
 
         # Add specific criteria based on goal type and personal motives
         goal_importance = 0
-        if goal_type == "Basic Needs":
+        if goal_type in ("basic", "economic"):
+            # The catalog stores motive scores on a 0–10 scale and needs in native units.
+            goal_importance = max(0., min(1., goal.score / 10))
+            health, hunger, social_needs = health / 100, hunger / 100, social_needs / 100
+        elif goal_type == "Basic Needs":
             goal_importance = self.calculate_basic_needs_importance(
                 health, hunger, motives
             )

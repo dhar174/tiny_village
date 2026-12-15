@@ -686,7 +686,7 @@ class Action:
         self.preconditions = (
             preconditions  # Dict of conditions needed to perform the action
         )
-        self.effects = effects  # List of Dicts of state changes the action causes, like [{"targets": ["initiator","target"], "attribute": "social_wellbeing", "change_value": 8}]
+        self.effects = self._copy_effects(effects)
         # calculate an emotional impact value per target based on the effects in self.effects
 
         self.cost = float(cost)  # Cost to perform the action, for planning optimality
@@ -710,6 +710,21 @@ class Action:
                 # Graph manager is optional for core Action functionality
                 self.graph_manager = None
         self.related_skills = related_skills
+
+    @staticmethod
+    def _copy_effects(effects):
+        """Copy action descriptors while retaining references used as effect values."""
+        if not isinstance(effects, (list, tuple)):
+            return effects
+        copied = []
+        for effect in effects:
+            if isinstance(effect, dict):
+                effect = effect.copy()
+                for key in ('targets', 'method_args'):
+                    if isinstance(effect.get(key), list):
+                        effect[key] = effect[key].copy()
+            copied.append(effect)
+        return tuple(copied) if isinstance(effects, tuple) else copied
 
     def to_dict(self):
         return {
@@ -1039,7 +1054,10 @@ class Action:
     def _iter_characters_in_initiator_location(self, actor=None, graph_manager=None):
         actor = self.initiator if actor is None else actor
         manager = self.graph_manager if graph_manager is None else graph_manager
-        initiator_location = getattr(actor, "location", None)
+        def current_location(character):
+            return getattr(character, 'site', None) or getattr(character, 'location', None)
+
+        initiator_location = current_location(actor)
         if initiator_location is None:
             return
 
@@ -1047,10 +1065,8 @@ class Action:
         # Start from the location's own visitor tracking if available.
         visitors = list(getattr(initiator_location, "current_visitors", []) or [])
 
-        # Only fall back to scanning all registered characters if the location has
-        # no recorded visitors. This keeps per-action overhead bounded when
-        # current_visitors is maintained correctly.
-        if not visitors:
+        # The restored roster includes passive villagers outside the map's visitor updates.
+        if not visitors or getattr(actor, '_movement_anchor', None) is not None:
             registered_characters = getattr(manager, "characters", None)
             if isinstance(registered_characters, dict):
                 visitors = list(registered_characters.values())
@@ -1068,7 +1084,7 @@ class Action:
                 except UnknownNodeError:
                     # Preserve optional discovery for irrelevant stale entries;
                     # an eligible requested entity must resolve before any write.
-                    if (not self._same_location(getattr(candidate, 'location', None), initiator_location)
+                    if (not self._same_location(current_location(candidate), initiator_location)
                             or not self._matches_requested_target(candidate)):
                         continue
                     raise
@@ -1082,9 +1098,7 @@ class Action:
             if candidate_key in seen_candidates:
                 continue
 
-            if not self._same_location(
-                getattr(candidate, "location", None), initiator_location
-            ):
+            if not self._same_location(current_location(candidate), initiator_location):
                 continue
 
             seen_candidates.add(candidate_key)

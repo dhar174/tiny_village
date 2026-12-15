@@ -227,7 +227,7 @@ class StorytellingEventHandler(EventHandler):
             return True
         
         if hasattr(character, 'location'):
-            location = character.location
+            location = getattr(character, 'site', None) or character.location
             for condition_type, condition_value in conditions.items():
                 if condition_type == "location_name" and hasattr(location, 'name'):
                     if location.name != condition_value:
