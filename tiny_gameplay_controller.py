@@ -1213,7 +1213,9 @@ class ActionResolver:
                     return None
                 return TalkAction(actor, neighbor, graph_manager=self.graph_manager)
             offers = self.graph_manager.get_possible_actions(actor)
-            return next((offer["action"] for offer in offers if isinstance(offer["action"], TalkAction)), None)
+            talks = (offer["action"] for offer in offers if isinstance(offer["action"], TalkAction))
+            # Graph adjacency order can change when a saved world is rebuilt.
+            return min(talks, key=lambda action: action.target.uuid, default=None)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             logger.warning("Could not bind Talk: %s", error)
             return None
@@ -1702,7 +1704,7 @@ class GameplayController:
         return cls(graph_manager=restored.world.graph, config=config, _restored=restored)
 
     def capture_actor_snapshot(self, document):
-        """Fill the actor and plan sections of a detached v1 world document."""
+        """Fill the live actor, relationship and plan sections of a detached v1 document."""
         from tiny_actor_restore import capture_actors
 
         return capture_actors(document, self)
@@ -1950,8 +1952,8 @@ class GameplayController:
         self.building_manager = restored.world.building_manager
         self.characters = {actor.uuid: actor for actor in restored.active_actors}
         self._restored_world = restored.world
-        # Social relationships are already installed on the candidate graph.
-        self._restored_relationships = [row for row in restored.relationships if row['kind'] != 'social']
+        # Supported relationships are already installed on the candidate graph.
+        self._restored_relationships = restored.relationships
         self._restored_economy = restored.economy
         if self.map_controller is not None:
             for actor in restored.active_actors:

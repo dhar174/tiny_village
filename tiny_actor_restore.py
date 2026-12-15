@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from math import isfinite
+from numbers import Real
 
 from actions import ActionSystem
 from social_model import relationship_strength_scale
@@ -54,6 +55,8 @@ _MOTIVES = (
     'beauty', 'community', 'material goods', 'family',
 )
 _EQUIPMENT = {'equipped_tool_id': 'tools', 'worn_clothing_id': 'clothing'}
+_RELATIONSHIP_KINDS = ('social', 'partner')
+_RELATIONSHIP_ID = '_snapshot_relationship_id'
 
 
 def _required(record, key, path):
@@ -205,7 +208,7 @@ def _capture_actor(actor, identifier, entities, graph, jobs, stack_ids):
 
 
 def capture_actors(document, controller):
-    """Return a detached snapshot with live actor, owned-stack and plan sections.
+    """Return a detached snapshot with live actors, owned stacks, relationships and plans.
 
     The caller supplies the world and remaining simulation sections. Existing
     opaque IDs are reused when they identify the live entities.
@@ -256,6 +259,7 @@ def capture_actors(document, controller):
     result['actors'] = [_capture_actor(actor, actor_ids[actor.uuid], entities, graph, jobs, inventories[actor.uuid])
                         for actor in graph.characters.values()]
     result['active_actor_ids'] = [actor_ids[actor.uuid] for actor in controller.characters.values()]
+    result['relationships'] = _capture_relationships(result['relationships'], graph, actor_ids)
     accounts = {row['actor_id']: row for row in result['economy']['accounts']}
     result['economy']['accounts'] = []
     for row in result['actors']:
@@ -380,47 +384,99 @@ def _restore_interaction_log(saved, path):
     return history
 
 
-def _restore_relationships(records, actors, graph):
-    """Install the v1 social records in their normal directed gameplay slots."""
-    key = 'character_character'
-    for row in records:
-        path = f"relationships[{row['id']!r}]"
-        if row['kind'] != 'social':
-            continue  # Preserve the detached payload for the later restoration stage.
-        source, target = actors[row['source_id']], actors[row['target_id']]
-        if source is target or graph.G.has_edge(source, target, key=key):
-            _fail(path, 'expected one relationship per distinct, directed actor pair')
+def _restore_social_state(saved, path):
+    state = deepcopy(saved)
+    if 'relationship_type' in state:
+        relationship_type = state['relationship_type']
+        # The graph writer can retain its numeric default when supplied a log.
+        if type(relationship_type) is not int or relationship_type != 0:
+            _text(relationship_type, f'{path}.relationship_type')
+    if 'strength_scale' in state and (type(state['strength_scale']) is not int
+                                      or state['strength_scale'] not in (1, 100)):
+        _fail(f'{path}.strength_scale', 'expected 1 or 100')
+    if 'strength' not in state:
+        state.setdefault('strength_scale', 100)
+        state['strength'] = state['strength_scale'] / 2
+    strength = _runtime_real(state['strength'], f'{path}.strength')
+    if not 0 <= strength <= relationship_strength_scale(state):
+        _fail(f'{path}.strength', 'standing is outside its saved scale')
+    for field, lower, upper in (('trust', 0, 1), ('emotional', -1, 1),
+                                ('historical', 0, 100),
+                                ('interaction_frequency', 0, float('inf'))):
+        if field in state and not lower <= _runtime_real(state[field], f'{path}.{field}') <= upper:
+            _fail(f'{path}.{field}', 'value is outside its supported range')
+    if 'interaction_log' in state:
+        state['interaction_log'] = _restore_interaction_log(state['interaction_log'], f'{path}.interaction_log')
+    if 'interaction_count' in state:
+        _integer(state['interaction_count'], f'{path}.interaction_count')
+        if state['interaction_count'] < len(state.get('interaction_log', {})):
+            _fail(f'{path}.interaction_count', 'count precedes the saved history')
+    return state
 
-        state = deepcopy(row['state'])
-        if 'relationship_type' in state:
-            relationship_type = state['relationship_type']
-            # The graph writer can retain its numeric default when supplied a log.
-            if type(relationship_type) is not int or relationship_type != 0:
-                _text(relationship_type, f'{path}.state.relationship_type')
-        if 'strength_scale' in state and (type(state['strength_scale']) is not int
-                                          or state['strength_scale'] not in (1, 100)):
-            _fail(f'{path}.state.strength_scale', 'expected 1 or 100')
-        if 'strength' not in state:
-            state.setdefault('strength_scale', 100)
-            state['strength'] = state['strength_scale'] / 2
-        strength = _runtime_real(state['strength'], f'{path}.state.strength')
-        if not 0 <= strength <= relationship_strength_scale(state):
-            _fail(f'{path}.state.strength', 'standing is outside its saved scale')
-        for field, lower, upper in (('trust', 0, 1), ('emotional', -1, 1),
-                                    ('historical', 0, 100),
-                                    ('interaction_frequency', 0, float('inf'))):
-            if field in state and not lower <= _runtime_real(state[field], f'{path}.state.{field}') <= upper:
-                _fail(f'{path}.state.{field}', 'value is outside its supported range')
-        if 'interaction_log' in state:
-            state['interaction_log'] = _restore_interaction_log(state['interaction_log'],
-                                                               f'{path}.state.interaction_log')
-        if 'interaction_count' in state:
-            _integer(state['interaction_count'], f'{path}.state.interaction_count')
-            if state['interaction_count'] < len(state.get('interaction_log', {})):
-                _fail(f'{path}.state.interaction_count', 'count precedes the saved history')
-        state['type'] = key
-        graph.G.add_edge(source, target, key=key)
-        graph.G[source][target][key].update(state)
+
+def _plain_number(value):
+    # Social calculations can return NumPy real scalars, which v1 encodes as floats.
+    return float(value) if isinstance(value, Real) and type(value) not in (int, float, bool) else value
+
+
+def _capture_social_state(edge, path):
+    state = {name: deepcopy(_plain_number(value)) for name, value in edge.items()
+             if name not in ('type', _RELATIONSHIP_ID, 'interaction_log')}
+    if 'interaction_log' in edge:
+        log_path = f'{path}.interaction_log'
+        history = state['interaction_log'] = {}
+        for stamp, entry in _object(edge['interaction_log'], log_path).items():
+            key = repr(_runtime_real(_plain_number(stamp), log_path))
+            if not isinstance(entry, (tuple, list)):
+                _fail(f'{log_path}[{key!r}]', 'expected an interaction record')
+            history[key] = [_plain_number(value) for value in entry]
+    _restore_social_state(state, path)
+    return state
+
+
+def _capture_relationships(template, graph, actor_ids):
+    saved_ids = {(row['kind'], row['source_id'], row['target_id']): row['id'] for row in template
+                 if row['kind'] in _RELATIONSHIP_KINDS}
+    recorded = [row for row in template if row['kind'] not in _RELATIONSHIP_KINDS]
+    live = []
+    for source in graph.characters.values():
+        for kind, edges in (('social', graph._outgoing_relationships(source)),
+                            ('partner', graph._outgoing_partner_edges(source))):
+            for target, edge in edges:
+                source_id, target_id = actor_ids[source.uuid], actor_ids[target.uuid]
+                link = (kind, source_id, target_id)
+                identifier = edge.get(_RELATIONSHIP_ID) or saved_ids.get(link)
+                if identifier is None:
+                    identifier = str(runtime_uuid('relationships', repr(link)))
+                path = f'relationships[{identifier!r}].state'
+                state = (_capture_social_state(edge, path) if kind == 'social'
+                         else deepcopy(edge['state']))
+                live.append(dict(id=identifier, kind=kind, source_id=source_id, target_id=target_id, state=state))
+    return recorded + sorted(live, key=lambda row: (row['source_id'], row['target_id'], row['kind']))
+
+
+def _restore_relationships(records, actors, graph):
+    """Install supported records as directed edges on the candidate world."""
+    for row in records:
+        kind, identifier = row['kind'], row['id']
+        if kind not in _RELATIONSHIP_KINDS:
+            continue
+        path = f'relationships[{identifier!r}]'
+        source, target = actors[row['source_id']], actors[row['target_id']]
+        key = 'character_character' if kind == 'social' else graph.PARTNER_EDGE
+        if source is target or graph.G.has_edge(source, target, key=key):
+            _fail(path, 'expected one relationship per kind and distinct, directed actor pair')
+        if kind == 'social':
+            state = _restore_social_state(row['state'], f'{path}.state')
+            state['type'] = key
+            graph.G.add_edge(source, target, key=key)
+            graph.G[source][target][key].update(state)
+        else:
+            try:
+                graph.set_character_partner(source, target, state=row['state'])
+            except ValueError as error:
+                _fail(f'{path}.state.exclusive', str(error))
+        graph.G[source][target][key][_RELATIONSHIP_ID] = identifier
 
 
 def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredActors:
@@ -507,6 +563,7 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
     _integer(request_counter, 'clock.plan_request_counter')
     if request_counter < latest_arrival:
         _fail('clock.plan_request_counter', 'counter precedes a saved execution')
+    deferred = [row for row in document['relationships'] if row['kind'] not in _RELATIONSHIP_KINDS]
     return RestoredActors(world, actors, tuple(active.values()), plans, time_manager, actions, strategy,
-                          deepcopy(document['relationships']), deepcopy(document['economy']),
+                          deepcopy(deferred), deepcopy(document['economy']),
                           _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds'), request_counter)

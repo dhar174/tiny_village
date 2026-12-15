@@ -1,8 +1,8 @@
 # #102 Actor snapshot staging
 
-`GameplayController.capture_actor_snapshot(document)` collects the actor and plan sections from a running controller. Supply a detached v1 document with the world, scenario, relationship, economy, event, memory, and RNG sections. The world writer supplies the location, building, and ground-item IDs. Capture uses those IDs for canonical homes, sites, and other world references. It fills live actor balances, keeps the other account fields, and records scheduler elapsed time.
+`GameplayController.capture_actor_snapshot(document)` collects actors, supported relationships, and plans from a running controller. Supply a detached v1 document with the world, scenario, relationship, economy, event, memory, and RNG sections. The world writer supplies the location, building, and ground-item IDs. Capture uses those IDs for canonical homes, sites, and other world references. It fills live actor balances, keeps the other account fields, and records scheduler elapsed time.
 
-`restore_actors(document, time_manager=clock)` stages actors on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of the relationship and economy payloads. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
+`restore_actors(document, time_manager=clock)` stages actors and supported relationships on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of the deferred relationship and economy payloads. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
 
 The public `load_game_state()` still handles same-session checkpoints and refuses portable snapshots pending #756. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
 
@@ -29,9 +29,14 @@ July's hunger and wealth goals carry distinct requirements and outcomes. Today t
 | Shared site | One villager moves from (8, 15) to (9, 15) with waypoint (10, 15) still ahead. The other stays at (12, 15), and the Orchard's bounds and canonical home are preserved. |
 | Rejected restore | Malformed actor fields and unknown references fail with their field paths. A failure after registering the second candidate actor leaves the running graph, map, roster, pending plan, clock state and RNG unchanged. |
 
+## Relationship snapshots (#104)
+
+- `social` and `partner` rows each describe one directed edge between saved actor IDs. Capture replaces those rows with live graph state, reuses saved row IDs when available, and carries other kinds through as detached data.
+- Social edges retain standing units, trust, and history. An optional `state.interaction_log` is a JSON object keyed by numeric timestamp strings. Each entry carries weight, emotion before, emotion after, and end time. The graph restores numeric keys and tuples for Talk. Sparse edges start at neutral standing, and the historical bond uses the graph’s 0–100 range.
+- Partner edges preserve their metadata. The optional boolean `state.exclusive` defaults to false, and each actor can have one outgoing exclusive partner. `Character.get_partners()` resolves canonical partners, including passive actors. Friendship, decay, and Talk discovery use social edges. A Talk choice with no explicit target uses actor UUID order so the same choice survives graph reconstruction. Invalid links fail before a candidate controller is returned.
+
 ## Integration handoffs
 
-- The #104 readback slice installs each supplied v1 social relationship as one directed graph edge between the restored actors. The graph and both friendship views use those edges immediately. Supply optional `state.interaction_log` as a JSON object keyed by numeric timestamp strings, with four numbers per entry for weight, emotion before, emotion after, and end time. The actor stage restores numeric keys and tuples for Talk. Sparse social records begin at neutral standing and preserve their other saved fields. The actor stage rejects unresolved endpoints, duplicate directions, and malformed history. The historical bond follows the graph’s 0–100 range. Other relationship kinds stay in the paused controller's detached handoff. Restoring partner references remains a separate part of #104.
 - #105 installs economic timing, account and production state, and replay guards. Actor money and investments are available to live goal conditions.
 - #756 installs full calendar, RNG, event, memory and scheduler state and owns portable activation. Each staged actor has a local basic memory service for new activity.
 - #757 verifies save, shutdown, restart, and continuation through the public boundary using the full assemblage. Structured personal history, explicit preferences and banking are tracked in #140–#142.

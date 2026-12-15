@@ -17,6 +17,8 @@ from functools import lru_cache
 import importlib
 import numpy as np
 
+PARTNER_EDGE_TYPE = "partner"
+
 
 # Utility functions for social calculations
 @lru_cache(maxsize=1024)
@@ -809,6 +811,8 @@ class SocialModel:
         try:
             if hasattr(self.world_state, 'neighbors'):
                 return list(self.world_state.neighbors(node))
+            elif hasattr(self.world_state, 'get_neighbors'):
+                return self.world_state.get_neighbors(node)
             elif hasattr(self.world_state, 'G'):
                 return list(self.world_state.G.neighbors(node))
         except:
@@ -830,24 +834,30 @@ class SocialModel:
         return neighbors
         
     def _has_edge(self, node1, node2):
-        """Check if edge exists between two nodes."""
-        if hasattr(self.world_state, 'has_edge'):
-            return self.world_state.has_edge(node1, node2)
-        elif hasattr(self.world_state, 'G'):
-            return self.world_state.G.has_edge(node1, node2)
-        return False
-        
+        return self._relationship_attributes(node1, node2) is not None
+
     def _get_edge_attributes(self, node1, node2):
-        """Get all edge attributes between two nodes."""
-        if hasattr(self.world_state, 'get_edge_data'):
-            data = self.world_state.get_edge_data(node1, node2)
-            return self._normalize_edge_attributes(data)
-        elif hasattr(self.world_state, 'G'):
-            if self.world_state.G.has_edge(node1, node2):
-                return self._normalize_edge_attributes(
-                    self.world_state.G.get_edge_data(node1, node2)
-                )
-        return {}
+        """Read a detached view of the pair's social edge."""
+        return dict(self._relationship_attributes(node1, node2) or {})
+
+    def _relationship_attributes(self, node1, node2):
+        """Select the live social edge for either graph adapter."""
+        state = self.world_state
+        if hasattr(state, '_relationship_key'):
+            key = state._relationship_key(node1, node2)
+            return None if key is None else state.G[node1][node2][key]
+
+        graph = getattr(state, 'G', getattr(state, 'graph', None))
+        get_edge_data = getattr(graph, 'get_edge_data', None) or getattr(state, 'get_edge_data', None)
+        if get_edge_data is None:
+            return None
+        data = get_edge_data(node1, node2)
+        if data is None or data.get('type') == PARTNER_EDGE_TYPE:
+            return None
+        if data and all(isinstance(value, dict) for value in data.values()):
+            key, attrs = self._select_relationship_edge(data)
+            return None if key is None else attrs
+        return data
         
     def _get_edge_attribute(self, node1, node2, attr_name):
         """Get specific edge attribute."""
@@ -856,45 +866,18 @@ class SocialModel:
         
     def _set_edge_attribute(self, node1, node2, attr_name, value):
         """Set specific edge attribute."""
-        if hasattr(self.world_state, 'G') and self.world_state.G.has_edge(node1, node2):
-            edge_data = self.world_state.G.get_edge_data(node1, node2)
-            normalized = self._coerce_edge_mapping(edge_data)
-            edge_key, _ = self._select_relationship_edge(normalized)
-            if edge_key is not None:
-                self.world_state.G[node1][node2][edge_key][attr_name] = value
-            else:
-                self.world_state.G[node1][node2][attr_name] = value
+        attrs = self._relationship_attributes(node1, node2)
+        if attrs is not None:
+            attrs[attr_name] = value
             
     def _get_node_attributes(self, node):
         """Get all node attributes."""
         if hasattr(self.world_state, 'nodes'):
             return self.world_state.nodes.get(node, {})
+        elif hasattr(self.world_state, 'get_node_attributes'):
+            return self.world_state.get_node_attributes(node)
         elif hasattr(self.world_state, 'G'):
             return self.world_state.G.nodes.get(node, {})
-        return {}
-
-    def _normalize_edge_attributes(self, edge_data):
-        """Flatten graph edge data across Graph and MultiGraph backends."""
-        normalized = self._coerce_edge_mapping(edge_data)
-        if not normalized:
-            return {}
-
-        edge_key, nested = self._select_relationship_edge(normalized)
-        if edge_key is not None:
-            return nested
-
-        return normalized
-
-    def _coerce_edge_mapping(self, edge_data):
-        """Convert graph edge data to a plain dictionary when possible."""
-        if not edge_data:
-            return {}
-
-        try:
-            return dict(edge_data)
-        except Exception:
-            if isinstance(edge_data, dict):
-                return edge_data
         return {}
 
     def _select_relationship_edge(self, edge_data):
@@ -928,5 +911,6 @@ class SocialModel:
                 str(edge_key),
             )
 
-        edge_key, attrs = max(edge_data.items(), key=edge_score)
-        return edge_key, dict(attrs)
+        social_edges = (item for item in edge_data.items()
+                        if item[0] != PARTNER_EDGE_TYPE and item[1].get("type") != PARTNER_EDGE_TYPE)
+        return max(social_edges, key=edge_score, default=(None, {}))

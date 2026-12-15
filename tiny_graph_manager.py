@@ -93,7 +93,8 @@ except ImportError:
 from tiny_time_manager import GameTimeManager as tiny_time_manager
 import importlib
 from social_model import (
-    SocialModel, relationship_strength_fraction, relationship_strength_points, relationship_strength_scale,
+    PARTNER_EDGE_TYPE, SocialModel, relationship_strength_fraction, relationship_strength_points,
+    relationship_strength_scale,
 )
 
 # Import the new GOAP evaluator
@@ -738,6 +739,7 @@ class _GraphManagerSingleton(type):
 
 
 class GraphManager(metaclass=_GraphManagerSingleton):
+    PARTNER_EDGE = PARTNER_EDGE_TYPE
     _instance = None
 
     @classmethod
@@ -1152,10 +1154,10 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         if typed is not None or edge_type != "character_character":
             return typed
         legacy = {key: values for key, values in edges.items()
-                  if key in ("friend", "friendship") or values.get("type") in ("friend", "friendship")
-                  or "relationship_type" in values
-                  or (values.get("type") is None
-                      and ({"trust", "emotional"} & values.keys()))}
+                  if key != self.PARTNER_EDGE and values.get("type") != self.PARTNER_EDGE
+                  and (key in ("friend", "friendship") or values.get("type") in ("friend", "friendship")
+                       or "relationship_type" in values
+                       or (values.get("type") is None and ({"trust", "emotional"} & values.keys())))}
         key, _ = self.social_model._select_relationship_edge(legacy)
         return key
 
@@ -3241,6 +3243,40 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             if key is not None and self.G.nodes[neighbor].get("type") == "character":
                 yield neighbor, self.G[character][neighbor][key]
 
+    def _outgoing_partner_edges(self, character):
+        for other, edges in self.G[character].items():
+            if self.PARTNER_EDGE in edges:
+                yield other, edges[self.PARTNER_EDGE]
+
+    def get_character_partners(self, character):
+        """Return canonical outgoing partners with detached metadata."""
+        actor = self.resolve_node(character, "character")
+        return {other: copy.deepcopy(edge["state"])
+                for other, edge in self._outgoing_partner_edges(actor)}
+
+    def set_character_partner(self, source, target, *, state=None):
+        """Set a directed partnership without changing the pair's social standing."""
+        actor = self.resolve_node(source, "character")
+        other = self.resolve_node(target, "character")
+        if actor is other:
+            raise ValueError("A partner must be a distinct actor")
+        state = {} if state is None else state
+        if type(state) is not dict or type(state.get("exclusive", False)) is not bool:
+            raise ValueError("Partner state requires a boolean exclusive flag when supplied")
+        if state.get("exclusive") and any(
+            partner is not other and edge["state"].get("exclusive")
+            for partner, edge in self._outgoing_partner_edges(actor)
+        ):
+            raise ValueError("An actor can have only one outgoing exclusive partner")
+        self.G.add_edge(actor, other, key=self.PARTNER_EDGE, type=self.PARTNER_EDGE,
+                        state=copy.deepcopy(state))
+
+    def remove_character_partner(self, source, target):
+        actor = self.resolve_node(source, "character")
+        other = self.resolve_node(target, "character")
+        if self.G.has_edge(actor, other, key=self.PARTNER_EDGE):
+            self.G.remove_edge(actor, other, key=self.PARTNER_EDGE)
+
     def get_social_networks(self):
         """Project each registered villager's directed relationships."""
         return {
@@ -3518,11 +3554,12 @@ class GraphManager(metaclass=_GraphManagerSingleton):
 
         character = self.resolve_node(character_name, 'character')
         possible_actions = []
-        outgoing = set(self.G.successors(character))
-        incoming_partners = (actor for actor in self.G.predecessors(character)
-                             if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
-                             and self._relationship_key(actor, character) is not None)
-        for neighbor in (*self.G.successors(character), *incoming_partners):
+        outgoing = {neighbor: None for neighbor, edges in self.G[character].items()
+                    if any(key != self.PARTNER_EDGE for key in edges)}
+        incoming_social = (actor for actor in self.G.predecessors(character)
+                           if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
+                           and self._relationship_key(actor, character) is not None)
+        for neighbor in (*outgoing, *incoming_social):
             node_type = self.G.nodes[neighbor].get("type")
             if node_type not in {"character", "location", "object", "item", "event"}:
                 continue
