@@ -92,7 +92,9 @@ except ImportError:
     np = MockNumpy()
 from tiny_time_manager import GameTimeManager as tiny_time_manager
 import importlib
-from social_model import SocialModel
+from social_model import (
+    SocialModel, relationship_strength_fraction, relationship_strength_points, relationship_strength_scale,
+)
 
 # Import the new GOAP evaluator
 from goap_evaluator import GoapEvaluator, WorldState
@@ -1029,13 +1031,13 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         char1,
         char2,
         relationship_type=0,
-        strength=0,
-        emotional_impact=0,
-        trust=0,
+        strength=None,
+        emotional_impact=None,
+        trust=None,
         impact_factor=1,
         impact_value=0.01,
         edge_type="character_character",
-        interaction_log={},
+        interaction_log=None,
         romance_compatibility=0,
         romanceable=True,
         romance_interest=False,
@@ -1044,18 +1046,29 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         # Interaction log format: {timestamp: (interaction_weight, emotional_impact_before, emotional_impact_after, timestamp_end)}
         # Example: {1627680000: (3.1, 0.5215, 0.5915), 1627681000: (0.6, -0.2, -0.15)}
 
-        trust = update_trust()
+        if self._relationship_key(char1, char2, edge_type) is not None:
+            return self.update_character_character_edge(
+                char1, char2, impact_factor, impact_value,
+                relationship_type=relationship_type or None, strength=strength,
+                emotional_impact=emotional_impact, trust=trust, edge_type=edge_type,
+                interaction_log=interaction_log,
+            )
+        strength = 0 if strength is None else strength
+        scale = relationship_strength_scale({"strength": strength})
+        strength_fraction = relationship_strength_fraction({"strength": strength, "strength_scale": scale})
+        emotional_impact = 0 if emotional_impact is None else emotional_impact
+        trust = update_trust() if trust is None else trust
         emotional_impact_before = emotional_impact
         emotional_impact_after = update_emotional_impact(
-            impact_value,
-            "positive" if (impact_value > 0) else "negative",
+            abs(impact_value),
+            "positive" if impact_value > 0 else "negative",
             0,
             emotional_impact_before,
             trust,
             impact_factor,
         )
         historical = 0
-        if interaction_log == {}:
+        if not interaction_log:
             interaction_frequency = 0
             interaction_log = {
                 datetime.now().timestamp(): (
@@ -1070,7 +1083,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 char2,
                 emotional_impact_after,
                 interaction_frequency,
-                strength,
+                strength_fraction,
                 trust,
                 historical,
             )
@@ -1084,23 +1097,6 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             days_known = (time.time() - earliest_timestamp) / (24 * 3600)
             historical = cached_sigmoid_relationship_scale_approx_optimized(days_known)
 
-        if self.G.has_edge(char1, char2):
-
-            self.update_character_character_edge(
-                char1,
-                char2,
-                impact_factor,
-                impact_value,
-                relationship_type,
-                strength,
-                historical,
-                emotional_impact_after,
-                interaction_frequency,
-                trust,
-                edge_type,
-                interaction_log,
-            )
-            return
         romance_compatibility = self.calculate_romance_compatibility(
             char1, char2, historical
         )
@@ -1110,7 +1106,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             romance_compatibility,
             romance_value,
             relationship_type,
-            strength,
+            strength_fraction,
             historical,
             trust,
             interaction_frequency,
@@ -1121,7 +1117,8 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             char2,
             type=edge_type,
             relationship_type=relationship_type,  # This is a string representing the type of relationship (e.g., friend, family, colleague, antagonist, rival, enemy).
-            strength=strength,  # This is a float between 0 and 1 representing the strength of the relationship. 0 is weak, 1 is strong.
+            strength=strength,
+            strength_scale=scale,
             historical=historical,  # This is a value representing the length of the relationship in time. It
             emotional=emotional_impact_after,  # This is a float between -1 and 1 representing the emotional impact of the relationship over time. -1 is negative, 0 is neutral, 1 is positive.
             interaction_frequency=interaction_frequency,  # This is a float representing how often the characters interact with each other.
@@ -1133,7 +1130,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 char1,
                 char2,
                 relationship_type,
-                strength,
+                strength_fraction,
                 historical,
                 trust,
                 emotional_impact,
@@ -1147,66 +1144,75 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             interaction_log=interaction_log,
         )
 
+    def _relationship_key(self, source, target, edge_type="character_character"):
+        edges = self.G.get_edge_data(source, target, default={})
+        if edge_type in edges:
+            return edge_type
+        typed = next((key for key, values in edges.items() if values.get("type") == edge_type), None)
+        if typed is not None or edge_type != "character_character":
+            return typed
+        legacy = {key: values for key, values in edges.items()
+                  if key in ("friend", "friendship") or values.get("type") in ("friend", "friendship")
+                  or "relationship_type" in values
+                  or (values.get("type") is None
+                      and ({"trust", "emotional"} & values.keys()))}
+        key, _ = self.social_model._select_relationship_edge(legacy)
+        return key
+
     def update_character_character_edge(
-        self,
-        char1,
-        char2,
-        impact_factor,
-        impact_value,
-        relationship_type=None,
-        strength=None,
-        historical=None,
-        emotional_impact=None,
-        trust=None,
-        edge_type="character_character",
-        interaction_log=None,  # dict of interactions like: {day: (interaction_weight, emotional_impact)}
+        self, char1, char2, impact_factor, impact_value, relationship_type=None,
+        strength=None, historical=None, emotional_impact=None, trust=None,
+        edge_type="character_character", interaction_log=None, trust_delta=0,
     ):
-
-        interaction_frequency = calculate_interaction_frequency_combined(
-            interaction_log, time.time()
-        )  # find earliest timestamp in interaction_log
-        earliest_timestamp = min(interaction_log.keys())
-        # calculate how many days have passed since the earliest interaction
-        days_known = (time.time() - earliest_timestamp) / (24 * 3600)
-        historical = cached_sigmoid_relationship_scale_approx_optimized(days_known)
-        if not self.G.has_edge(char1, char2):
-
-            self.add_character_character_edge(
-                char1,
-                char2,
-                relationship_type,
-                strength,
-                historical,
-                emotional_impact,
-                trust,
-                impact_factor=impact_factor,
-                impact_value=impact_value,
+        key = self._relationship_key(char1, char2, edge_type)
+        if key is None:
+            return self.add_character_character_edge(
+                char1, char2, relationship_type=relationship_type or 0,
+                strength=strength, emotional_impact=emotional_impact, trust=trust,
+                impact_factor=impact_factor, impact_value=impact_value, edge_type=edge_type,
                 interaction_log=interaction_log,
             )
-            return
-        emotional_impact_before = emotional_impact
-        emotional_impact_after = update_emotional_impact(
-            impact_value,
-            "positive" if (impact_value > 0) else "negative",
-            emotional_impact,
-            trust,
-            impact_factor,
-        )
 
-        if relationship_type:
-            self.G[char1][char2]["relationship_type"] = relationship_type
-        if strength:
-            self.G[char1][char2]["strength"] = strength
-        if historical:
-            self.G[char1][char2]["historical"] = historical
-        if emotional_impact_after:
-            self.G[char1][char2]["emotional_impact"] = emotional_impact
-        if interaction_frequency:
-            self.G[char1][char2]["interaction_frequency"] = interaction_frequency
-        if trust:
-            self.G[char1][char2]["trust"] = trust
-        if interaction_log:
-            self.G[char1][char2]["interaction_log"] = interaction_log
+        edge = self.G[char1][char2][key]
+        now = datetime.now().timestamp()
+        history = dict(edge.get("interaction_log", {}) if interaction_log is None else interaction_log)
+        if historical is None:
+            days_known = max(0, now - min(history, default=now)) / 86400
+            historical = max(edge.get("historical", 0),
+                             cached_sigmoid_relationship_scale_approx_optimized(days_known))
+        interaction_count = max(edge.get("interaction_count", 0), len(history))
+        before = edge.get("emotional", 0) if emotional_impact is None else emotional_impact
+        if trust is None:
+            trust = edge.get("trust", .5)
+            if trust_delta:
+                trust = max(0, min(1, trust + trust_delta))
+            elif impact_value:
+                trust = update_trust(historical=historical, trust=trust, betrayal=impact_value < 0)
+        after = update_emotional_impact(
+            abs(impact_value), "positive" if impact_value > 0 else "negative",
+            historical, before, trust, impact_factor,
+        ) if impact_value else before
+        scale = relationship_strength_scale(edge)
+        if "strength" not in edge and "strength_scale" not in edge:
+            scale = 100
+        if strength is None:
+            standing = edge.get("strength", .5 * scale)
+            strength = max(0, min(scale, standing + scale * impact_value / 10))
+        else:
+            strength = max(0, min(scale, strength))
+        if interaction_log is None:
+            while now in history:
+                now = math.nextafter(now, math.inf)
+            history[now] = (impact_factor, before, after, now)
+            interaction_count += 1
+        frequency = calculate_interaction_frequency_combined(history, now)
+        edge.update(
+            relationship_type=edge.get("relationship_type", "acquaintance")
+            if relationship_type is None else relationship_type,
+            strength=strength, strength_scale=scale, historical=historical, emotional=after, trust=trust,
+            interaction_log=history, interaction_count=interaction_count, interaction_frequency=frequency,
+        )
+        return True
 
     def calculate_dynamic_weights(self, historical):
         """
@@ -1245,61 +1251,16 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         )
 
     def calc_distance_cost(self, distance, char1, char2):
-        # Distance cost calculation
-        # Distance cost is calculated as a function of the distance between two characters.
-        # The cost is higher for characters that are further apart.
-        # The cost is lower for characters that are closer together.
-        # The cost is also influenced by the characters' energy levels, with higher energy levels resulting in lower costs.
-        # The cost is also influenced by the characters' relationship strength, with stronger relationships resulting in lower costs.
-        # The cost is also influenced by the characters' trust levels, with higher trust levels resulting in lower costs.
-        # The cost is also influenced by the characters' emotional states, with more positive emotional states resulting in lower costs.
-        # The cost is also influenced by the characters' interaction frequencies, with higher interaction frequencies resulting in lower costs.
-        # The cost is also influenced by the characters' historical relationship lengths, with longer relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship types, with more positive relationship types resulting in lower costs.
-        # The cost is also influenced by the characters' relationship impact factors, with higher impact factors resulting in lower costs.
-        # The cost is also influenced by the characters' relationship emotional impacts, with more positive emotional impacts resulting in lower costs.
-        # The cost is also influenced by the characters' relationship trust levels, with higher trust levels resulting in lower costs.
-        # The cost is also influenced by the characters' relationship strengths, with stronger relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship historical lengths, with longer relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship interaction frequencies, with higher interaction frequencies resulting in lower costs.
-        # The cost is also influenced by the characters' relationship interaction logs, with more positive interactions resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance interests, with more positive interests resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance values, with higher values resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance interests, with more positive interests resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance values, with higher values resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        assert self.G.has_node(char1) and self.G.has_node(char2)
-        if not self.G.has_edge(char1, char2):
-            return distance * 1.0
-        return (
-            distance
-            * (1 - self.G.nodes[char1].get('energy', char1.energy) / 100.0)
-            * (1 - self.G.nodes[char2].get('energy', char2.energy) / 100.0)
-            * (1 - self.G[char1][char2]["strength"])
-            * (1 - self.G[char1][char2]["trust"])
-            * (1 - self.G[char1][char2]["emotional"])
-            * (1 - self.G[char1][char2]["interaction_frequency"])
-            * (1 - self.G[char1][char2]["historical"])
-            * (1 - self.G[char1][char2]["relationship_type"])
-            * (1 - self.G[char1][char2]["impact_factor"])
-            * (1 - self.G[char1][char2]["emotional_impact"])
-            * (1 - self.G[char1][char2]["trust"])
-            * (1 - self.G[char1][char2]["strength"])
-            * (1 - self.G[char1][char2]["historical"])
-            * (1 - self.G[char1][char2]["interaction_frequency"])
-            * (1 - self.G[char1][char2]["interaction_log"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-        )
+        """Adjust travel cost using the directed relationship, when it exists."""
+        key = self._relationship_key(char1, char2)
+        if key is None:
+            return distance
+        edge = self.G[char1][char2][key]
+        energy1 = self.G.nodes[char1].get("energy", char1.energy) / 100
+        energy2 = self.G.nodes[char2].get("energy", char2.energy) / 100
+        return (distance * (1 - energy1) * (1 - energy2)
+                * (1 - relationship_strength_fraction(edge)) * (1 - edge.get("trust", 0))
+                * (1 - edge.get("emotional", 0)))
 
     def calculate_locations_between_nodes(self, node1, node2):
         locs = [n for n in self.G.nodes if self.G.nodes[n]["type"] == "location"]
@@ -2786,17 +2747,18 @@ class GraphManager(metaclass=_GraphManagerSingleton):
             status = graph_manager.check_friendship_status('char1', 'char2')
             print("Friendship status:", status)
         """
-        if self.G.has_edge(char1, char2):
-            emotional = self.G[char1][char2].get("emotional_impact", 0)
-            historical = self.G[char1][char2].get("historical", 0)
-            trust = self.G[char1][char2].get("trust", 0)
-            strength = self.G[char1][char2].get("strength", 0)
-            # Example logic to determine friendship status
+        key = self._relationship_key(char1, char2)
+        if key is not None:
+            edge = self.G[char1][char2][key]
+            emotional = 100 * edge.get("emotional", 0)
+            historical = edge.get("historical", 0)
+            trust = 100 * edge.get("trust", 0)
+            strength = relationship_strength_points(edge)
             if emotional > 50 and historical > 50 and trust > 50 and strength > 50:
                 return "friends"
-            elif emotional < 25 and historical < 25 and trust < 25 and strength < 25:
+            if emotional < 25 and historical < 25 and trust < 25 and strength < 25:
                 return "adversaries"
-            elif emotional > 35 or historical > 35 or trust > 35 or strength > 35:
+            if emotional > 35 or historical > 35 or trust > 35 or strength > 35:
                 return "acquaintances"
         return "neutral"
 
@@ -3273,123 +3235,46 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         )
 
     # Social Network Management Methods (Single Source of Truth)
+    def _outgoing_relationships(self, character):
+        for neighbor in self.G.successors(character):
+            key = self._relationship_key(character, neighbor)
+            if key is not None and self.G.nodes[neighbor].get("type") == "character":
+                yield neighbor, self.G[character][neighbor][key]
+
     def get_social_networks(self):
-        """
-        Get social network data in the format expected by GameplayController.
-        This ensures GraphManager is the single source of truth for social data.
-        
-        Returns:
-            dict: Social network data with relationships and metadata
-        """
-        try:
-            relationships = {}
-            
-            # Get all character nodes and their relationships
-            for char_node in self.characters.values():
-                char_id = getattr(char_node, 'uuid', getattr(char_node, 'name', str(char_node)))
-                relationships[char_id] = {}
-                
-                # Get relationships from graph edges
-                if char_node in self.G.nodes:
-                    for neighbor in self.G.neighbors(char_node):
-                        if self.G.nodes[neighbor].get('type') == 'character':
-                            neighbor_id = getattr(neighbor, 'uuid', getattr(neighbor, 'name', str(neighbor)))
-                            
-                            # Get relationship strength from edge attributes
-                            edge_data = self.G.get_edge_data(char_node, neighbor, {})
-                            strength = edge_data.get('strength', 50)  # Default to neutral
-                            emotional = edge_data.get('emotional', 0)
-                            trust = edge_data.get('trust', 0.5)
-                            
-                            # Convert to 0-100 scale expected by GameplayController
-                            # Scale factor: normalizes combined relationship metrics (strength + emotional + trust)
-                            # from their typical 0-3 combined range to a 0-100 score (100/3 ≈ 33.33)
-                            RELATIONSHIP_SCALE_FACTOR = 33.33
-                            relationship_score = int((strength + abs(emotional) + trust) * RELATIONSHIP_SCALE_FACTOR)
-                            relationship_score = max(0, min(100, relationship_score))
-                            
-                            relationships[char_id][neighbor_id] = relationship_score
-            
-            return {
-                "relationships": relationships,
-                "last_update": self._get_current_time()
-            }
-            
-        except Exception as e:
-            logging.error(f"Error getting social networks from GraphManager: {e}")
-            return {"relationships": {}, "last_update": self._get_current_time()}
+        """Project each registered villager's directed relationships."""
+        return {
+            "relationships": {
+                actor.uuid: {other.uuid: relationship_strength_points(edge)
+                             for other, edge in self._outgoing_relationships(actor)}
+                for actor in self.characters.values()
+            },
+            "last_update": self._get_current_time(),
+        }
 
     def update_social_relationships(self, dt):
-        """
-        Update social relationships over time using GraphManager's centralized state.
-        This replaces the separate social network updates in GameplayController.
-        
-        Args:
-            dt: Delta time for relationship decay calculations
-        """
-        try:
-            # Get all character-character edges and apply time-based decay
-            for char1 in self.characters.values():
-                if char1 not in self.G.nodes:
-                    continue
-                    
-                for char2 in self.G.neighbors(char1):
-                    if (char2 in self.characters.values() and 
-                        self.G.nodes[char2].get('type') == 'character' and
-                        self.G.has_edge(char1, char2)):
-                        
-                        edge_data = self.G[char1][char2]
-                        
-                        # Apply slow decay towards neutral values
-                        if 'emotional' in edge_data:
-                            current_emotional = edge_data['emotional']
-                            if current_emotional > 0:
-                                edge_data['emotional'] = max(0, current_emotional - 0.1 * dt)
-                            elif current_emotional < 0:
-                                edge_data['emotional'] = min(0, current_emotional + 0.1 * dt)
-                        
-                        # Update interaction frequency decay
-                        if 'interaction_frequency' in edge_data:
-                            current_freq = edge_data['interaction_frequency']
-                            edge_data['interaction_frequency'] = max(0, current_freq - 0.05 * dt)
-                            
-        except Exception as e:
-            logging.error(f"Error updating social relationships in GraphManager: {e}")
+        """Move standing toward neutral and fade recent recorded effects."""
+        for actor in self.characters.values():
+            for _, edge in self._outgoing_relationships(actor):
+                if "strength" in edge:
+                    scale = relationship_strength_scale(edge)
+                    edge["strength_scale"] = scale
+                    strength = edge["strength"]
+                    neutral, step = .5 * scale, .001 * dt * scale
+                    edge["strength"] = max(neutral, strength - step) if strength > neutral else min(neutral, strength + step)
+                if "emotional" in edge:
+                    emotional = edge["emotional"]
+                    edge["emotional"] = min(0, emotional + .1 * dt) if emotional < 0 else max(0, emotional - .1 * dt)
+                if "interaction_frequency" in edge:
+                    edge["interaction_frequency"] = max(0, edge["interaction_frequency"] - .05 * dt)
 
     def get_character_relationships(self, character):
-        """
-        Get all relationships for a specific character from GraphManager.
-        
-        Args:
-            character: Character object or identifier
-            
-        Returns:
-            dict: Dictionary of relationships with other characters
-        """
-        try:
-            char_id = getattr(character, 'uuid', getattr(character, 'name', str(character)))
-            relationships = {}
-            
-            if character in self.G.nodes:
-                for neighbor in self.G.neighbors(character):
-                    if self.G.nodes[neighbor].get('type') == 'character':
-                        neighbor_id = getattr(neighbor, 'uuid', getattr(neighbor, 'name', str(neighbor)))
-                        
-                        # Get relationship data from edge
-                        edge_data = self.G.get_edge_data(character, neighbor, {})
-                        relationships[neighbor_id] = {
-                            'strength': edge_data.get('strength', 50),
-                            'emotional': edge_data.get('emotional', 0),
-                            'trust': edge_data.get('trust', 0.5),
-                            'relationship_type': edge_data.get('relationship_type', 'acquaintance'),
-                            'interaction_frequency': edge_data.get('interaction_frequency', 0)
-                        }
-            
-            return relationships
-            
-        except Exception as e:
-            logging.error(f"Error getting character relationships from GraphManager: {e}")
-            return {}
+        actor = self.resolve_node(character, "character")
+        defaults = {"emotional": 0, "trust": 0, "relationship_type": "unknown",
+                    "interaction_frequency": 0}
+        return {other.uuid: {"strength": relationship_strength_points(values),
+                             **{name: values.get(name, default) for name, default in defaults.items()}}
+                for other, values in self._outgoing_relationships(actor)}
 
     def initialize_character_relationships(self, characters):
         """
@@ -3410,7 +3295,7 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 for char2 in character_list[i+1:]:
                     if char1 != char2 and char1 in self.G.nodes and char2 in self.G.nodes:
                         # Only create edge if it doesn't exist
-                        if not self.G.has_edge(char1, char2):
+                        if self._relationship_key(char1, char2) is None:
                             # Create initial relationship with random values
                             import random
                             initial_strength = random.randint(30, 70)
@@ -3628,10 +3513,16 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         return utility
 
     def get_possible_actions(self, character_name):
-        """Return interactions offered by adjacent entities, preserving the Action."""
+        """Return executable interactions offered by adjacent entities."""
+        from actions import TalkAction
+
         character = self.resolve_node(character_name, 'character')
         possible_actions = []
-        for neighbor in self.G.neighbors(character):
+        outgoing = set(self.G.successors(character))
+        incoming_partners = (actor for actor in self.G.predecessors(character)
+                             if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
+                             and self._relationship_key(actor, character) is not None)
+        for neighbor in (*self.G.successors(character), *incoming_partners):
             node_type = self.G.nodes[neighbor].get("type")
             if node_type not in {"character", "location", "object", "item", "event"}:
                 continue
@@ -3640,6 +3531,12 @@ class GraphManager(metaclass=_GraphManagerSingleton):
                 continue
             actions = interactions(character) if node_type == "location" else interactions()
             for action in actions:
+                if neighbor not in outgoing and action.name != "Talk":
+                    continue  # An incoming relationship offers conversation in either direction.
+                if node_type == "character" and neighbor is not character and action.name == "Talk":
+                    effects = [dict(effect) for effect in action.effects if "attribute" in effect]
+                    action = TalkAction(character, neighbor, preconditions=action.preconditions,
+                                        effects=effects, cost=action.cost, graph_manager=self)
                 possible_actions.append({
                     "action": action, "name": action.name, "cost": action.cost,
                     "effects": action.effects, "preconditions": action.preconditions,

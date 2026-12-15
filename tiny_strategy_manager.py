@@ -33,6 +33,7 @@ from actions import (Action, BuyFoodAction, DropItemAction, EatAction as OwnedEa
 import logging
 import time
 import random
+import re
 import math
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -979,6 +980,7 @@ class StrategyManager:
             cost=0.1,
             graph_manager=self.graph_manager,
         )
+        rest_action._daily_memory_activity = "rest"
         potential_actions.append(rest_action)
         
         # Leisure activity to improve satisfaction
@@ -992,6 +994,7 @@ class StrategyManager:
             cost=0.2,
             graph_manager=self.graph_manager,
         )
+        leisure_action._daily_memory_activity = "leisure activity"
         potential_actions.append(leisure_action)
         
         # Exercise to improve energy and satisfaction
@@ -1236,6 +1239,38 @@ class StrategyManager:
         """Resolve UUID/exact name first; accept a casefold alias only if unique."""
         return resolve_registered_actor(self.graph_manager, identifier)
 
+    @staticmethod
+    def _remembered_daily_activity(actor):
+        """Read the latest important successful experience with a daily action."""
+        recall = getattr(actor, "recall_recent_memories", None)
+        if recall is None:
+            return None
+        try:
+            memories = tuple(recall() or ())
+        except WorldIntegrityError:
+            raise
+        except (AttributeError, TypeError, ValueError, RuntimeError) as error:
+            logger.debug("Could not read optional daily preferences for %s: %s", actor.name, error)
+            return None
+        for memory in reversed(memories):
+            score = getattr(memory, "importance_score", None)
+            description = getattr(memory, "description", None)
+            if (type(score) not in (int, float) or not 7 < score < math.inf
+                    or not isinstance(description, str)):
+                continue
+            outcome = re.fullmatch(r"(rest|leisure activity) was (?:a success|successful)[.!]?",
+                                   description.strip().casefold())
+            if outcome:
+                return outcome.group(1)
+        return None
+
+    def _daily_memory_candidate(self, actor, candidates):
+        activity = self._remembered_daily_activity(actor)
+        if activity is None:
+            return None
+        return next((action for action in candidates
+                     if getattr(action, "_daily_memory_activity", None) == activity), None)
+
     def create_daily_request(self, character):
         actor = self.resolve_actor(character)
         return PlanRequest(actor.uuid, self._goal_for_event_type('new_day'),
@@ -1422,11 +1457,18 @@ class StrategyManager:
                     continue
                 if key not in excluded_action_keys:
                     candidates.append(action)
-            result = (self.handle_plan_execution_failure(actor, request.goal, failed_action, actions=candidates)
-                      if failed_action is not None else self.plan_for_goal(actor, request.goal, actions=candidates))
+            preferred = (self._daily_memory_candidate(actor, candidates)
+                         if request.source in ('daily', 'event:new_day') else None)
+            preference = {"preferred_first_action": preferred} if preferred is not None else {}
+            result = (self.handle_plan_execution_failure(
+                          actor, request.goal, failed_action, actions=candidates, **preference)
+                      if failed_action is not None else
+                      self.plan_for_goal(actor, request.goal, actions=candidates, **preference))
             if result is None:
                 return PlanProposal(request, 'NO_PLAN', reason='No sequence within planner bounds')
             return PlanProposal(request, 'PLAN' if result else 'SATISFIED', tuple(result))
+        except WorldIntegrityError:
+            raise
         except Exception as error:
             logger.warning('Planning request %s failed: %s', request.request_id, error)
             return PlanProposal(request, 'ERROR', reason=f'{type(error).__name__}: {error}')
@@ -1899,7 +1941,8 @@ class StrategyManager:
     def _handle_generic_event(self, event, character):
         return self._plan_event('generic', character)
 
-    def plan_for_goal(self, character, goal, actions=None, current_state=None) -> list[Action] | None:
+    def plan_for_goal(self, character, goal, actions=None, current_state=None, *,
+                      preferred_first_action=None, use_daily_memory=False) -> list[Action] | None:
         """Return a full validated sequence, [] when satisfied, or None within bounds.
 
         Required Goal/state errors propagate. Utility-selected immediate actions
@@ -1915,15 +1958,20 @@ class StrategyManager:
         if self.goap_planner._goal_satisfied(goal, self.goap_planner._planning_snapshot(state)):
             return []
         candidates = self._get_planning_actions(actor) if actions is None else actions
-        return self.goap_planner.plan_actions(actor, goal, state, candidates)
+        if use_daily_memory:
+            preferred_first_action = self._daily_memory_candidate(actor, candidates)
+        preference = ({"preferred_first_action": preferred_first_action}
+                      if preferred_first_action is not None else {})
+        return self.goap_planner.plan_actions(actor, goal, state, candidates, **preference)
 
     def _plan_with_goal_and_actions(self, character, goal, actions):
         return self.plan_for_goal(character, goal, actions=actions)
 
     def plan_daily_activities(self, character) -> list[Action] | None:
-        return self.plan_for_goal(character, self._goal_for_event_type('new_day'))
+        return self.plan_for_goal(character, self._goal_for_event_type('new_day'), use_daily_memory=True)
 
-    def handle_plan_execution_failure(self, character, goal, failed_action, actions=None) -> list[Action] | None:
+    def handle_plan_execution_failure(self, character, goal, failed_action, actions=None, *,
+                                      preferred_first_action=None) -> list[Action] | None:
         """One fresh bounded search for the original goal after an actual failure.
 
         A failed action may have partially written state; never reuse the old
@@ -1931,7 +1979,9 @@ class StrategyManager:
         """
         actor, _ = _resolve_action_entity(self.graph_manager, character, 'character')
         candidates = self._get_planning_actions(actor) if actions is None else actions
-        return self.plan_for_goal(actor, goal,
+        preference = ({"preferred_first_action": preferred_first_action}
+                      if preferred_first_action is not None else {})
+        return self.plan_for_goal(actor, goal, **preference,
                                   actions=[action for action in candidates if action is not failed_action])
 
     def get_career_actions(self, character, job_details):

@@ -170,6 +170,24 @@ def update_trust(
     return trust
 
 
+def relationship_strength_scale(attrs):
+    """Read explicit units, with a compatibility rule for unmarked legacy edges."""
+    scale = attrs.get("strength_scale")
+    if scale in (1, 100):
+        return scale
+    return 100 if attrs.get("strength", 0) > 1 else 1
+
+
+def relationship_strength_fraction(attrs, *, default=0):
+    scale = relationship_strength_scale(attrs)
+    return max(0, min(1, attrs.get("strength", default * scale) / scale))
+
+
+def relationship_strength_points(attrs):
+    scale = relationship_strength_scale(attrs)
+    return max(0, min(scale, attrs.get("strength", 0))) * (100 // scale)
+
+
 class SocialModel:
     """
     SocialModel handles all social simulation logic including relationship calculations,
@@ -678,7 +696,7 @@ class SocialModel:
             
             trust = attrs.get("trust", 0)
             emotional = attrs.get("emotional", 0)
-            strength = attrs.get("strength", 0)
+            strength = relationship_strength_fraction(attrs)
             
             trust_values.append(trust)
             emotional_values.append(emotional)
@@ -715,7 +733,7 @@ class SocialModel:
         
         trust = attrs.get("trust", 0)
         emotional = attrs.get("emotional", 0)  
-        strength = attrs.get("strength", 0)
+        strength = relationship_strength_fraction(attrs)
         historical = attrs.get("historical", 0)
         interaction_frequency = attrs.get("interaction_frequency", 0)
         
@@ -891,8 +909,8 @@ class SocialModel:
             # character_character edge, but older or ad hoc graph fixtures may
             # only expose the same intent through relationship-shaped fields.
             probable_relationship_edge = (
-                edge_key == "character_character"
-                or attrs.get("type") == "character_character"
+                edge_key in ("character_character", "friend", "friendship")
+                or attrs.get("type") in ("character_character", "friend", "friendship")
                 or field_count > 0
             )
             # Prefer edges that look like relationship storage first, then
@@ -904,6 +922,7 @@ class SocialModel:
                 probable_relationship_edge,
                 attrs.get("type") == "character_character",
                 edge_key == "character_character",
+                edge_key in ("friend", "friendship") or attrs.get("type") in ("friend", "friendship"),
                 "relationship_type" in attrs,
                 field_count,
                 str(edge_key),

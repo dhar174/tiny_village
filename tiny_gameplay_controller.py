@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 import datetime  # Added for time-based achievement
 from copy import deepcopy
 import logging
@@ -21,7 +22,7 @@ from action_outcomes import (
     ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
     action_label, actor_identity, observation_status, observe_actor_fields, optional_label, pair_observations,
 )
-from actions import (Action, EatAction, apply_attribute_change, food_stock_key, invoke_action,
+from actions import (Action, EatAction, TalkAction, WorkAction, apply_attribute_change, food_stock_key, invoke_action,
                      owned_food_balances, resolve_registered_actor, _ATTRIBUTE_ALIASES)
 from runtime_recovery import (
     RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
@@ -29,6 +30,9 @@ from runtime_recovery import (
 
 from tiny_snapshot import (SnapshotFormatError, decode_save_document, has_snapshot_marker,
                            validate_snapshot, write_json_atomically)
+
+DEFAULT_QUEST_REWARD = {"credits": 20, "satisfaction": 15}
+
 
 # Rendering providers are bound only by an explicit visual initialization.
 pygame = None
@@ -1152,6 +1156,11 @@ class ActionResolver:
             if isinstance(action_data, Action):
                 return action_data
 
+            name = action_data.get("name") if isinstance(action_data, dict) else action_data
+            if self.graph_manager is not None and isinstance(name, str) and name.strip().casefold() == "talk":
+                target = action_data.get("target") if isinstance(action_data, dict) else None
+                return self._resolve_talk(character, target)
+
             cache_key = self._generate_cache_key(action_data, character)
             if cache_key in self.action_cache:
                 logger.debug(f"Using cached action for {cache_key}")
@@ -1186,6 +1195,21 @@ class ActionResolver:
         except Exception as e:
             logger.error(f"Error resolving action {action_data}: {e}")
             return self.get_fallback_action(character)
+
+    def _resolve_talk(self, character, target):
+        """Bind a normal Talk choice to a distinct live villager on each request."""
+        try:
+            actor = resolve_registered_actor(self.graph_manager, character)
+            if target is not None:
+                neighbor = resolve_registered_actor(self.graph_manager, target)
+                if neighbor is actor:
+                    return None
+                return TalkAction(actor, neighbor, graph_manager=self.graph_manager)
+            offers = self.graph_manager.get_possible_actions(actor)
+            return next((offer["action"] for offer in offers if isinstance(offer["action"], TalkAction)), None)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            logger.warning("Could not bind Talk: %s", error)
+            return None
 
     def _generate_cache_key(self, action_data, character):
         """Generate a cache key for action data."""
@@ -3830,6 +3854,10 @@ class GameplayController:
                 return
 
             current_time = _ticks_ms()
+            # Collection has no funded gather action in the live economy.
+            playable_types = ("social", "skill") if len(self.characters) > 1 else ("skill",)
+            templates = [template for template in self.quest_system.get("quest_templates", [])
+                         if template.get("type") in playable_types]
 
             # Generate new quests for characters with no active quests
             for char_id in self.characters.keys():
@@ -3843,19 +3871,20 @@ class GameplayController:
                         if current_time - q.get("assigned_time", 0) < 300000
                     ]
 
-                    # Assign new quest if character has none
-                    if (
-                        len(active_quests) == 0 and random.random() < 0.1
-                    ):  # 10% chance per update
-                        template = random.choice(self.quest_system["quest_templates"])
+                    # Preserve unfinished collection data until expiry and keep the
+                    # assignment slot open for a quest that can still be played.
+                    has_playable_quest = any(quest.get("type") in playable_types for quest in active_quests)
+                    if templates and not has_playable_quest and random.random() < 0.1:
+                        template = random.choice(templates)
                         quest = {
-                            "id": f"{char_id}_{current_time}",
+                            "id": str(uuid4()),
                             "name": template["name"],
                             "description": template["description"],
                             "type": template["type"],
                             "progress": 0,
                             "target": 100,
                             "assigned_time": current_time,
+                            "reward": dict(template.get("reward", DEFAULT_QUEST_REWARD)),
                         }
                         active_quests.append(quest)
                         logger.debug(
@@ -4089,6 +4118,17 @@ class GameplayController:
         elif can_search:
             self._install_proposal(execution)
 
+    def _social_quest_action(self, character):
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return None
+        quests = getattr(self, "quest_system", {}).get("active_quests", {}).get(character.uuid, [])
+        if not any(isinstance(quest, dict) and quest.get("type") == "social" for quest in quests):
+            return None
+        offer = self.action_resolver.resolve_action("Talk", character)
+        if offer is None:
+            return None
+        return TalkAction(character, offer.target, graph_manager=self.graph_manager)
+
     def _advance_character_plan(self, character, dt):
         record = self._actor_execution_record(character)
         record['accumulator'] += dt
@@ -4142,6 +4182,14 @@ class GameplayController:
             if request is not None:
                 if self._goal_is_satisfied(active, character):
                     active['phase'] = 'COMPLETE'
+                    if active['source'] == 'daily' and not pending:
+                        # A conversation commits two actors and an edge through its
+                        # own settlement after the actor-local daily goal is met.
+                        talk = self._social_quest_action(character)
+                        if talk is not None:
+                            return self._run_selected_action(
+                                talk, character, context=ActionAttemptContext('quest:social'),
+                            )
                     return True
                 if active['phase'] == 'ERROR':
                     return True
@@ -4456,7 +4504,12 @@ class GameplayController:
                                    'actions_executed' if success else 'actions_failed')
         if success and character is not None:
             self._record_action_result(outcome, 'memory', self._update_character_state_after_action, character, action)
-            self._record_action_result(outcome, 'quest', self._update_quest_progress, character, action)
+            error = self._record_action_result(
+                outcome, 'quest', self._update_quest_progress, character, action,
+            )
+            if isinstance(error, WorldIntegrityError):
+                self._halt_runtime('quest', str(error), cause=error,
+                                   attempt_id=outcome['attempt_id'], actor_id=outcome['character_id'])
         if feedback:
             self._record_action_result(outcome, 'feedback', self.provide_action_feedback,
                                        outcome['action_name'], success, outcome['character_name'])
@@ -4470,15 +4523,18 @@ class GameplayController:
 
     @staticmethod
     def _record_action_result(result, sink, record, *args, **kwargs):
+        failure = None
         try:
             if record(*args, **kwargs) is not False:
                 return
             reason = 'Sink reported failure'
         except Exception as error:
+            failure = error
             reason = f'{type(error).__name__}: {error}'
         result['sink_errors'][sink] = reason[:512]
         logger.warning("Could not record %s for action attempt %s: %s",
                        sink, result['attempt_id'], result['sink_errors'][sink])
+        return failure
 
     def _update_character_state_after_action(self, character, action):
         """Record one memory for a successfully executed action."""
@@ -4494,42 +4550,109 @@ class GameplayController:
             return False
         return True
 
+    @staticmethod
+    def _quest_key(quest):
+        if quest.get("id") is not None:
+            return ("id", quest["id"])
+        return ("legacy", quest.get("type"), quest.get("name"), quest.get("assigned_time"))
+
+    @staticmethod
+    def _quest_reward(quest):
+        from tiny_economic_simulation import credit_cents
+
+        reward = quest.get("reward", DEFAULT_QUEST_REWARD)
+        if not isinstance(reward, dict):
+            raise ValueError("Quest reward must be a mapping")
+        amount = credit_cents(reward.get("credits", 0))
+        satisfaction = reward.get("satisfaction", 0)
+        if type(satisfaction) not in (int, float) or not 0 <= satisfaction < math.inf:
+            raise ValueError("Invalid quest satisfaction reward")
+        return amount, satisfaction
+
     def _update_quest_progress(self, character, action):
-        """Update quest progress based on action execution."""
-        try:
-            if not hasattr(self, "quest_system"):
-                return
-            
-            char_id = getattr(character, 'uuid', getattr(character, 'id', character.name))
-            if char_id not in self.quest_system.get("active_quests", {}):
-                return
-            
-            active_quests = self.quest_system["active_quests"][char_id]
-            action_name = getattr(action, 'name', str(action))
-            
-            # Update quest progress based on action type
-            for quest in active_quests:
-                quest_type = quest.get('type', '')
-                if quest_type == 'collection' and 'gather' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 10)
-                elif quest_type == 'social' and 'talk' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 15)
-                elif quest_type == 'skill' and 'work' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 5)
-                
-                # Complete quest if progress reaches target
-                if quest.get('progress', 0) >= quest.get('target', 100):
-                    # Move to completed quests
-                    completed_quests = self.quest_system.get("completed_quests", {})
-                    if char_id not in completed_quests:
-                        completed_quests[char_id] = []
-                    completed_quests[char_id].append(quest)
-                    active_quests.remove(quest)
-                    logger.info(f"Quest '{quest['name']}' completed by {character.name}")
-                    
-        except Exception as e:
-            logger.warning(f"Error updating quest progress for {character.name}: {e}")
-            return False
+        """Advance qualifying quests from a settled action and pay them once."""
+        if not hasattr(self, "quest_system"):
+            return
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return  # The conserved economy episode has no quest reward funding.
+
+        actor = resolve_registered_actor(self.graph_manager, character)
+        active = self.quest_system.get("active_quests", {}).get(actor.uuid, [])
+        if not active:
+            return
+        increments = {}
+        if isinstance(action, WorkAction):
+            increments["skill"] = 5
+        elif isinstance(action, TalkAction):
+            increments["social"] = 15
+        completed = self.quest_system.setdefault("completed_quests", {}).setdefault(actor.uuid, [])
+        settled = True
+        for quest in tuple(active):
+            try:
+                key = self._quest_key(quest)
+                if any(self._quest_key(row) == key for row in completed):
+                    active.remove(quest)
+                elif quest.get("progress", 0) >= quest.get("target", 100):
+                    # Old checkpoints can contain already-finished active quests.
+                    active.remove(quest)
+                    completed.append(quest)
+                else:
+                    increment = increments.get(quest.get("type"))
+                    if increment is not None and not self._advance_quest(actor, quest, increment, active, completed):
+                        settled = False
+            except WorldIntegrityError:
+                raise
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as error:
+                logger.warning("Invalid active quest for %s: %s", actor.name, error)
+                settled = False
+        return settled
+
+    def _advance_quest(self, actor, quest, increment, active, completed):
+        amount, satisfaction = self._quest_reward(quest)
+        target, progress = quest.get("target", 100), quest.get("progress", 0)
+        advanced = min(target, progress + increment)
+        if advanced < target:
+            quest["progress"] = advanced
+            return True
+
+        effects = []
+        if amount:
+            balance = self.graph_manager.G.nodes[actor]["wealth_money"]
+            if type(balance) not in (int, float) or not 0 <= balance < math.inf:
+                raise ValueError("Invalid quest account balance")
+            awarded = Decimal(str(balance)) + Decimal(amount).scaleb(-2)
+            updated = float(awarded)
+            # Allow sub-cent float residue while requiring the intended cent delta.
+            if (not balance < updated < math.inf
+                    or abs(Decimal(str(updated)) - awarded) >= Decimal("0.005")):
+                raise ValueError("Quest balance change is not representable")
+            effects.append({"targets": ["initiator"], "attribute": "wealth_money",
+                            "change_value": f"set:{updated}"})
+        if satisfaction:
+            effects.append({"targets": ["initiator"], "attribute": "current_satisfaction",
+                            "change_value": satisfaction})
+        if effects:
+            payout = Action("Quest reward", [], effects, graph_manager=self.graph_manager)
+            if not payout.execute_atomic_for_actor(actor, self.graph_manager):
+                return False
+        quest["progress"] = advanced
+        quest["reward_paid"] = True
+        active.remove(quest)
+        completed.append(quest)
+        logger.info("Quest %r completed by %s", quest.get("name"), actor.name)
+        return True
+
+    def _retain_paid_quests(self, quests):
+        """A partial checkpoint leaves live balances in place, including past awards."""
+        for actor_id, live_rows in self.quest_system.get("completed_quests", {}).items():
+            paid = {self._quest_key(row): row for row in live_rows if row.get("reward_paid") is True}
+            if not paid:
+                continue
+            completed = quests["completed_quests"].setdefault(actor_id, [])
+            completed[:] = [row for row in completed if self._quest_key(row) not in paid]
+            completed.extend(paid.values())
+            active = quests["active_quests"].get(actor_id, [])
+            active[:] = [row for row in active if self._quest_key(row) not in paid]
 
     def process_character_turn(self, character) -> bool:
         """Compatibility entry point: observe/stage; never bypass simulation cadence."""
@@ -5457,6 +5580,12 @@ class GameplayController:
             if not valid:
                 raise SnapshotFormatError(f'Invalid partial checkpoint {path}: expected {expected}')
 
+        def require_reward(path, quest):
+            try:
+                GameplayController._quest_reward(quest)
+            except (TypeError, ValueError, ArithmeticError) as error:
+                raise SnapshotFormatError(f'Invalid partial checkpoint {path}.reward: {error}') from error
+
         sections = ('characters', 'achievements', 'statistics', 'weather', 'quest_system')
         if not any(name in game_state for name in sections):
             raise SnapshotFormatError('Unversioned file has no supported partial checkpoint sections')
@@ -5497,6 +5626,10 @@ class GameplayController:
                         for field in ('assigned_time', 'progress', 'target'):
                             if field in entry:
                                 require(f'{entry_path}.{field}', type(entry[field]) in (int, float), 'a number')
+                    if 'id' in entry:
+                        require(f'{entry_path}.id', isinstance(entry['id'], str), 'a string')
+                    if 'reward' in entry and name == 'active_quests':
+                        require_reward(entry_path, entry)
         templates = quests.get('quest_templates')
         require('quest_system.quest_templates', isinstance(templates, list) and templates, 'a non-empty array')
         for index, template in enumerate(templates):
@@ -5504,6 +5637,8 @@ class GameplayController:
             require(path, isinstance(template, dict), 'an object')
             for name in ('name', 'description', 'type'):
                 require(f'{path}.{name}', isinstance(template.get(name), str), 'a string')
+            if 'reward' in template:
+                require_reward(path, template)
 
     def save_game_state(self, filepath: str) -> bool:
         """Atomically save the current unversioned, partial same-session checkpoint."""
@@ -5563,6 +5698,7 @@ class GameplayController:
                 actor_keys = {str(actor.uuid): actor.uuid for actor in self.characters.values()}
                 quests = self._checkpoint_quest_keys(game_state['quest_system'],
                                                      lambda key: actor_keys.get(key, key))
+                self._retain_paid_quests(quests)
 
             # Career restores only onto the same registered actors. Legacy
             # checkpoints without career records retain their prior behavior.
@@ -5690,11 +5826,6 @@ class GameplayController:
                     "active_quests": {},
                     "completed_quests": {},
                     "quest_templates": [
-                        {
-                            "name": "Gather Resources", 
-                            "description": "Collect materials for the village",
-                            "type": "collection"
-                        },
                         {
                             "name": "Social Interaction",
                             "description": "Talk to other villagers", 

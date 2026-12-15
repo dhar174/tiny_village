@@ -2288,7 +2288,7 @@ class Character:
         self.beauty = 0  # fluctuates with environment
         self.community = self.set_community(community)
 
-        self.friendship_grid = self.set_friendship_grid(friendship_grid)
+        self.set_friendship_grid(friendship_grid)
         self.recent_event = self.set_recent_event(recent_event)
         self.long_term_goal = self.set_long_term_goal(long_term_goal)
 
@@ -2806,7 +2806,7 @@ class Character:
           {self.name} has the following luxury level: {self.luxury}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following success level: {self.success}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following control level: {self.control}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following hope level: {self.hope}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following happiness level: {self.happiness}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following stability level: {self.stability}.\n \
           {self.name} has the following shelter level: {self.shelter}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following beauty level: {self.beauty}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following state: {self.state}. \n \
           {self.name} has the following goals: {[goal[1].name for goal in self.goals]}.  \n \
-          {pronoun_mapper[self.pronouns][0].capitalize()} has the following needed items: {self.needed_items}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following friendship grid: {self.friendship_grid}. \n \
+          {pronoun_mapper[self.pronouns][0].capitalize()} has the following needed items: {self.needed_items}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following friendship grid: {self.get_friendship_grid()}. \n \
           {self.name} has the following id: {self.uuid}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following character actions: {[action_name.name for action_name in self.character_actions]}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following possible interactions: {[action_name.name for action_name in self.possible_interactions]}.\n \
           {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following romantic relationships: {self.romantic_relationships}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {self.exclusive_relationship}.\n\n\n"
 
@@ -2888,35 +2888,17 @@ class Character:
             return "avoids the situation entirely"
         return "confronts the issue directly"
 
-    def respond_to_talk(self, initiator):
-        """
-        Respond to a conversation initiated by another character.
-        This method provides additional social interaction beyond the effects 
-        handled by TalkAction.
-        """
-        # Give a small additional boost to social wellbeing when talked to
-        self._mutate_scalar("social_wellbeing", lambda current: current + 0.1)
-        
-        # Boost based on personality compatibility
-        if hasattr(initiator, 'personality_traits') and self.personality_traits:
-            # Simple compatibility boost - agreeable characters get along better
-            initiator_agreeable = getattr(initiator.personality_traits, 'agreeableness', 50)
-            self_agreeable = getattr(self.personality_traits, 'agreeableness', 50)
-            
-            if initiator_agreeable > 60 and self_agreeable > 60:
-                self._mutate_scalar("social_wellbeing", lambda current: current + 0.1)  # Bonus for agreeable personalities
-                
-        # Update friendship grid if it exists
-        if hasattr(self, 'friendship_grid') and hasattr(initiator, 'name'):
-            if initiator.name not in self.friendship_grid:
-                self.friendship_grid[initiator.name] = 0.1  # New acquaintance
-            else:
-                # Strengthen existing relationship slightly
-                self.friendship_grid[initiator.name] = min(
-                    self.friendship_grid[initiator.name] + 0.05, 
-                    1.0
-                )
-        
+    def talk_response_wellbeing(self, initiator):
+        """The recipient's small response gain, including agreeable pairs."""
+        their_agreeableness = getattr(getattr(initiator, "personality_traits", None), "agreeableness", 50)
+        our_agreeableness = getattr(self.personality_traits, "agreeableness", 50)
+        return 0.2 if their_agreeableness > 60 and our_agreeableness > 60 else 0.1
+
+    def respond_to_talk(self, initiator, *, adjust_wellbeing=True):
+        """Describe the response without maintaining a separate friendship store."""
+        if adjust_wellbeing:
+            gain = self.talk_response_wellbeing(initiator)
+            self._mutate_scalar("social_wellbeing", lambda current: current + gain)
         # Return a response based on personality traits
         if hasattr(self.personality_traits, 'extraversion') and self.personality_traits.extraversion > 65:
             return f"{self.name} engages enthusiastically in conversation with {getattr(initiator, 'name', 'someone')}"
@@ -3354,7 +3336,8 @@ class Character:
         return self._mutate_scalar("material_goods", lambda current: material_goods)
 
     def get_friendship_grid(self):
-        if getattr(self, '_derive_friendship_grid', False):
+        manager = getattr(self, "graph_manager", None)
+        if manager is not None and self in manager.G:
             return self.generate_friendship_grid()
         return self.friendship_grid
 
@@ -3367,7 +3350,9 @@ class Character:
 
         try:
             # Get all character relationships from the graph manager
-            relationships = self.graph_manager.retrieve_characters_relationships(self)
+            from social_model import relationship_strength_points
+
+            relationships = dict(self.graph_manager._outgoing_relationships(self))
 
             for neighbor, relationship_data in relationships.items():
                 if isinstance(neighbor, Character) and relationship_data:
@@ -3376,7 +3361,7 @@ class Character:
                         "character_id": neighbor,
                         "emotional_impact": relationship_data.get("emotional", 0),
                         "trust_level": relationship_data.get("trust", 0),
-                        "relationship_strength": relationship_data.get("strength", 0),
+                        "relationship_strength": relationship_strength_points(relationship_data),
                         "historical_bond": relationship_data.get("historical", 0),
                         "interaction_frequency": relationship_data.get(
                             "interaction_frequency", 0
@@ -3866,7 +3851,7 @@ class Character:
         if material_goods is not None:
             self.material_goods = self.set_material_goods(material_goods)
         if friendship_grid:
-            self.friendship_grid = self.set_friendship_grid(friendship_grid)
+            self.set_friendship_grid(friendship_grid)
         if recent_event:
             self.recent_event = self.set_recent_event(recent_event)
         if long_term_goal:

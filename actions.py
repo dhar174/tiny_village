@@ -1237,17 +1237,17 @@ class Action:
         return actor, restore
 
     @staticmethod
-    def execute_atomic_actor_batch(attempts, graph_manager):
-        """Apply standard declarative actor actions together, restoring on failure."""
+    def execute_atomic_actor_batch(attempts, graph_manager, *, finalize=None):
+        """Apply declarative actor effects, then the caller's atomic final write."""
         prepared = []
         for actor, action in attempts:
             if type(action).execute_atomic_for_actor is not Action.execute_atomic_for_actor:
                 raise ValueError('Actor batch cannot bypass a custom atomic action')
             prepared.append((action, *Action._capture_atomic_actor_effects(action, actor, graph_manager)))
-        return Action._execute_prepared_actor_batch(prepared, graph_manager)
+        return Action._execute_prepared_actor_batch(prepared, graph_manager, finalize=finalize)
 
     @staticmethod
-    def _execute_prepared_actor_batch(prepared, graph_manager):
+    def _execute_prepared_actor_batch(prepared, graph_manager, *, finalize=None):
         def restore():
             for _, _, rollback in reversed(prepared):
                 rollback()
@@ -1257,6 +1257,8 @@ class Action:
                 if not Action.execute(action, character=actor, graph_manager=graph_manager):
                     break
             else:
+                if finalize is not None:
+                    finalize()
                 return True
         except Exception as error:
             try:
@@ -1439,16 +1441,11 @@ class TalkAction(SocialAction):
         cost=0.1,
         **kwargs,
     ):
-        # Ensure preconditions and effects are lists if provided, or default to empty lists
         _preconditions = preconditions if preconditions is not None else []
-        _effects = (
-            effects
-            if effects is not None
-            else [
-                # No default social_wellbeing effects - let respond_to_talk method handle this
-                # to avoid coupling between hardcoded values and actual implementation
-            ]
-        )
+        _effects = effects if effects is not None else [
+            {"targets": ["initiator"], "attribute": "social_wellbeing", "change_value": 0.5},
+            {"targets": ["target"], "attribute": "social_wellbeing", "change_value": 1.0},
+        ]
 
         # Filter kwargs to only include parameters that Action.__init__ accepts
         # Also ensure graph_manager is passed to super constructor if available in kwargs
@@ -1479,21 +1476,86 @@ class TalkAction(SocialAction):
         )
 
     def execute(self, character=None, graph_manager=None):
-        # Call parent SocialAction execute which handles graph updates
-        success = super().execute(character=character, graph_manager=graph_manager)
-        
-        if success and self.initiator and self.target:
-            initiator_name = getattr(self.initiator, "name", str(self.initiator))
-            target_name = getattr(self.target, "name", str(self.target))
-            print(f"{initiator_name} is talking to {target_name}")
+        try:
+            actor, actor_node = self._bind_live_actor(character, graph_manager)
+            manager = self.graph_manager
+            actor = resolve_registered_actor(manager, actor)
+            target = resolve_registered_actor(manager, self.target)
+            if actor is target or not self.preconditions_met():
+                return False
+            self.target = target
+            response = target.respond_to_talk(actor, adjust_wellbeing=False)
+            response_gain = target.talk_response_wellbeing(actor)
+            self._prepare_attribute_effects(actor, actor_node)
+            attempts = []
+            for descriptor in self.effects:
+                effect, recipients = self._resolve_effect_targets(descriptor, actor, actor_node, manager)
+                for recipient, _ in recipients:
+                    if (recipient is not actor and recipient is not target) or effect.is_dynamic(recipient):
+                        raise ValueError("Talk requires declarative effects on its participants")
+                    attempts.append((recipient, Action(
+                        self.name, [], [{**descriptor, "targets": ["initiator"]}],
+                        graph_manager=manager,
+                    )))
+            attempts.append((target, Action(self.name, [], [
+                {"targets": ["initiator"], "attribute": "social_wellbeing", "change_value": response_gain},
+            ], graph_manager=manager)))
+            if not Action.execute_atomic_actor_batch(
+                attempts, manager, finalize=lambda: self._record_interaction(manager, actor, target)
+            ):
+                return False
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            note_attempt_failure(error)
+            logger.warning("Talk could not settle: %s", error)
+            return False
 
-            if hasattr(self.target, "respond_to_talk"):
-                response = self.target.respond_to_talk(self.initiator)
-                
-                # Store conversation in memory if memory manager is available
-                self._record_conversation(response)
-        
-        return success
+        self._record_conversation(response)
+        return True
+
+    def _record_interaction(self, manager, actor, target):
+        impact = self._get_social_impact()
+        graph, world = manager.G, manager.world_state
+        key = manager._relationship_key(actor, target)
+        edge_key = "character_character" if key is None else key
+        previous = graph.get_edge_data(actor, target, edge_key)
+        snapshot = dict(previous) if previous is not None else None
+        if snapshot is not None and "interaction_log" in snapshot:
+            snapshot["interaction_log"] = dict(snapshot["interaction_log"])
+
+        try:
+            if key is None:
+                result = manager.add_character_character_edge(
+                    actor, target, strength=50 + 10 * impact, impact_value=impact,
+                )
+            else:
+                result = manager.update_character_character_edge(
+                    actor, target, impact_factor=1, impact_value=impact,
+                )
+            if result is False:
+                raise ValueError("Relationship write did not settle")
+        except Exception as error:
+            try:
+                if (manager.G is not graph or manager.world_state is not world or world.graph is not graph
+                        or actor not in graph or target not in graph):
+                    raise ValueError("Talk lost its authoritative graph binding")
+                current = graph.get_edge_data(actor, target, edge_key)
+                if snapshot is None:
+                    if current is not None:
+                        graph.remove_edge(actor, target, edge_key)
+                else:
+                    if current is None:
+                        graph.add_edge(actor, target, key=edge_key)
+                        current = graph[actor][target][edge_key]
+                    current.clear()
+                    current.update(snapshot)
+                if graph.get_edge_data(actor, target, edge_key) != snapshot:
+                    raise ValueError("Cannot verify Talk relationship restoration")
+            except Exception as restore_error:
+                raise WorldIntegrityError("Talk relationship restoration failed",
+                                          restoration_error=restore_error) from error
+            raise
 
     def _get_social_impact(self):
         """Talk has a small positive social impact"""

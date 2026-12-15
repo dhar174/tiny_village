@@ -793,6 +793,9 @@ class ActionOptions:
         # Sample criteria for prioritizing actions. Need thresholds use native
         # 0-100 units (#740); happiness follows its 0-1 fraction scale; credits
         # (wealth_money) thresholds are unscaled credits with labels.
+        friendship_grid = character.get_friendship_grid()
+        friendship_count = (friendship_grid if isinstance(friendship_grid, (int, float))
+                            else len(friendship_grid or ()))
         needs_goals = {
             "buy_food": include_economic and character.get_hunger_level() > 70
             and character.get_wealth_money() > 1
@@ -811,7 +814,7 @@ class ActionOptions:
             or character.get_community() < 50,
             "pursue_hobby": character.get_happiness() < 0.5 or character.get_beauty() < 50,
             "self_care": character.get_mental_health() < 50,
-            "social_visit": (character.get_friendship_grid() or 0) < 5,
+            "social_visit": friendship_count < 5,
             "volunteer_time": character.get_community() < 50,
             "improve_job_performance": character.get_job_performance() < 50,
             "get_educated": character.get_long_term_goal() == "career_advancement",
