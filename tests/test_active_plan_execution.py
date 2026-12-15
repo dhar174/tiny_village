@@ -5,13 +5,19 @@ from tests.test_goap_graph_contracts import WORLD_SETUP
 
 
 class TestActivePlanExecution(FreshPythonTestCase):
-    def run_world(self, source, *, with_neighbor=False):
+    def run_world(self, source, *, with_neighbor=False, with_second_neighbor=False):
         setup = WORLD_SETUP
         if with_neighbor:
             setup = setup.replace("'count': 1", "'count': 2").replace(
                 "'job': 'unemployed', 'energy': 20}]}",
                 "'job': 'unemployed', 'energy': 20}, "
                 "{'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+            )
+        if with_second_neighbor:
+            setup = setup.replace("'count': 2", "'count': 3").replace(
+                "'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}]}",
+                "'name': 'Neighbor', 'age': 31, 'job': 'unemployed', 'energy': 20}, "
+                "{'name': 'Third', 'age': 32, 'job': 'unemployed', 'energy': 20}]}",
             )
         return self.run_python(setup + '\ntry:\n' + textwrap.indent('''
 character = next(iter(controller.characters.values()))
@@ -27,6 +33,249 @@ def full_goal(attribute, value):
         None, None, None, None, None, None, [], graph, 'Basic Needs',
         {attribute: value})
 ''' + textwrap.dedent(source), '    ') + '\nfinally:\n    controller.close()\n')
+
+    def test_legacy_decisions_stage_executables_in_order_on_real_ticks(self):
+        self.run_world('''
+from collections import UserDict
+from types import SimpleNamespace
+
+set_value('tokens', 0)
+class LegacyAction:
+    def __init__(self, name, delta, actor=None):
+        self.name, self.delta, self.character_id = name, delta, actor
+        # The legacy resolver treats this list as a malformed mapping. Admission
+        # must retain the executable rather than substituting a fallback.
+        self.preconditions = ['owned by the action']
+    def execute(self, character=None, graph_manager=None):
+        apply_attribute_change(character, graph_manager, 'tokens', lambda value: value + self.delta)
+        return True
+
+def native(name, delta, actor=None):
+    return Action(name, [], [{'targets': ['initiator'], 'attribute': 'tokens',
+                              'change_value': delta}], initiator=actor, graph_manager=graph)
+def actor_rows():
+    return [r for r in controller.action_resolver.execution_history if r['character_id'] == character.uuid]
+def run(decision, steps, *, explicit_state=False):
+    previous_rows = len(actor_rows())
+    initial = character.tokens
+    accepted = controller.apply_decision(decision, None) if explicit_state else controller.apply_decision(decision)
+    assert accepted is True
+    assert character.tokens == initial and len(actor_rows()) == previous_rows
+    assert len(controller.get_plan_execution_state(character)['pending']) == 1
+    for index, (name, delta) in enumerate(steps):
+        controller.update_game_state(1)
+        assert character.tokens == graph.G.nodes[character]['tokens'] == initial + sum(x[1] for x in steps[:index+1])
+        assert [r['action_name'] for r in actor_rows()[previous_rows:]] == [x[0] for x in steps[:index+1]]
+        assert actor_rows()[-1]['success']
+
+run(native('Native single', 1, character), [('Native single', 1)])
+run(LegacyAction('Legacy single', 2, str(character.uuid)), [('Legacy single', 2)])
+run([native('List first', 3, character.name), LegacyAction('List second', 4)],
+    [('List first', 3), ('List second', 4)])
+run(UserDict(actions=[native('Mapping first', 5), LegacyAction('Mapping second', 6)],
+             character=str(character.uuid)), [('Mapping first', 5), ('Mapping second', 6)], explicit_state=True)
+run(SimpleNamespace(actions=(LegacyAction('Object first', 7), native('Object second', 8)),
+                    character=character), [('Object first', 7), ('Object second', 8)])
+run({'actions': [LegacyAction('Inferred mapping', 9, character.uuid)]}, [('Inferred mapping', 9)])
+run(SimpleNamespace(actions=[native('Inferred object', 10, character)]), [('Inferred object', 10)])
+''')
+
+    def test_legacy_executable_wrapper_stages_children_not_wrapper(self):
+        self.run_world('''
+from actions import CompositeAction
+set_value('tokens', 0)
+def step(name, amount):
+    return Action(name, [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':amount}],
+                  graph_manager=graph)
+class Wrapper:
+    def __init__(self):
+        self.character = character
+        self.actions = [step('Child one', 2), step('Child two', 3)]
+        self.calls = 0
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        raise AssertionError('The wrapper must not execute')
+
+wrapper = Wrapper()
+assert controller.apply_decision(wrapper) is True
+assert wrapper.calls == 0 and character.tokens == 0
+assert len(controller.get_plan_execution_state(character)['pending']) == 1
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 2
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 5
+assert wrapper.calls == 0
+assert [row['action_name'] for row in controller.action_resolver.execution_history] == ['Child one', 'Child two']
+bare = CompositeAction()
+bare.initiator = character
+bare.actions = [step('Composite child', 4)]
+assert controller.apply_decision(bare) is True
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 9
+assert controller.action_resolver.execution_history[-1]['action_name'] == 'Composite child'
+''')
+
+    def test_legacy_executable_character_binding_and_conflict(self):
+        self.run_world('''
+neighbor = next(actor for actor in controller.characters.values() if actor is not character)
+set_value('tokens', 0)
+apply_attribute_change(neighbor, graph, 'tokens', lambda _: 0)
+class BoundAction:
+    name = 'Bound action'
+    def __init__(self, actor):
+        self.character, self.calls = actor, 0
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        apply_attribute_change(self.character, graph_manager, 'tokens', lambda value: value + 1)
+        return True
+
+standalone = BoundAction(character)
+assert controller.apply_decision(standalone) is True
+assert standalone.calls == 0
+controller.update_game_state(1)
+assert standalone.calls == 1
+assert character.tokens == graph.G.nodes[character]['tokens'] == 1
+
+conflicting = BoundAction(neighbor)
+before_nodes = [(node, dict(data)) for node, data in graph.G.nodes(data=True)]
+before_edges = [(source, target, key, dict(data)) for source, target, key, data in graph.G.edges(keys=True, data=True)]
+before_actors = [(actor.energy, actor.tokens) for actor in (character, neighbor)]
+before_queues = [controller.get_plan_execution_state(actor) for actor in (character, neighbor)]
+before_history = list(controller.action_resolver.execution_history)
+assert controller.apply_decision({'character': character, 'actions': [conflicting]}) is False
+assert conflicting.calls == 0
+assert [(actor.energy, actor.tokens) for actor in (character, neighbor)] == before_actors
+assert [controller.get_plan_execution_state(actor) for actor in (character, neighbor)] == before_queues
+assert controller.action_resolver.execution_history == before_history
+assert [(node, dict(data)) for node, data in graph.G.nodes(data=True)] == before_nodes
+assert [(source, target, key, dict(data)) for source, target, key, data in graph.G.edges(keys=True, data=True)] == before_edges
+''', with_neighbor=True)
+
+    def test_legacy_admission_rejects_nested_composites_and_plans(self):
+        self.run_world('''
+from actions import CompositeAction
+from tiny_goap_system import Plan
+set_value('tokens', 0)
+def step(name):
+    return Action(name, [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':1}],
+                  initiator=character, graph_manager=graph)
+good = step('Flat step')
+composite = CompositeAction()
+composite.initiator = character
+composite.actions = [step('Nested composite one'), step('Nested composite two')]
+plan = Plan('Nested plan', graph_manager=graph)
+plan.character_id = character.uuid
+plan.add_action(step('Nested plan one'))
+plan.add_action(step('Nested plan two'))
+before_node = dict(graph.G.nodes[character])
+before_queue = controller.get_plan_execution_state(character)
+before_history = list(controller.action_resolver.execution_history)
+for decision in (plan, [good, plan], [good, composite],
+                 {'character': character, 'actions': [good, plan]},
+                 {'character': character, 'actions': [good, composite]}):
+    assert controller.apply_decision(decision) is False
+    assert controller.get_plan_execution_state(character) == before_queue
+    assert controller.action_resolver.execution_history == before_history
+    assert character.tokens == 0 and dict(graph.G.nodes[character]) == before_node
+''')
+
+    def test_legacy_admission_rejects_invalid_or_mixed_actors_atomically(self):
+        self.run_world('''
+from copy import copy
+from types import SimpleNamespace
+neighbor = next(actor for actor in controller.characters.values() if actor is not character)
+stale = copy(character)
+def action(actor):
+    return Action('Attempt', [], [{'targets':['initiator'], 'attribute':'energy', 'change_value':1}],
+                  initiator=actor, graph_manager=graph)
+good, other, obsolete = action(character), action(neighbor), action(stale)
+conflicting = action(character)
+conflicting.character_id = neighbor.uuid
+for decision in (
+    None, [], {}, {'actions': []}, {'actions': good, 'character': character},
+    {'actions': [good, None]}, {'actions': [good, {'name':'Rest'}]},
+    {'actions': [good, 'Rest']}, {'actions': [action(None)]},
+    [good, other], [conflicting], {'character': neighbor, 'actions': [good]},
+    {'actions': [good, action('missing villager')]},
+    {'character': character, 'actions': [good, obsolete]},
+    SimpleNamespace(character=character, actions=[good, SimpleNamespace(execute=1)]),
+):
+    assert controller.apply_decision(decision) is False, repr(decision)
+    assert controller.get_plan_execution_state(character)['pending'] == ()
+    assert controller.get_plan_execution_state(neighbor)['pending'] == ()
+    assert not controller.action_resolver.execution_history
+assert controller.apply_decision({'type':'event_response', 'event_id':'festival', 'response':'join'}) is None
+assert controller.get_plan_execution_state(character)['pending'] == ()
+''', with_neighbor=True)
+
+    def test_social_scoring_uses_mean_outgoing_strength_and_real_motive_units(self):
+        self.run_world('''
+from tiny_utility_functions import calculate_importance
+others = [actor for actor in controller.characters.values() if actor is not character]
+neighbor, third = others
+for actor in others:
+    for source, target in ((character, actor), (actor, character)):
+        if graph.G.has_edge(source, target):
+            for key in list(graph.G[source][target]):
+                graph.G.remove_edge(source, target, key)
+for key, value in (('health_status', 80), ('hunger_level', 30), ('social_wellbeing', 40)):
+    set_value(key, value)
+character.motives.social_wellbeing_motive.score = 8
+planner = strategy.goap_planner
+social = full_goal('energy', 100)
+social.goal_type = 'Social'
+basic = full_goal('energy', 100)
+basic.goal_type = 'basic'
+def score(goal):
+    return planner.evaluate_goal_importance(character, goal, graph)
+base, basic_base = score(social), score(basic)
+# Reverse and unrelated edges must not influence this actor's social score.
+graph.G.add_edge(neighbor, character, key='character_character', type='character_character', strength=1.)
+graph.G.add_edge(character, neighbor, key='unrelated', type='unrelated', strength=1.)
+assert math.isclose(score(social), base) and math.isclose(score(basic), basic_base)
+graph.G.add_edge(character, neighbor, key='character_character', type='character_character',
+                 strength=25, strength_scale=100)
+one = score(social)
+expected = calculate_importance(health=.8, hunger=.3, social_needs=.4,
+    current_activity=character.current_activity, social_factor=.25,
+    event_participation_factor=0, goal_importance=.5*.4 + .3*.25 + .2*.8)
+assert math.isclose(one, expected, abs_tol=1e-9)
+assert math.isclose(one - base, 1.4*.25, abs_tol=1e-9)
+assert math.isclose(score(basic), basic_base)
+graph.G.add_edge(character, third, key='character_character', type='character_character',
+                 strength=.75, strength_scale=1)
+assert math.isclose(score(social) - base, 1.4*.5, abs_tol=1e-9)
+assert math.isclose(score(basic), basic_base)
+assert 'total_relationships' in graph.analyze_character_relationships(character)
+assert neighbor in graph.retrieve_characters_relationships(character)
+''', with_neighbor=True, with_second_neighbor=True)
+
+    def test_registered_native_event_does_not_break_goal_refresh_on_tick(self):
+        self.run_world('''
+from datetime import datetime
+from tiny_event_handler import Event
+planner = strategy.goap_planner
+goal = full_goal('energy', 100)
+goal.goal_type = 'Social'
+goal.evaluate_utility_function = planner.evaluate_goal_importance
+character.goals = [(0, goal)]
+before = goal.evaluate_utility()
+event = Event('Registered festival', datetime.now(), 'festival', 5, 0,
+              action_system=controller.action_system)
+graph.add_event_node(event)
+assert event in graph.events.values() and event.is_active is False
+assert math.isclose(goal.evaluate_utility(), before)
+updates = []
+update_goals = controller._update_character_goals
+def record_update(actor):
+    result = update_goals(actor)
+    updates.append((actor, result))
+    return result
+with patch.object(controller, '_update_character_goals', side_effect=record_update):
+    controller.update_game_state(.5)
+assert any(actor is character and result is True for actor, result in updates)
+assert not controller.get_recovery_status()['fatal']
+''', with_neighbor=True)
 
     def test_subsecond_update_does_not_execute(self):
         self.run_world('''
@@ -534,6 +783,8 @@ named = Action('First', [], [{'targets':['initiator'],'attribute':'energy','chan
 assert controller._stage_action_sequence(character, [named, NoNameAction()])
 controller.update_game_state(1)
 assert character.energy == graph.G.nodes[character]['energy'] == 22
+from tiny_gameplay_controller import SelectedCharacterPanel
+assert SelectedCharacterPanel('selected')._get_character_action(character, controller) == 'RUNNING: Legacy step'
 controller.update_game_state(1)
 assert character.energy == graph.G.nodes[character]['energy'] == 25
 rows = controller.action_resolver.execution_history
@@ -740,6 +991,44 @@ assert any(receipt['phase']=='CANCELLED_PREEMPTED' and receipt['cursor']==1 for 
 controller.update_game_state(1)
 assert character.tokens == 1
 assert 'Second' not in [item['action_name'] for item in controller.action_resolver.execution_history]
+''')
+
+    def test_preemption_labels_nameless_tail_and_executes_urgent_request(self):
+        self.run_world('''
+from tiny_strategy_manager import PlanRequest
+set_value('tokens', 0)
+class NamelessTail:
+    def __init__(self):
+        self.calls = 0
+    def __str__(self):
+        return 'Deferred legacy step'
+    def execute(self, character=None, graph_manager=None):
+        self.calls += 1
+        apply_attribute_change(character, graph_manager, 'tokens', lambda value: value + 100)
+        raise AssertionError('A cancelled tail must never execute')
+
+first = Action('First', [], [{'targets':['initiator'], 'attribute':'tokens', 'change_value':1}],
+               initiator=character, graph_manager=graph)
+tail = NamelessTail()
+assert controller.apply_decision([first, tail]) is True
+assert character.tokens == 0 and tail.calls == 0
+controller.update_game_state(1)
+assert character.tokens == graph.G.nodes[character]['tokens'] == 1
+status = controller.get_plan_execution_state(character)
+assert status['phase'] == 'RUNNING' and status['cursor'] == 1 and status['next_action'] is tail
+urgent = PlanRequest(character.uuid, full_goal('energy', 35), priority=(9, 0), source='urgent')
+assert controller.queue_plan_request(urgent)
+controller.update_game_state(1)
+assert character.energy == graph.G.nodes[character]['energy'] == 35
+status = controller.get_plan_execution_state(character)
+assert status['source'] == 'urgent' and status['phase'] == 'COMPLETE'
+receipts = [receipt for receipt in controller.plan_request_receipts if receipt['phase'] == 'CANCELLED_PREEMPTED']
+assert len(receipts) == 1
+assert receipts[0]['cursor'] == 1 and receipts[0]['remaining_actions'] == ('Deferred legacy step',)
+controller.update_game_state(1)
+assert tail.calls == 0 and character.tokens == graph.G.nodes[character]['tokens'] == 1
+assert [row['action_name'] for row in controller.action_resolver.execution_history[:2]] == ['First', 'Rest']
+assert not controller.get_recovery_status()['fatal']
 ''')
 
     def test_recovery_delay_survives_preemption(self):

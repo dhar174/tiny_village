@@ -5,6 +5,7 @@ from math import isfinite
 
 from actions import ActionSystem
 from social_model import relationship_strength_scale
+from tiny_achievements import saved_badge_ids, validate_badge_ids, validate_shift_count
 from tiny_actor_goals import (EntityReferences, capture_goal, capture_plans, pack_data,
                               restore_goal, restore_plans, unpack_data)
 from tiny_buildings import Building
@@ -72,6 +73,14 @@ def _point(value, path):
     for coordinate in point:
         _runtime_real(coordinate, path)
     return point
+
+
+def _work_slot(value, path):
+    # WorkAction's existing "set:" effect writes an integral float after a shift.
+    if (type(value) not in (int, float) or not isfinite(value)
+            or value < -1 or value != int(value)):
+        _fail(path, 'expected a work slot or -1')
+    return int(value)
 
 
 def _capture_stack(item, identifier, path):
@@ -159,7 +168,10 @@ def _capture_actor(actor, identifier, entities, graph, jobs, stack_ids):
                  current_activity=actor.current_activity, path=[list(point) for point in actor.path],
                  color=list(getattr(actor, 'color', (100, 150, 200))),
                  needed_items=pack_data(actor.needed_items, path),
-                 work_action_count=actor.work_action_count, last_work_slot=native['last_work_slot'],
+                 work_action_count=actor.work_action_count,
+                 last_work_slot=_work_slot(native['last_work_slot'], f'{path}.state.last_work_slot'),
+                 achievement_ids=saved_badge_ids(actor),
+                 work_shifts_completed=validate_shift_count(native.get('work_shifts_completed', 0)),
                  investments=[_capture_investment(stock) for stock in actor.investment_portfolio.get_stocks()])
     destination = actor.destination
     state['destination'] = (None if destination is None else
@@ -282,9 +294,12 @@ def _restore_actor(row, world, entities, stacks, actions, clock, jobs, memory_mo
         _string(activity, f'{path}.current_activity')
     work_count = state.get('work_action_count')
     _integer(work_count, f'{path}.work_action_count')
-    last_work = state.get('last_work_slot')
-    if type(last_work) is not int or last_work < -1:
-        _fail(f'{path}.last_work_slot', 'expected a work slot or -1')
+    try:
+        badge_ids = validate_badge_ids(state.get('achievement_ids', []))
+        shifts = validate_shift_count(state.get('work_shifts_completed', 0))
+    except ValueError as error:
+        _fail(path, str(error))
+    last_work = _work_slot(state.get('last_work_slot'), f'{path}.last_work_slot')
     color = _array(state.get('color'), f'{path}.color')
     if len(color) != 3 or any(type(v) is not int or not 0 <= v <= 255 for v in color):
         _fail(f'{path}.color', 'expected an RGB color')
@@ -335,7 +350,8 @@ def _restore_actor(row, world, entities, stacks, actions, clock, jobs, memory_mo
                   personality_traits=_restore_traits(state.get('traits'), f'{path}.traits'),
                   motives=_restore_motives(state.get('motives'), f'{path}.motives'), current_activity=activity,
                   investment_portfolio=_restore_portfolio(state.get('investments'), f'{path}.investments'),
-                  work_action_count=work_count, last_work_slot=last_work)
+                  work_action_count=work_count, last_work_slot=last_work,
+                  achievements=badge_ids, work_shifts_completed=shifts)
     return Character(row['name'], age, physical_appearance=fields['physical_appearance'],
                      physical_beauty=beauty, actor_id=runtime_uuid('actors', identifier),
                      graph_manager=world.graph, action_system=actions, gametime_manager=clock,
@@ -453,7 +469,8 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
             if graph.resolve_node(actor.uuid, 'character') is not actor or graph.characters.get(actor.name) is not actor:
                 _fail(path, 'actor registration failed')
             node = graph.G.nodes[actor]
-            node.update(skills=actor.skills, site=actor.site, home=actor.home)
+            node.update(skills=actor.skills, site=actor.site, home=actor.home,
+                        work_shifts_completed=actor.work_shifts_completed)
             if hasattr(actor, 'safety'):
                 node['safety'] = actor.safety
             node.update({slot: getattr(actor, slot) for slot in _EQUIPMENT if hasattr(actor, slot)})

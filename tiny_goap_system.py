@@ -1104,84 +1104,14 @@ class GOAPPlanner:
         social_factor = 0
         event_participation_factor = 0
 
-        # Analyze character relationships if the character has been fully initialized
-        if character._initialized:
-            relationships = graph_manager.analyze_character_relationships(character)
-            social_factor = sum(
-                graph_manager.evaluate_relationship_strength(character, rel)
-                for rel in relationships.keys()
-            )
+        # Relationship influence belongs only to social goals. The graph owns
+        # directed edges; the public analysis API returns a summary, not actors.
+        if goal_type == "Social" and character._initialized:
+            from social_model import relationship_strength_fraction
 
-            # Implement the relationship analysis
-            try:
-                for rel_name, rel_data in relationships.items():
-                    # Calculate how this goal impacts each relationship
-                    if hasattr(graph_manager, "calculate_how_goal_impacts_character"):
-                        impact = graph_manager.calculate_how_goal_impacts_character(
-                            character, rel_name, goal
-                        )
-
-                        # Weight the impact by relationship strength
-                        rel_strength = graph_manager.evaluate_relationship_strength(
-                            character, rel_name
-                        )
-                        weighted_impact = impact * rel_strength
-
-                        # Add to social factor (positive or negative)
-                        social_factor += weighted_impact
-
-                    # Consider relationship type and goals
-                    if hasattr(rel_data, "relationship_type"):
-                        rel_type = rel_data.relationship_type
-                        if rel_type in ["family", "romantic"]:
-                            # Family and romantic relationships have higher impact
-                            social_factor *= 1.5
-                        elif rel_type in ["friend", "colleague"]:
-                            social_factor *= 1.2
-                        elif rel_type in ["enemy", "rival"]:
-                            # Negative relationships might actually motivate certain goals
-                            if goal_type in ["competitive", "achievement"]:
-                                social_factor += 10  # Boost competitive goals
-            except Exception as e:
-                logging.warning(
-                    f"Error in relationship analysis for goal evaluation: {e}"
-                )
-                # Continue with basic social factor calculation
-            #         goal, character
-            #     )
-
-            # Analyze location relevance and safety
-            # location = graph_manager.G.nodes[character.name].get(
-            #     "coordinates_location", None
-            # )
-            # location_factor = 0
-            # safety_factor = 0
-            # if location and goal.target_location:
-            #     path = graph_manager.find_shortest_path(location, goal.target_location)
-            #     location_factor = (
-            #         1 / (len(path) + 1) if path else 0
-            #     )  # Simplified proximity impact
-            #     safety_factor = (
-            #         1
-            #         if graph_manager.check_safety_of_locations(goal.target_location)
-            #         else 0
-            #     )
-
-            # Analyze event impact and participation
-            current_events = [
-                event for event in graph_manager.events.values() if event.is_active()
-            ]
-            event_participation_factor = sum(
-                event.importance
-                for event in current_events
-                if self.graph_manager.G[character.name][event.name][
-                    "participation_status"
-                ]
-                == True
-            )
-
-        # # Check if the path will achieve the goal
-        # path_achieves_goal = graph_manager.will_path_achieve_goal(character.name, goal)
+            strengths = [relationship_strength_fraction(edge)
+                         for _, edge in graph_manager._outgoing_relationships(character)]
+            social_factor = sum(strengths) / len(strengths) if strengths else 0
 
         # Add specific criteria based on goal type and personal motives
         goal_importance = 0
@@ -1194,6 +1124,7 @@ class GOAPPlanner:
                 health, hunger, motives
             )
         elif goal_type == "Social":
+            health, hunger, social_needs = health / 100, hunger / 100, social_needs / 100
             goal_importance = self.calculate_social_goal_importance(
                 social_needs, social_factor, motives
             )
@@ -1247,7 +1178,7 @@ class GOAPPlanner:
         return (
             0.5 * social_needs
             + 0.3 * social_factor
-            + 0.2 * motives.social_wellbeing_motive.value
+            + 0.2 * max(0., min(1., motives.social_wellbeing_motive.score / 10))
         )
 
     def calculate_career_goal_importance(self, character, goal, graph_manager, motives):

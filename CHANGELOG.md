@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- Queue legacy decision batches through the current scheduler and score social
+  goals from the registered villager's directed relationships (#853, #606).
+- Restore validated settings exchange and a detached subsystem health report
+  (#62, #852).
+- Award and display all five personal villager badges and retain them across
+  supported saves (#851).
+
 - Use validated user-owned Hugging Face caches before optional model imports;
   preserve configured cache locations and remove shared-temp/world-writable
   and machine-specific drive overrides from memory and brain loaders (#720).

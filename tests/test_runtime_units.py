@@ -149,6 +149,73 @@ print({'event_need_trace': [70, 80, 100]})
 class TestVisualRuntimeUnits(FreshPythonTestCase):
     run_world = test_goap_graph_contracts.TestSupportedPlannerPrimitives.run_world
 
+    def test_selected_panel_names_each_earned_badge_in_order(self):
+        self.run_world('''
+import pygame
+from types import SimpleNamespace
+from tiny_gameplay_controller import SelectedCharacterPanel
+controller.headless = False
+controller._initialize_rendering()
+pygame.font.init()
+controller._runtime_map = controller.map_controller
+controller.map_controller.selected_character = character
+character.achievements = {'wealthy', 'hard_worker', 'first_work', 'social_butterfly', 'diligent_worker'}
+labels = []
+class RecordingFont:
+    def __init__(self):
+        self.font = pygame.font.Font(None, 18)
+    def render(self, text, *args):
+        labels.append(text)
+        return self.font.render(text, *args)
+font = RecordingFont()
+panel = SelectedCharacterPanel('Selected', position=(0, 0))
+panel._render_content(pygame.Surface((500, 700)), controller, {'small': font, 'tiny': font})
+assert [label for label in labels if any(name in label for name in (
+    'First Work', 'Diligent Worker', 'Social Butterfly', 'Hard Worker', 'Wealthy'
+))] == ['Achievements: First Work, Diligent Worker', '  Social Butterfly, Hard Worker', '  Wealthy'], labels
+character.achievements = {'hard_worker'}
+labels.clear()
+panel._render_content(pygame.Surface((500, 700)), controller, {'small': font, 'tiny': font})
+assert 'Achievements: Hard Worker' in labels and not any('First Work' in label for label in labels)
+character.achievements = {'wealthy', 'hard_worker', 'first_work', 'social_butterfly', 'diligent_worker'}
+controller.screen = pygame.Surface((800, 600))
+controller._init_ui_system()
+controller.weather_system['current_weather'] = 'rainy'
+controller._record_performance_sample(16, {}, 60)
+controller.storytelling_system = SimpleNamespace(get_current_stories=lambda: {
+    'active_stories': [{'title': 'Orchard story'}, {'title': 'Market story'}]})
+for label in ('First notice', 'Second notice', 'Third notice'):
+    controller.ui_panels['event_notifications'].add_notification(label + ' long' * 100)
+assert len(controller.ui_panels['village_overview']._get_active_events(controller)) >= 3
+controller._render_modular_ui()
+selected = controller.ui_panels['selected_character']
+name_height = controller.ui_fonts['small'].render('Selected', True, (255, 255, 255)).get_height() + 2
+badge_height = controller.ui_fonts['tiny'].render('First Work', True, (255, 255, 255)).get_height() + 1
+notification_font = controller.ui_fonts['small']
+notice_bottom = (10 + 12 + 7 * (notification_font.get_height() + 2))
+assert selected.position[0] == 400 and selected.position[1] >= notice_bottom
+assert selected.position[1] + name_height + 3 * badge_height <= controller.ui_panels['instructions'].position[1], (
+    selected.position, name_height, badge_height, controller.ui_panels['instructions'].position)
+for label in ('Achievements: First Work, Diligent Worker', '  Social Butterfly, Hard Worker', '  Wealthy'):
+    assert selected.position[0] + controller.ui_fonts['tiny'].size(label)[0] <= 800
+character.achievements = {'diligent_worker', 'social_butterfly'}
+old_width = controller.ui_fonts['tiny'].size('Achievements: First Work, Diligent Worker')[0]
+actual_width = controller.ui_fonts['tiny'].size('Achievements: Diligent Worker, Social Butterfly')[0]
+assert actual_width > old_width
+controller.screen = pygame.Surface((2 * (old_width + 10), 600))
+controller._render_modular_ui()
+assert selected.position[0] == 10  # The actual wider row cannot fit in the right lane.
+controller.screen = pygame.Surface((800, 600))
+character.achievements = {'wealthy', 'hard_worker', 'first_work', 'social_butterfly', 'diligent_worker'}
+controller.weather_system['current_weather'] = 'clear'
+controller.performance_metrics['frames_observed'] = 0
+controller.storytelling_system.get_current_stories = lambda: {'active_stories': []}
+controller.ui_panels['event_notifications'].notification_queue.clear()
+controller._render_modular_ui()
+assert selected.position[0] == 10
+assert selected.position[1] + name_height + 3 * badge_height <= controller.ui_panels['instructions'].position[1]
+''')
+
     def test_panel_displays_authoritative_hunger(self):
         self.run_world('''
 import pygame
