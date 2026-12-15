@@ -48,6 +48,83 @@ def restored_clock():
 
 
 class TestRestoreActors(RecoveryWorld):
+    def test_badges_and_nine_shifts_restore_before_the_next_real_shift(self):
+        self.run_world(FIXTURE + '''
+from actions import Action, WorkAction
+from tiny_economic_simulation import WORK_INTERVAL
+from tiny_jobs import JobManager
+
+template = stage_input(actor)
+JobManager().assign_character_to_job(actor, 'Farmer')
+for field, value in (('wealth_money', 10), ('social_wellbeing', 20), ('job_performance', 20)):
+    apply_attribute_change(actor, graph, field, lambda _, value=value: value)
+for slot in range(9):
+    controller.economic_simulation.advance(slot * WORK_INTERVAL)
+    for field, value in (('energy', 80), ('hunger_level', 0)):
+        apply_attribute_change(actor, graph, field, lambda _, value=value: value)
+    assert controller._execute_single_action(actor, WorkAction('Farmer', graph_manager=graph))
+assert actor.work_shifts_completed == graph.G.nodes[actor]['work_shifts_completed'] == 9
+assert 'first_work' in actor.achievements and 'diligent_worker' not in actor.achievements
+document = persisted(template)
+state = next(row['state'] for row in document['actors'] if row['id'] == str(actor.uuid))
+assert state['achievement_ids'] == sorted(actor.achievements)
+assert state['work_shifts_completed'] == 9
+assert type(state['last_work_slot']) is int and state['last_work_slot'] == 8
+before = (dict(graph.G.nodes[actor]), set(actor.achievements), actor.job)
+for field, invalid in (('achievement_ids', None), ('achievement_ids', ['unknown']),
+                       ('achievement_ids', ['first_work', 'first_work']),
+                       ('achievement_ids', [1]), ('work_shifts_completed', -1),
+                       ('work_shifts_completed', True), ('work_shifts_completed', 9.0),
+                       ('work_shifts_completed', None), ('last_work_slot', 8.5),
+                       ('last_work_slot', True)):
+    broken = deepcopy(document)
+    target = next(row['state'] for row in broken['actors'] if row['id'] == str(actor.uuid))
+    target[field] = invalid
+    try:
+        GameplayController.from_actor_snapshot(broken, time_manager=restored_clock(), config=config)
+        raise AssertionError((field, invalid))
+    except SnapshotFormatError:
+        pass
+    assert (dict(graph.G.nodes[actor]), set(actor.achievements), actor.job) == before
+
+legacy = deepcopy(document)
+legacy_state = next(row['state'] for row in legacy['actors'] if row['id'] == str(actor.uuid))
+del legacy_state['achievement_ids']
+del legacy_state['work_shifts_completed']
+legacy_state['last_work_slot'] = 8.0  # Older captures of actual work used an integral float.
+old = GameplayController.from_actor_snapshot(legacy, time_manager=restored_clock(), config=config)
+try:
+    restored = old.graph_manager.resolve_node(actor.uuid, 'character')
+    assert old.paused and restored.achievements == set()
+    assert restored.work_shifts_completed == old.graph_manager.G.nodes[restored]['work_shifts_completed'] == 0
+    assert type(restored.last_work_slot) is int and restored.last_work_slot == 8
+finally:
+    old.close()
+
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    restored = candidate.graph_manager.resolve_node(actor.uuid, 'character')
+    restored_node = candidate.graph_manager.G.nodes[restored]
+    assert candidate.paused and restored.achievements == actor.achievements
+    assert restored.work_shifts_completed == restored_node['work_shifts_completed'] == 9
+    assert candidate.capture_actor_snapshot(document)['actors'] == document['actors']
+    restored.achievements.discard('first_work')
+    candidate.paused = False
+    assert candidate._execute_single_action(restored, Action('Workshop tour', [], [], graph_manager=candidate.graph_manager))
+    assert 'first_work' not in restored.achievements and 'diligent_worker' not in restored.achievements
+    candidate.economic_simulation.advance(9 * WORK_INTERVAL)
+    for field, value in (('energy', 80), ('hunger_level', 0)):
+        apply_attribute_change(restored, candidate.graph_manager, field, lambda _, value=value: value)
+    work = WorkAction('Farmer', graph_manager=candidate.graph_manager)
+    assert candidate._execute_single_action(restored, work)
+    assert restored.work_shifts_completed == restored_node['work_shifts_completed'] == 10
+    assert {'first_work', 'diligent_worker'} <= restored.achievements
+    assert not candidate._execute_single_action(restored, work)
+    assert restored.work_shifts_completed == restored_node['work_shifts_completed'] == 10
+finally:
+    candidate.close()
+''')
+
     def test_profile_goals_and_stock_keep_villagers_distinct(self):
         self.run_world(FIXTURE + '''
 from actions import JobSkill

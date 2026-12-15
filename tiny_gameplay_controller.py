@@ -28,6 +28,8 @@ from actions import (Action, EatAction, TalkAction, WorkAction, apply_attribute_
 from runtime_recovery import (
     RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
 )
+from tiny_achievements import (BADGES, award_settled_badges, saved_badge_ids,
+                               validate_badge_ids, validate_shift_count)
 
 from tiny_snapshot import (SnapshotFormatError, decode_save_document, has_snapshot_marker,
                            validate_snapshot, write_json_atomically)
@@ -43,6 +45,13 @@ MapController = None
 def _ticks_ms():
     """A renderer-independent monotonic clock, shared by runtime bookkeeping."""
     return int(time.monotonic() * 1000)
+
+
+def _personal_badge_rows(character):
+    earned = getattr(character, 'achievements', ())
+    labels = [label for identifier, label in BADGES if identifier in earned]
+    return [('Achievements: ' if index == 0 else '  ') + ', '.join(labels[index:index + 2])
+            for index in range(0, len(labels), 2)]
 
 
 # Constants for speed control
@@ -352,6 +361,12 @@ class SelectedCharacterPanel(UIPanel):
             name_text = small_font.render(f"Selected: {char.name}", True, (255, 255, 0))
             screen.blit(name_text, (x, current_y))
             current_y += name_text.get_height() + 2
+
+            # Keep earned labels near the selected name, in a stable order.
+            for row in _personal_badge_rows(char):
+                badge_text = tiny_font.render(row, True, (200, 200, 150))
+                screen.blit(badge_text, (x, current_y))
+                current_y += badge_text.get_height() + 1
             
             job_text = small_font.render(f"Job: {getattr(char, 'job', 'Unknown')}", True, (255, 255, 255))
             screen.blit(job_text, (x, current_y))
@@ -427,16 +442,6 @@ class SelectedCharacterPanel(UIPanel):
                 except Exception as e:
                     logging.error(f"Error loading quest system while rendering selected character panel: {e}")
             
-            # Character achievements (condensed)
-            try:
-                if hasattr(char, 'achievements') and char.achievements:
-                    ach_text = tiny_font.render(f"Achievements: {len(char.achievements)}", True, (200, 200, 150))
-                    screen.blit(ach_text, (x, current_y))
-                    current_y += ach_text.get_height() + 1
-
-            except Exception as e:
-                logging.error(f"Error loading achievements while rendering selected character panel: {e}")
-        
         return current_y - y
     
     def _get_character_goal(self, char, controller: "GameplayController"):
@@ -4523,6 +4528,12 @@ class GameplayController:
                 character = None  # No authoritative actor for this identifier.
 
         character_id, character_name = actor_identity(character)
+        shifts_before = None
+        if isinstance(action, WorkAction) and character is not None:
+            try:
+                shifts_before = validate_shift_count(manager.get_character_state(character).get('work_shifts_completed', 0))
+            except Exception:
+                pass  # Optional award observation cannot change the action result.
         observed = {'energy', *(effect.attribute for effect in modeled_effects)}
         if native and getattr(self, '_runtime_graph', None) is not None:
             effects = vars(action).get('effects', ())
@@ -4624,7 +4635,14 @@ class GameplayController:
             observed_fields=observations, observation_status=observation_status(observations, modeled_effects),
             sink_errors={},
         )
-        self._settle_action_outcome(outcome, character, action, feedback=feedback)
+        settled_shift = False
+        if success and shifts_before is not None:
+            try:
+                shifts_after = validate_shift_count(manager.get_character_state(character).get('work_shifts_completed', 0))
+                settled_shift = shifts_after == shifts_before + 1
+            except Exception:
+                pass
+        self._settle_action_outcome(outcome, character, action, feedback=feedback, settled_shift=settled_shift)
         observe_village = getattr(self, '_village_action_observer', None)
         if observe_village is not None:
             try:
@@ -4643,7 +4661,8 @@ class GameplayController:
             logger.warning('Could not observe action state: %s', error)
             return {}
 
-    def _settle_action_outcome(self, outcome: ActionOutcome, character, action, *, feedback: bool) -> None:
+    def _settle_action_outcome(self, outcome: ActionOutcome, character, action, *, feedback: bool,
+                               settled_shift: bool = False) -> None:
         """Credit a settled attempt once. No sink can change its execution result."""
         success = outcome['success']
         self._record_action_result(outcome, 'counter', self._increment_action_counter,
@@ -4656,6 +4675,9 @@ class GameplayController:
             if isinstance(error, WorldIntegrityError):
                 self._halt_runtime('quest', str(error), cause=error,
                                    attempt_id=outcome['attempt_id'], actor_id=outcome['character_id'])
+            if not self._runtime_halted():
+                self._record_action_result(outcome, 'achievements', award_settled_badges,
+                                           character, self.graph_manager, settled_shift=settled_shift)
         if feedback:
             self._record_action_result(outcome, 'feedback', self.provide_action_feedback,
                                        outcome['action_name'], success, outcome['character_name'])
@@ -4887,8 +4909,28 @@ class GameplayController:
             panel = self.ui_panels.get(panel_name)
             if panel and panel.visible:
                 # Update panel position if needed
-                if panel.position[1] != current_y and getattr(panel, 'auto_position', True):
-                    panel.position = (panel.position[0], current_y)
+                if getattr(panel, 'auto_position', True):
+                    x, y = panel.position[0], current_y
+                    if panel_name == 'selected_character':
+                        x = panel._stacked_x = getattr(panel, '_stacked_x', x)
+                        char = getattr(self.map_controller, 'selected_character', None)
+                        rows = _personal_badge_rows(char)
+                        if rows:
+                            tiny = self.ui_fonts.get('tiny') or pygame.font.Font(None, 16)
+                            small = self.ui_fonts.get('small') or pygame.font.Font(None, 18)
+                            help_panel = self.ui_panels.get('instructions')
+                            bottom = (self.screen.get_height() - INSTRUCTIONS_BOTTOM_MARGIN
+                                      if help_panel and help_panel.visible else self.screen.get_height())
+                            needed = small.get_height() + 2 + len(rows) * (tiny.get_height() + 1)
+                            right_x = self.screen.get_width() // 2
+                            badge_width = max(tiny.size(row)[0] for row in rows)
+                            if y + needed > bottom and right_x + badge_width + 10 <= self.screen.get_width():
+                                notices = self.ui_panels.get('event_notifications')
+                                count = len(notices.notification_queue) if notices and notices.visible else 0
+                                notice_bottom = (notices.position[1] + 12 + (1 + 2 * count) * (small.get_height() + 2)
+                                                 if count else 0)
+                                x, y = right_x, max(10, notice_bottom + PANEL_SPACING)
+                    panel.position = (x, y)
                 
                 # Render panel and update y position
                 height = panel.render(self.screen, self, self.ui_fonts)
@@ -5844,12 +5886,16 @@ class GameplayController:
             jobs = JobManager()
             for character in self.characters.values():
                 career = jobs.career_checkpoint(character)
+                state = self.graph_manager.get_character_state(character)
+                shifts = validate_shift_count(state.get('work_shifts_completed', 0))
                 position = getattr(character, 'position', (0, 0))
                 x, y = (position.x, position.y) if hasattr(position, 'x') else position
                 game_state['characters'][str(character.uuid)] = {
                     'name': character.name, 'energy': character.energy,
                     'health_status': character.health_status, 'position': {'x': x, 'y': y},
                     'job': career['role'], 'career': career,
+                    'achievement_ids': saved_badge_ids(character),
+                    'work_shifts_completed': shifts,
                 }
 
             write_json_atomically(filepath, game_state)
@@ -5882,7 +5928,7 @@ class GameplayController:
             # checkpoints without career records retain their prior behavior.
             from tiny_jobs import JobManager
             saved_characters = game_state.get('characters', {})
-            careers = []
+            records = []
             for character in self.characters.values():
                 actor_id = str(character.uuid)
                 if actor_id not in saved_characters:
@@ -5890,13 +5936,40 @@ class GameplayController:
                 saved = saved_characters[actor_id]
                 if not isinstance(saved, dict):
                     raise SnapshotFormatError(f'Invalid partial checkpoint characters.{actor_id}: expected an object')
-                if 'career' in saved:
-                    careers.append((character, saved['career']))
-            if careers:
-                jobs = JobManager()
-                prepared = [(actor, jobs.prepare_career_restore(actor, record)) for actor, record in careers]
+                try:
+                    badge_ids = (validate_badge_ids(saved['achievement_ids'])
+                                 if 'achievement_ids' in saved else None)
+                    count = (validate_shift_count(saved['work_shifts_completed'])
+                             if 'work_shifts_completed' in saved else None)
+                except ValueError as error:
+                    raise SnapshotFormatError(f'Invalid partial checkpoint characters.{actor_id}: {error}') from error
+                records.append((character, saved, badge_ids, count))
+            jobs = JobManager()
+            prepared = []
+            badge_updates = []
+            for actor, saved, badge_ids, count in records:
+                if badge_ids is not None:
+                    badge_updates.append((actor, set(getattr(actor, 'achievements', ())) | badge_ids))
+                action = (jobs.prepare_career_restore(actor, saved['career']) if 'career' in saved
+                          else Action('Restore Work Progress', [], [], initiator=actor, graph_manager=self.graph_manager))
+                if count is not None:
+                    state = self.graph_manager.get_character_state(actor)
+                    current = validate_shift_count(state.get('work_shifts_completed',
+                                                              getattr(actor, 'work_shifts_completed', 0)))
+                    # An additive integer effect keeps the existing atomic actor batch
+                    # and never rolls back progress made after the checkpoint.
+                    object_count = getattr(actor, 'work_shifts_completed', None)
+                    if (count > current or 'work_shifts_completed' not in state
+                            or type(object_count) is not int or object_count != current):
+                        action.effects.append({'targets': ['initiator'], 'attribute': 'work_shifts_completed',
+                                               'change_value': max(current, count) - current})
+                if action.effects:
+                    prepared.append((actor, action))
+            if prepared:
                 if not Action.execute_atomic_actor_batch(prepared, self.graph_manager):
                     raise ValueError('Career checkpoint did not restore')
+            for actor, badge_ids in badge_updates:
+                actor.achievements = badge_ids
             
             # Restore achievements
             if "achievements" in game_state:

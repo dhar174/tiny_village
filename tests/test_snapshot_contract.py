@@ -183,6 +183,83 @@ class TestAtomicSave(unittest.TestCase):
 
 
 class TestSnapshotControllerBoundary(RecoveryWorld):
+    def test_partial_badge_validation_precedes_writes_and_preserves_progress(self):
+        self.run_world("""
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from tiny_jobs import JobManager
+
+other = second_actor()
+jobs = JobManager()
+jobs.assign_character_to_job(actor, 'Gardener')
+for villager, count, badges in ((actor, 9, {'first_work'}), (other, 3, {'social_butterfly'})):
+    apply_attribute_change(villager, graph, 'work_shifts_completed', lambda _, count=count: count)
+    villager.achievements = badges
+with TemporaryDirectory() as directory:
+    path = Path(directory) / 'slot.json'
+    assert controller.save_game_state(str(path))
+    saved = json.loads(path.read_text())
+    first, second = saved['characters'][str(actor.uuid)], saved['characters'][str(other.uuid)]
+    assert first['achievement_ids'] == ['first_work'] and first['work_shifts_completed'] == 9
+    assert second['achievement_ids'] == ['social_butterfly'] and second['work_shifts_completed'] == 3
+    del second['career']  # Badge-only records are still validated and restored.
+    jobs.leave_job(actor)
+    for villager, count, badges in ((actor, 1, {'wealthy'}), (other, 2, {'hard_worker'})):
+        apply_attribute_change(villager, graph, 'work_shifts_completed', lambda _, count=count: count)
+        villager.achievements = badges
+    old_job = actor.job
+    old_stats = dict(controller.game_statistics)
+    def unchanged():
+        assert actor.job is graph.G.nodes[actor]['job'] is old_job
+        assert graph.G.nodes[actor]['work_shifts_completed'] == actor.work_shifts_completed == 1
+        assert graph.G.nodes[other]['work_shifts_completed'] == other.work_shifts_completed == 2
+        assert actor.achievements == {'wealthy'} and other.achievements == {'hard_worker'}
+        assert controller.game_statistics == old_stats
+
+    for key, invalid_value in (('achievement_ids', None), ('achievement_ids', ['unknown']),
+                               ('achievement_ids', ['first_work', 'first_work']),
+                               ('achievement_ids', [1]), ('work_shifts_completed', -1),
+                               ('work_shifts_completed', True), ('work_shifts_completed', 3.0),
+                               ('work_shifts_completed', None)):
+        invalid = deepcopy(saved)
+        invalid['characters'][str(other.uuid)][key] = invalid_value
+        path.write_text(json.dumps(invalid))
+        with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
+            assert not controller.load_game_state(str(path)), (key, invalid_value)
+            writes.assert_not_called()
+        unchanged()
+    path.write_text(json.dumps(saved))
+    update = graph.update_node_attribute
+    def fail_second(identifier, field, value):
+        if identifier is other and field == 'work_shifts_completed':
+            raise OSError('second actor rejected')
+        return update(identifier, field, value)
+    with patch.object(graph, 'update_node_attribute', side_effect=fail_second):
+        assert not controller.load_game_state(str(path))
+    unchanged()
+
+    legacy = deepcopy(saved)
+    for record in legacy['characters'].values():
+        record.pop('achievement_ids')
+        record.pop('work_shifts_completed')
+    path.write_text(json.dumps(legacy))
+    assert controller.load_game_state(str(path))
+    assert actor.achievements == {'wealthy'} and other.achievements == {'hard_worker'}
+    assert graph.G.nodes[actor]['work_shifts_completed'] == actor.work_shifts_completed == 1
+    assert graph.G.nodes[other]['work_shifts_completed'] == other.work_shifts_completed == 2
+    path.write_text(json.dumps(saved))
+    assert controller.load_game_state(str(path))
+    assert actor.achievements == {'wealthy', 'first_work'}
+    assert other.achievements == {'hard_worker', 'social_butterfly'}
+    assert graph.G.nodes[actor]['work_shifts_completed'] == actor.work_shifts_completed == 9
+    assert graph.G.nodes[other]['work_shifts_completed'] == other.work_shifts_completed == 3
+    with patch.object(graph, 'update_node_attribute', wraps=graph.update_node_attribute) as writes:
+        assert controller.load_game_state(str(path))
+        assert not any(call.args[1] == 'work_shifts_completed' for call in writes.call_args_list)
+""")
+
     def test_versioned_rejection_does_not_fall_through_to_legacy_restore(self):
         self.run_world("""
 import json

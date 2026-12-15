@@ -6,6 +6,115 @@ from tests.test_graph_initialization import FreshPythonTestCase
 class TestJobSettlement(FreshPythonTestCase):
     run_world = test_goap_graph_contracts.TestSupportedPlannerPrimitives.run_world
 
+    def test_personal_badge_thresholds_failure_and_sink_fault(self):
+        self.run_world('''
+from actions import Action, Condition, apply_attribute_change
+from runtime_recovery import WorldIntegrityError
+from unittest.mock import patch
+
+def set_value(field, value):
+    assert apply_attribute_change(character, graph, field, lambda _: value) is not None
+
+for field, value in (('social_wellbeing', 80), ('job_performance', 90), ('wealth_money', 500),
+                     ('work_shifts_completed', 9)):
+    set_value(field, value)
+# A stale object must not override the graph, and a work-like name is not a shift.
+character.social_wellbeing = 100
+character.job_performance = 100
+character.wealth_money = 999
+assert controller._execute_single_action(character, Action('Work', [], [], graph_manager=graph))
+assert character.achievements == set()
+for field, value in (('social_wellbeing', 80.01), ('job_performance', 90.01), ('wealth_money', 500.01)):
+    set_value(field, value)
+blocked = Action('Blocked', [Condition('impossible', 'energy', None, 101)], [], graph_manager=graph)
+assert not controller._execute_single_action(character, blocked)
+assert character.achievements == set()
+assert controller._execute_single_action(character, Action('Chat', [], [], graph_manager=graph))
+assert character.achievements == {'social_butterfly', 'hard_worker', 'wealthy'}
+for field in ('social_wellbeing', 'job_performance', 'wealth_money'):
+    set_value(field, 1)
+assert controller._execute_single_action(character, Action('Wait', [], [], graph_manager=graph))
+assert character.achievements == {'social_butterfly', 'hard_worker', 'wealthy'}
+balance = graph.G.nodes[character]['wealth_money']
+with patch('tiny_gameplay_controller.award_settled_badges', side_effect=RuntimeError('badge unavailable')):
+    assert controller._execute_single_action(character, Action('Wait', [], [], graph_manager=graph))
+receipt = controller.action_resolver.execution_history[-1]
+assert receipt['success'] and 'badge unavailable' in receipt['sink_errors']['achievements']
+assert graph.G.nodes[character]['wealth_money'] == balance
+character.achievements.clear()
+set_value('wealth_money', 501)
+with patch.object(controller, '_update_quest_progress', side_effect=WorldIntegrityError('quest failure')), \
+        patch('tiny_gameplay_controller.award_settled_badges') as award:
+    assert controller._execute_single_action(character, Action('Wait', [], [], graph_manager=graph))
+    award.assert_not_called()
+assert controller._runtime_halted() and character.achievements == set()
+''')
+
+    def test_nine_real_shifts_checkpoint_and_tenth_shift(self):
+        self.run_world('''
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from actions import Action, WorkAction, apply_attribute_change
+from tiny_economic_simulation import WORK_INTERVAL
+from tiny_gameplay_controller import _ticks_ms
+from tiny_jobs import JobManager
+
+jobs = JobManager()
+jobs.assign_character_to_job(character, 'Farmer')
+node = graph.G.nodes[character]
+def set_value(field, value):
+    assert apply_attribute_change(character, graph, field, lambda _: value) is not None
+for field, value in (('energy', 80), ('hunger_level', 0), ('wealth_money', 320),
+                     ('social_wellbeing', 30), ('job_performance', 10)):
+    set_value(field, value)
+quest = {'id': 'badge-quest', 'name': 'Practice', 'type': 'skill', 'progress': 95,
+         'target': 100, 'assigned_time': _ticks_ms(), 'reward': {'credits': 20, 'satisfaction': 0}}
+controller.quest_system['active_quests'][character.uuid] = [quest]
+for slot in range(9):
+    controller.economic_simulation.advance(slot * WORK_INTERVAL)
+    set_value('energy', 80)
+    set_value('hunger_level', 0)
+    work = WorkAction('Farmer', graph_manager=graph)
+    assert controller._execute_single_action(character, work)
+    assert node['work_shifts_completed'] == character.work_shifts_completed == slot + 1
+    if slot == 0:
+        assert node['wealth_money'] == 513.08 and quest['reward_paid']
+        assert {'first_work', 'wealthy'} <= character.achievements
+    assert 'diligent_worker' not in character.achievements
+    assert not controller._execute_single_action(character, work)
+    assert node['work_shifts_completed'] == slot + 1
+assert character.work_action_count == 0
+with TemporaryDirectory() as directory:
+    path = Path(directory) / 'badges.json'
+    assert controller.save_game_state(str(path))
+    saved = json.loads(path.read_text())
+    record = saved['characters'][str(character.uuid)]
+    assert record['achievement_ids'] == sorted(character.achievements)
+    assert record['work_shifts_completed'] == 9
+    set_value('work_shifts_completed', 0)
+    character.achievements = {'social_butterfly'}
+    assert controller.load_game_state(str(path))
+    assert node['work_shifts_completed'] == character.work_shifts_completed == 9
+    assert {'first_work', 'wealthy', 'social_butterfly'} <= character.achievements
+    character.achievements.discard('first_work')
+    assert controller._execute_single_action(character, Action('Work at home', [], [], graph_manager=graph))
+    assert 'first_work' not in character.achievements and 'diligent_worker' not in character.achievements
+    controller.economic_simulation.advance(9 * WORK_INTERVAL)
+    set_value('energy', 80)
+    set_value('hunger_level', 0)
+    tenth = WorkAction('Farmer', graph_manager=graph)
+    assert controller._execute_single_action(character, tenth)
+    assert node['work_shifts_completed'] == character.work_shifts_completed == 10
+    assert {'first_work', 'diligent_worker'} <= character.achievements
+    earned = set(character.achievements)
+    assert not controller._execute_single_action(character, tenth)
+    assert character.achievements == earned and node['work_shifts_completed'] == 10
+    assert controller.load_game_state(str(path))
+    assert node['work_shifts_completed'] == character.work_shifts_completed == 10
+    assert character.achievements == earned
+''')
+
     def test_catalog_loads_outside_checkout_and_rejects_unknown_roles(self):
         self.run_python('''
 import os
