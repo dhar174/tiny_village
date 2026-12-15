@@ -861,18 +861,18 @@ class GraphManager(metaclass=_GraphManagerSingleton):
         self.update_node_attribute(actor, "coordinates_location", point)
         actor.coordinates_location = point
         anchor = getattr(actor, '_movement_anchor', None)
-        if anchor is not None and anchor is actor.location:
+        if anchor is not None and anchor is actor.location and point != anchor.get_coordinates():
             anchor.set_coordinates(*point)
-            site = actor.site
-            if site is None or not site.contains_point(*point):
-                sites = [location for location in self.locations.values() if location.contains_point(*point)]
-                site = sites[0] if len(sites) == 1 else None
-                if site is not actor.site:
-                    self.update_node_attribute(actor, "site", site)
-                    actor.site = site
-                    if site is None:
-                        # A known departure leaves the old site's name behind.
-                        anchor.name = "Outdoors"
+            containing = (location for location in self.locations.values() if location.contains_point(*point))
+            # Prefer the specific site inside a larger region. Keep the current site on equal area.
+            site = min(containing,
+                       key=lambda location: (location.get_area(), location is not actor.site, str(location.uuid)),
+                       default=None)
+            if site is not actor.site:
+                self.update_node_attribute(actor, "site", site)
+                actor.site = site
+                if site is None:
+                    anchor.name = "Outdoors"
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)

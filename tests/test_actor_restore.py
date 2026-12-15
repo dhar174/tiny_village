@@ -506,10 +506,12 @@ other = second_actor()
 template = stage_input(actor, other)
 template['world']['locations'][0]['state']['name'] = 'Home'
 actor.location.name = 'Home'
-template['world']['locations'].append({
-    'id': 'market-square', 'kind': 'outdoor',
-    'state': {'name': 'Market', 'position': [60, 0], 'size': [60, 60]},
-})
+template['world']['locations'].extend([
+    {'id': 'market-square', 'kind': 'outdoor',
+     'state': {'name': 'Market', 'position': [60, 0], 'size': [60, 60]}},
+    {'id': 'village-region', 'kind': 'outdoor',
+     'state': {'name': 'Village', 'position': [0, 0], 'size': [120, 80]}},
+])
 actor.path = [(61, 15)]
 actor.destination = (61, 15)
 document = persisted(template)
@@ -530,6 +532,7 @@ try:
     assert not handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
     candidate.map_controller.update_character_position(first.uuid, 100)
     assert handler._should_trigger_story_event('market-greeting', trigger, first, 'Greet nearby', {})
+    assert candidate._restored_world.locations['village-region'].contains_point(*first.coordinates_location)
     assert first.site is candidate._restored_world.locations['market-square']
     assert world.G.nodes[first]['site'] is first.site and first.define_descriptors()['current_location'] == 'Market'
     assert first.home is second.site is candidate._restored_world.locations['location-home']
