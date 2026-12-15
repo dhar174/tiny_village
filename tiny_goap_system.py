@@ -580,19 +580,27 @@ class GOAPPlanner:
             except (UnsupportedPlanningAction, KeyError, TypeError, ValueError) as error:
                 logging.warning("GOAP excludes action %s: %s", getattr(action, 'name', type(action).__name__), error)
         initial_key = self._hash_state(initial)
-        best_rank = {(initial_key, 0): (0.0, 0)}
-        open_list = [(0.0, 0, 0, initial, [])]
+        # Preserve uniform-cost discovery and its FIFO expansion budget.
+        # An equal-cost preference may replace a path without moving its state.
+        best_paths = {(initial_key, 0): (0.0, False, [])}
+        open_list = [(0.0, 0, initial, (initial_key, 0))]
         counter, expanded = 1, 0
+        best_goal = None
         while open_list and expanded < self.MAX_PLANNING_EXPANSIONS:
-            cost, preference_rank, _, state, plan = heappop(open_list)
-            state_key = self._hash_state(state)
-            if (cost, preference_rank) != best_rank.get((state_key, len(plan))):
+            cost, _, state, key = heappop(open_list)
+            if best_goal is not None and cost > best_goal[0]:
+                break
+            best_cost, preferred, plan = best_paths[key]
+            if cost != best_cost:
                 continue
             expanded += 1
             if self._goal_satisfied(goal, state):
-                if not self.validate_plan(actor, goal, plan, initial):
-                    raise ValueError("GOAP produced a plan that failed replay validation")
-                return list(plan)
+                if preferred_first_action is None or preferred:
+                    best_goal = (cost, plan)
+                    break
+                if best_goal is None:
+                    best_goal = (cost, plan)
+                continue
             if len(plan) >= self.MAX_PLAN_LENGTH:
                 continue
             for action, model in models:
@@ -619,17 +627,22 @@ class GOAPPlanner:
                     before = self._remaining_target_distance(state, goal)
                     if self._remaining_target_distance(successor, goal) >= before - 1e-12:
                         step_cost += self.NON_PROGRESS_COST
-                # This secondary key only breaks ties in total cost. Once a
-                # first step is chosen, its rank travels with the entire path.
-                rank = preference_rank
-                if not plan and preferred_first_action is not None:
-                    rank = int(action.name != preferred_first_action)
-                new_rank = (cost + step_cost, rank)
+                new_cost = cost + step_cost
                 key = (successor_key, len(plan) + 1)
-                if new_rank < best_rank.get(key, (math.inf, 0)):
-                    best_rank[key] = new_rank
-                    heappush(open_list, (*new_rank, counter, successor, plan + [action]))
+                previous_cost, previous_preference, _ = best_paths.get(key, (math.inf, False, None))
+                preferred_path = preferred if plan else action is preferred_first_action
+                if new_cost < previous_cost:
+                    best_paths[key] = (new_cost, preferred_path, plan + [action])
+                    heappush(open_list, (new_cost, counter, successor, key))
                     counter += 1
+                elif new_cost == previous_cost and preferred_path and not previous_preference:
+                    best_paths[key] = (new_cost, True, plan + [action])
+
+        if best_goal is not None:
+            plan = best_goal[1]
+            if not self.validate_plan(actor, goal, plan, initial):
+                raise ValueError("GOAP produced a plan that failed replay validation")
+            return list(plan)
         logging.info("GOAP found no plan within bounds for %s (%s expansions)",
                      getattr(actor, 'name', actor), expanded)
         return None

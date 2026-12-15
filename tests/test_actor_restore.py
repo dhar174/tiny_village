@@ -197,6 +197,10 @@ try:
         candidate.update_game_state(.1)
     updated = [call.args[0].uuid for call in update_actor.call_args_list]
     assert updated == [second.uuid, first.uuid] and passive.uuid not in updated
+    assert not candidate._runtime_halted()
+    relationship = candidate.graph_manager.G[first][second]['character_character']
+    assert .59 < relationship['strength'] < .6
+    assert first.get_friendship_grid()[0]['character_id'] is second
     print({'actor_goal_order': [[name for _, name in profile['ranking']] for profile in expected],
            'completion': [profile['conditions'] for profile in expected],
            'owned_stacks': len(new_stacks), 'actors_ticked': len(updated)})

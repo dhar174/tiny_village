@@ -980,6 +980,7 @@ class StrategyManager:
             cost=0.1,
             graph_manager=self.graph_manager,
         )
+        rest_action._daily_memory_activity = "rest"
         potential_actions.append(rest_action)
         
         # Leisure activity to improve satisfaction
@@ -993,6 +994,7 @@ class StrategyManager:
             cost=0.2,
             graph_manager=self.graph_manager,
         )
+        leisure_action._daily_memory_activity = "leisure activity"
         potential_actions.append(leisure_action)
         
         # Exercise to improve energy and satisfaction
@@ -1244,27 +1246,28 @@ class StrategyManager:
         if recall is None:
             return None
         try:
-            memories = recall()
+            memories = tuple(recall() or ())
         except (AttributeError, TypeError, ValueError, RuntimeError) as error:
             logger.debug("Could not read optional daily preferences for %s: %s", actor.name, error)
             return None
-        for memory in reversed(memories or ()):
+        for memory in reversed(memories):
             score = getattr(memory, "importance_score", None)
             description = getattr(memory, "description", None)
-            if type(score) not in (int, float) or not math.isfinite(score) or score <= 7:
+            if (type(score) not in (int, float) or not 7 < score < math.inf
+                    or not isinstance(description, str)):
                 continue
-            if not isinstance(description, str):
-                continue
-            words = description.casefold()
-            if re.search(r"\b(?:fail(?:ed|ure)?|unsuccessful|mistake|never|not)\b", words):
-                continue
-            if not re.search(r"\b(?:success|successful|succeeded|achieved)\b", words):
-                continue
-            activities = [name for name in ("Rest", "Leisure Activity")
-                          if re.search(rf"\b{re.escape(name.casefold())}\b", words)]
-            if len(activities) == 1:
-                return activities[0]
+            outcome = re.fullmatch(r"(rest|leisure activity) was (?:a success|successful)[.!]?",
+                                   description.strip().casefold())
+            if outcome:
+                return outcome.group(1)
         return None
+
+    def _daily_memory_candidate(self, actor, candidates):
+        activity = self._remembered_daily_activity(actor)
+        if activity is None:
+            return None
+        return next((action for action in candidates
+                     if getattr(action, "_daily_memory_activity", None) == activity), None)
 
     def create_daily_request(self, character):
         actor = self.resolve_actor(character)
@@ -1452,7 +1455,8 @@ class StrategyManager:
                     continue
                 if key not in excluded_action_keys:
                     candidates.append(action)
-            preferred = self._remembered_daily_activity(actor) if request.source == 'daily' else None
+            preferred = (self._daily_memory_candidate(actor, candidates)
+                         if request.source in ('daily', 'event:new_day') else None)
             preference = {"preferred_first_action": preferred} if preferred is not None else {}
             result = (self.handle_plan_execution_failure(
                           actor, request.goal, failed_action, actions=candidates, **preference)
@@ -1958,7 +1962,10 @@ class StrategyManager:
         return self.plan_for_goal(character, goal, actions=actions)
 
     def plan_daily_activities(self, character) -> list[Action] | None:
-        return self.plan_for_goal(character, self._goal_for_event_type('new_day'))
+        actor, _ = _resolve_action_entity(self.graph_manager, character, 'character')
+        candidates = self._get_planning_actions(actor)
+        return self.plan_for_goal(actor, self._goal_for_event_type('new_day'), actions=candidates,
+                                  preferred_first_action=self._daily_memory_candidate(actor, candidates))
 
     def handle_plan_execution_failure(self, character, goal, failed_action, actions=None, *,
                                       preferred_first_action=None) -> list[Action] | None:

@@ -1516,10 +1516,46 @@ class TalkAction(SocialAction):
 
     def _record_interaction(self, manager, actor, target):
         impact = self._get_social_impact()
-        if manager._relationship_key(actor, target) is None:
-            manager.add_character_character_edge(actor, target, strength=50 + 10 * impact, impact_value=impact)
-        else:
-            manager.update_character_character_edge(actor, target, impact_factor=1, impact_value=impact)
+        graph, world = manager.G, manager.world_state
+        key = manager._relationship_key(actor, target)
+        edge_key = "character_character" if key is None else key
+        previous = graph.get_edge_data(actor, target, edge_key)
+        snapshot = dict(previous) if previous is not None else None
+        if snapshot is not None and "interaction_log" in snapshot:
+            snapshot["interaction_log"] = dict(snapshot["interaction_log"])
+
+        try:
+            if key is None:
+                result = manager.add_character_character_edge(
+                    actor, target, strength=50 + 10 * impact, impact_value=impact,
+                )
+            else:
+                result = manager.update_character_character_edge(
+                    actor, target, impact_factor=1, impact_value=impact,
+                )
+            if result is False:
+                raise ValueError("Relationship write did not settle")
+        except Exception as error:
+            try:
+                if (manager.G is not graph or manager.world_state is not world or world.graph is not graph
+                        or actor not in graph or target not in graph):
+                    raise ValueError("Talk lost its authoritative graph binding")
+                current = graph.get_edge_data(actor, target, edge_key)
+                if snapshot is None:
+                    if current is not None:
+                        graph.remove_edge(actor, target, edge_key)
+                else:
+                    if current is None:
+                        graph.add_edge(actor, target, key=edge_key)
+                        current = graph[actor][target][edge_key]
+                    current.clear()
+                    current.update(snapshot)
+                if graph.get_edge_data(actor, target, edge_key) != snapshot:
+                    raise ValueError("Cannot verify Talk relationship restoration")
+            except Exception as restore_error:
+                raise WorldIntegrityError("Talk relationship restoration failed",
+                                          restoration_error=restore_error) from error
+            raise
 
     def _get_social_impact(self):
         """Talk has a small positive social impact"""

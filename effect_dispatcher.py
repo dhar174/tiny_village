@@ -165,6 +165,21 @@ class EffectDispatcher:
             logging.warning("Cannot apply relationship effect: no graph_manager")
             return False
         
+        # Legacy event descriptors express social standing in percentage points.
+        standing_deltas = {"relationship_strength", "community_bond", "reputation",
+                           "mutual_support", "romantic_interest"}
+        if effect.attribute not in standing_deltas | {"tension", "trust"}:
+            return False
+        if effect.operator not in (OperatorType.ADD, OperatorType.SUBTRACT):
+            return False
+        points = effect.change_value
+        if effect.operator == OperatorType.SUBTRACT:
+            points = -points
+        if effect.attribute == "tension":
+            points = -points
+
+        trust_change = {"trust_delta": points / 100} if effect.attribute == "trust" else {}
+        impact = 0 if trust_change else points / 10
         applied_count = 0
 
         # Apply relationship changes between all pairs
@@ -172,13 +187,18 @@ class EffectDispatcher:
             for entity2 in entities[i + 1:]:
                 try:
                     # Check if edge exists
-                    if self.graph_manager.G.has_edge(entity1, entity2):
+                    manager = self.graph_manager
+                    lookup = getattr(type(manager), "_relationship_key", None)
+                    exists = (lookup(manager, entity1, entity2) is not None if lookup is not None
+                              else manager.G.has_edge(entity1, entity2))
+                    if exists:
                         # Update the relationship
                         updated = self.graph_manager.update_character_character_edge(
                             entity1,
                             entity2,
                             impact_factor=1,
-                            impact_value=effect.change_value,
+                            impact_value=impact,
+                            **trust_change,
                         )
                         if require_complete and updated is False:
                             return False
