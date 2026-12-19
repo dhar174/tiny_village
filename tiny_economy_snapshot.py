@@ -136,15 +136,37 @@ def capture_economy(document, controller, actor_ids, entities):
         accounts.append(account)
     payload['accounts'] = accounts
 
+    production_after_clock = _capture_production(document, controller, entities, legacy_clock)
+    if legacy_clock and (future_receipts or production_after_clock):
+        # The controller clock is still the exact fallback. Keep it as the only saved
+        # clock until it catches up with the older receipts, so another load keeps them.
+        payload.pop('elapsed_seconds')
+
+
+def _capture_production(document, controller, entities, legacy_clock):
     manager = controller.building_manager
-    live_buildings = {controller._production_building_id(building) for building in controller._production_buildings()}
-    live_buildings.update(str(building.uuid) for (kind, _), building in entities.objects.items() if kind == 'buildings')
+    buildings = controller._production_buildings()
+    native_keys = {controller._production_building_id(building) for building in buildings}
+    native_keys.update(str(building.uuid) for (kind, _), building in entities.objects.items() if kind == 'buildings')
+    live_names = {building['name'] for building in buildings
+                  if isinstance(building, dict) and 'uuid' not in building and type(building.get('name')) is str}
+    canonical_keys = {runtime_uuid('buildings', key): key for key in native_keys}
+    if len(canonical_keys) != len(native_keys):
+        _fail('economy.production', 'live production keys collide after UUID normalization')
+    matched_keys = set()
+    payload = document['economy']
     production = {row['building_id']: row for row in payload['production']}
     for row in document['world']['buildings']:
         identifier = row['id']
-        key = str(runtime_uuid('buildings', identifier))
-        if key not in live_buildings:
+        key = canonical_keys.get(runtime_uuid('buildings', identifier))
+        name = row['state'].get('name')
+        if key is None and type(name) is str and name in live_names:
+            key = name
+        if key is None:
             continue  # The template may supply a building absent from the live controller.
+        if key in matched_keys:
+            _fail(f'economy.production[{identifier!r}]', 'saved buildings share a live production key')
+        matched_keys.add(key)
         resources = manager.get_building_resources(key)
         if resources is not None:
             for field, amount in resources.items():
@@ -152,16 +174,15 @@ def capture_economy(document, controller, actor_ids, entities):
             row['state']['resources'] = resources
         record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})
         record['state']['last_production_tick'] = manager.last_production_tick.get(key, 0)
+    planning_time = document['clock']['elapsed_seconds']
+    after_clock = False
     for identifier, record in production.items():
         tick = _production_tick(record['state'].get('last_production_tick', 0),
                                 None if legacy_clock else planning_time, identifier)
         if tick > planning_time:
-            future_receipts = True
+            after_clock = True
     payload['production'] = list(production.values())
-    if legacy_clock and future_receipts:
-        # The controller clock is still the exact fallback. Keep it as the only saved
-        # clock until it catches up with the older receipts, so another load keeps them.
-        payload.pop('elapsed_seconds')
+    return after_clock
 
 
 def _production_tick(value, planning_time, building_id):
