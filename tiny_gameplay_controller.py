@@ -3820,6 +3820,12 @@ class GameplayController:
             return False
         return True
 
+    def _production_buildings(self):
+        if self.map_controller is not None:
+            return getattr(self.map_controller, 'buildings', ())
+        world = getattr(self, '_restored_world', None)
+        return world.buildings.values() if world is not None else ()
+
     def update_game_state(self, dt):
         """
         Update all game systems with delta time, improved error handling, and automatic recovery.
@@ -3927,10 +3933,7 @@ class GameplayController:
         # Update building production and resource management
         if hasattr(self, "building_manager") and self.building_manager:
             try:
-                buildings = getattr(self.map_controller, 'buildings', ())
-                if self.map_controller is None and hasattr(self, '_restored_world'):
-                    buildings = self._restored_world.buildings.values()
-                for building in buildings:
+                for building in self._production_buildings():
                     if isinstance(building, dict):
                         building_id = str(building.get('uuid', building.get('name', 'unknown')))
                         building_type = building.get('type', 'building')

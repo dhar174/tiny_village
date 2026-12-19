@@ -1,5 +1,8 @@
 """Capture and install settled economy state using the native graph and building manager."""
+from itertools import chain
+
 from tiny_economic_simulation import EconomicSimulation, VillageEconomyTerms, credit_cents
+from tiny_items import FoodItem
 from tiny_snapshot import _fail, _integer, _object, _text
 from tiny_world_restore import _position, _runtime_real
 
@@ -40,7 +43,7 @@ def _receipts(state, path, meal_slot):
     for field in _SLOT_FIELDS:
         where = f'{path}.{field}'
         slot = _count(state.get(field, -1), where, minimum=-1)
-        if slot > meal_slot:
+        if meal_slot is not None and slot > meal_slot:
             _fail(where, 'slot is later than the saved economy clock')
         result[field] = slot
     for field in _WAGE_FIELDS:
@@ -53,6 +56,11 @@ def _receipts(state, path, meal_slot):
         result[field] = {_text(name, f'{path}.{field}'): _count(amount, f'{path}.{field}.{name}')
                          for name, amount in totals.items()}
     return result
+
+
+def _verify_work_slot(work_slot, economy, actor_id):
+    if work_slot > economy.work_slot:
+        _fail(f'actors[{actor_id!r}].state.last_work_slot', 'slot is later than the saved economy clock')
 
 
 def _terms(record, actor_uuids):
@@ -109,6 +117,7 @@ def capture_economy(document, controller, actor_ids, entities):
         identifier = actor_ids[actor.uuid]
         path = f'economy.accounts[{identifier!r}]'
         native = controller.graph_manager.get_character_state(actor)
+        _verify_work_slot(native['last_work_slot'], economy, identifier)
         account = old_accounts.get(identifier, {'actor_id': identifier, 'state': {}})
         account['balance_cents'] = _money(native['wealth_money'], f'{path}.balance_cents')
         # The actor record already owns the work slot, even if the template has a stale copy.
@@ -149,13 +158,18 @@ def restore_economy(payload, world, actors, planning_time):
     graph = world.graph
     economy = EconomicSimulation(graph)
     economy.advance(_elapsed(payload.get('elapsed_seconds', planning_time), 'economy.elapsed_seconds'))
+    has_economy_clock = 'elapsed_seconds' in payload
     if 'village_terms' in payload:
         economy.village_terms = _terms(payload['village_terms'], {key: actor.uuid for key, actor in actors.items()})
 
     for row in payload['accounts']:
         actor = actors[row['actor_id']]
+        if has_economy_clock:
+            _verify_work_slot(actor.last_work_slot, economy, row['actor_id'])
         path = f"economy.accounts[{row['actor_id']!r}].state"
-        receipts = _receipts(row['state'], path, economy.meal_slot)
+        # Older v1 writers could carry receipts over from a template while replacing
+        # the controller clock. Preserve their typed guards against duplicate effects.
+        receipts = _receipts(row['state'], path, economy.meal_slot if has_economy_clock else None)
         graph.G.nodes[actor].update(receipts)
         for field, value in receipts.items():
             setattr(actor, field, value)
@@ -167,3 +181,9 @@ def restore_economy(payload, world, actors, planning_time):
         manager.last_production_tick[building_id] = _production_tick(
             row['state'].get('last_production_tick', 0), planning_time, identifier)
     graph.economic_simulation = economy
+    if economy.village_terms is not None:
+        # Staged stacks built their default Eat action before the market was bound.
+        stocks = chain(world.ground_items.values(), *(actor.inventory.get_food_items() for actor in actors.values()))
+        for item in stocks:
+            if isinstance(item, FoodItem):
+                item._refresh_default_eat_interaction()

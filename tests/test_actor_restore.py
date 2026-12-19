@@ -153,7 +153,8 @@ def execute_purchase(game, slot):
 
 def execute_meal(game, slot):
     diner = villagers(game)[4]
-    action = EatAction.for_item(diner.inventory.get_food_items()[0], graph_manager=game.graph_manager)
+    action, = diner.inventory.get_food_items()[0].get_possible_interactions()
+    assert isinstance(action, EatAction) and action.energy_gain == terms.meal_energy_gain
     action.offered_slot = slot
     return game._execute_single_action(diner, action)
 
@@ -192,6 +193,7 @@ try:
     for target, field, value, message in (
         ('economy', 'elapsed_seconds', False, 'elapsed_seconds'),
         ('account', 'balance_cents', 9999, 'disagrees'),
+        ('actor', 'last_work_slot', 2, 'last_work_slot'),
         ('receipt', 'last_meal_slot', 12.5, 'last_meal_slot'),
         ('receipt', 'last_village_purchase_slot', 13, 'last_village_purchase_slot'),
         ('receipt', 'meals_consumed', -1, 'meals_consumed'),
@@ -207,8 +209,10 @@ try:
         broken = deepcopy(saved)
         payload = broken['economy']
         account = next(row for row in payload['accounts'] if row['actor_id'] == str(identities[0]))
+        worker_row = next(row for row in broken['actors'] if row['id'] == account['actor_id'])
         record = {'economy': payload, 'account': account, 'receipt': account['state'],
-                  'terms': payload['village_terms'], 'production': payload['production'][0]['state']}[target]
+                  'terms': payload['village_terms'], 'production': payload['production'][0]['state'],
+                  'actor': worker_row['state']}[target]
         record[field] = value
         with patch.object(GameplayController, '__init__', side_effect=AssertionError('published a candidate')):
             try:
@@ -247,6 +251,26 @@ try:
         assert previous_worker.last_work_slot == 1 and previous_worker.work_wages_received == 0
         assert previous_buyer.last_village_purchase_slot == previous_diner.last_meal_slot == -1
         assert previous_diner.meals_consumed == 0
+    finally:
+        old.close()
+
+    historical = deepcopy(legacy)
+    historical['clock']['elapsed_seconds'] = 4
+    historical['economy']['production'][0]['state']['last_production_tick'] = 0
+    historical['economy']['village_terms'] = saved['economy']['village_terms']
+    for account in historical['economy']['accounts']:
+        if account['actor_id'] == str(identities[2]):
+            account['state']['last_village_purchase_slot'] = 12
+        elif account['actor_id'] == str(identities[4]):
+            account['state']['last_meal_slot'] = 12
+    old = restore(historical)
+    try:
+        assert old.economic_simulation.meal_slot == 4
+        assert villagers(old)[0].last_work_slot == 1
+        assert not any(isinstance(action, BuyFoodAction)
+                       for action in old.economic_simulation.decision_view(villagers(old)[2]).offers)
+        assert not any(isinstance(action, EatAction)
+                       for action in old.economic_simulation.decision_view(villagers(old)[4]).offers)
     finally:
         old.close()
 
@@ -1130,6 +1154,48 @@ assert 'pygame' not in sys.modules and random.getstate() == before
 
 class TestRestoredActorMap(RecoveryWorld):
     visual = True
+
+    def test_capture_tracks_live_workshop_added_to_restored_map(self):
+        self.run_world(FIXTURE + '''
+from tiny_buildings import Building
+
+document = persisted(stage_input(actor))
+visual = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    lot_id = 'north-lot'
+    building_id = 'north-workshop'
+    lot = Location('North lot', 310, 240, 16, 16, visual.action_system,
+                   location_id=runtime_uuid('locations', lot_id))
+    visual.graph_manager.add_location_node(lot)
+    visual.map_controller.add_location(lot)
+    mill = Building('North mill', 310, 240, 16, 16, 16, action_system=visual.action_system,
+                    building_type='workshop', location=lot, building_manager=visual.building_manager,
+                    building_id=runtime_uuid('buildings', building_id))
+    visual.map_controller.add_building(mill)
+    document['world']['locations'].append(
+        {'id': lot_id, 'kind': 'building', 'state': {'name': lot.name, 'position': [310, 240], 'size': [16, 16]}})
+    document['world']['buildings'].append(
+        {'id': building_id, 'kind': 'workshop', 'location_id': lot_id,
+         'state': {'name': mill.name, 'condition': 100, 'resources': mill.get_resource_levels()}})
+    visual.paused = False
+    visual.update_game_state(12.5)
+    live = mill.get_resource_levels()
+    assert (live['materials'], live['tools'], live['goods']) == (46, 13, 2)
+    saved = decode_snapshot(encode_snapshot(visual.capture_actor_snapshot(document)))
+    production = {row['building_id']: row['state'] for row in saved['economy']['production']}
+    assert production[building_id]['last_production_tick'] == 12.5
+    headless = GameplayController.from_actor_snapshot(saved, time_manager=restored_clock(),
+                                                        config={**config, 'headless': True})
+    try:
+        restored = headless._restored_world.buildings[building_id]
+        headless.paused = False
+        headless.update_game_state(0)
+        assert restored.get_resource_levels() == live
+    finally:
+        headless.close()
+finally:
+    visual.close()
+''')
 
     def test_move_one_actor_preserves_shared_site_home_and_other_route(self):
         self.run_world(FIXTURE + '''

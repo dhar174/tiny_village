@@ -220,11 +220,8 @@ def capture_actors(document, controller):
     graph = controller.graph_manager
     entities = EntityReferences(graph)
     world = result['world']
-    restored_world = getattr(controller, '_restored_world', None)
-    buildings = (restored_world.buildings.values() if restored_world is not None else
-                 getattr(controller.map_controller, 'buildings', ()))
     for kind, live in (('locations', graph.locations.values()),
-                       ('buildings', buildings),
+                       ('buildings', controller._production_buildings()),
                        ('items', graph.objects.values())):
         indexed = {entity.uuid: entity for entity in live if hasattr(entity, 'uuid')}
         for row in world[kind]:
