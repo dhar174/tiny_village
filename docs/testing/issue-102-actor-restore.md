@@ -1,8 +1,8 @@
 # #102 Actor snapshot staging
 
-`GameplayController.capture_actor_snapshot(document)` collects actors, supported relationships, and plans from a running controller. Supply a detached v1 document with the world, scenario, relationship, economy, event, memory, and RNG sections. The world writer supplies the location, building, and ground-item IDs. Capture uses those IDs for canonical homes, sites, and other world references. It fills live actor balances, keeps the other account fields, and records scheduler elapsed time.
+`GameplayController.capture_actor_snapshot(document)` collects actors, supported relationships, plans, and settled economy state. Capture at a settled tick and supply a detached v1 document with the world, scenario, relationship, economy, event, memory, and RNG sections. The world writer supplies the location, building, and ground-item IDs. Capture uses those IDs for canonical homes, sites, and other world references. It records scheduler elapsed time separately from economy elapsed time.
 
-`restore_actors(document, time_manager=clock)` stages actors and supported relationships on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of the deferred relationship and economy payloads. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
+`restore_actors(document, time_manager=clock)` stages actors, supported relationships, and settled economy state on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of unsupported relationship kinds and the source economy payload. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
 
 The public `load_game_state()` still handles same-session checkpoints and refuses portable snapshots pending #756. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
 
@@ -35,8 +35,14 @@ July's hunger and wealth goals carry distinct requirements and outcomes. Today t
 - Social edges retain standing units, trust, and history. An optional `state.interaction_log` is a JSON object keyed by numeric timestamp strings. Each entry carries weight, emotion before, emotion after, and end time. The graph restores numeric keys and tuples for Talk. Sparse edges start at neutral standing, and the historical bond uses the graph’s 0–100 range.
 - Partner edges preserve their metadata. The optional boolean `state.exclusive` defaults to false, and each actor can have one outgoing exclusive partner. `Character.get_partners()` resolves canonical partners, including passive actors. Friendship, decay, and Talk discovery use social edges. A Talk choice with no explicit target uses actor UUID order so the same choice survives graph reconstruction. Invalid links fail before a candidate controller is returned.
 
+## Settled economy snapshots (#105)
+
+- Each account stores the exact balance in cents, the last meal and bound purchase slots, and the accumulated wage, meal, goods, and service counters. The actor record owns the last work slot, shift count, job and career. Availability comes from the restored owned stacks. The optional village terms refer to employer and market by saved actor ID, including passive accounts.
+- World building records carry resource pools, and economy production rows carry the last successful production tick, including fractional ticks. Headless and visual candidates use the existing building production rules. A restored workshop keeps its elapsed interval and staffed shifts still supply food.
+- Older v1 snapshots without an economy clock use the saved controller clock. Missing receipts use native defaults. Typed older receipts ahead of the fallback clock continue to guard against repeat settlement. Recapture keeps the fallback while those receipts remain ahead, then saves an explicit economy clock when it catches up. Replay protection depends on the history present in the snapshot.
+- The funded-village file round trip tests a wage, bound purchase, meal and workshop batch at a settled boundary. The paused update and same-slot retries leave the result unchanged. The next eligible tick matches the uninterrupted game.
+
 ## Integration handoffs
 
-- #105 installs economic timing, account and production state, and replay guards. Actor money and investments are available to live goal conditions.
-- #756 installs full calendar, RNG, event, memory and scheduler state and owns portable activation. Each staged actor has a local basic memory service for new activity.
+- #756 installs full calendar, RNG, event, memory and scheduler state, including in-flight economic actions, and owns portable activation. Each staged actor has a local basic memory service for new activity.
 - #757 verifies save, shutdown, restart, and continuation through the public boundary using the full assemblage. Structured personal history, explicit preferences and banking are tracked in #140–#142.
