@@ -215,6 +215,29 @@ try:
     assert saved_meal.food_id == received.uuid and candidate._execute_single_action(rebuilt_buyer, saved_meal)
     assert rebuilt_buyer.meals_consumed == 1 and not rebuilt_buyer.inventory.get_all_items()
     assert rebuilt_economy.item_availability() == {'Farm Produce': 5}
+    assert candidate._execute_single_action(rebuilt_buyer, new_sale)
+    def restored_sale_state():
+        return [(credit_cents(resident.wealth_money), resident.inventory.count_food_items_total())
+                for resident in (rebuilt_seller, rebuilt_buyer)]
+
+    settled_sale = restored_sale_state()
+    assert settled_sale == [(after_sale['credits_cents'][0] + 300, 4), (after_sale['credits_cents'][1] - 300, 1)]
+    for quantity, price in ((5, 3), (1, 1000)):
+        unavailable = TradeAction(rebuilt_seller.uuid, produced.uuid, rebuilt_buyer.uuid,
+                                  quantity=quantity, unit_price=price, graph_manager=rebuilt_graph)
+        assert not candidate._execute_single_action(rebuilt_buyer, unavailable)
+        assert restored_sale_state() == settled_sale
+
+    rebuilt_economy.jobs.assign_character_to_job(rebuilt_buyer, 'Teacher')
+    assert candidate._execute_single_action(rebuilt_buyer, WorkAction('Teacher', graph_manager=rebuilt_graph))
+    assert rebuilt_buyer.work_services == {'education': 4}
+    recaptured = candidate.capture_actor_snapshot(saved)
+    second = GameplayController.from_actor_snapshot(recaptured, time_manager=restored_clock(), config=config)
+    try:
+        teacher = second.graph_manager.resolve_node(buyer.uuid, 'character')
+        assert teacher.work_services == second.graph_manager.G.nodes[teacher]['work_services'] == {'education': 4}
+    finally:
+        second.close()
 finally:
     candidate.close()
 

@@ -256,7 +256,7 @@ try:
 
     historical = deepcopy(legacy)
     historical['clock']['elapsed_seconds'] = 4
-    historical['economy']['production'][0]['state']['last_production_tick'] = 0
+    historical['economy']['production'] = deepcopy(saved['economy']['production'])
     historical['economy']['village_terms'] = saved['economy']['village_terms']
     for account in historical['economy']['accounts']:
         if account['actor_id'] == str(identities[2]):
@@ -271,6 +271,24 @@ try:
                        for action in old.economic_simulation.decision_view(villagers(old)[2]).offers)
         assert not any(isinstance(action, EatAction)
                        for action in old.economic_simulation.decision_view(villagers(old)[4]).offers)
+        recaptured = old.capture_actor_snapshot(historical)
+        assert 'elapsed_seconds' not in recaptured['economy']
+        legacy_reload = restore(recaptured)
+        try:
+            production = observe(legacy_reload)['production']
+            assert production == settled['production']
+            legacy_reload.paused = False
+            legacy_reload.update_game_state(8.25)
+            assert observe(legacy_reload)['production'] == production
+            assert not execute_shift(legacy_reload, 1)
+            assert not execute_purchase(legacy_reload, 12)
+            assert not execute_meal(legacy_reload, 12)
+            assert 'elapsed_seconds' not in legacy_reload.capture_actor_snapshot(recaptured)['economy']
+            legacy_reload.update_game_state(.25)
+            assert observe(legacy_reload)['production'] == production
+            assert legacy_reload.capture_actor_snapshot(recaptured)['economy']['elapsed_seconds'] == 12.5
+        finally:
+            legacy_reload.close()
     finally:
         old.close()
 
@@ -1177,13 +1195,23 @@ try:
     document['world']['buildings'].append(
         {'id': building_id, 'kind': 'workshop', 'location_id': lot_id,
          'state': {'name': mill.name, 'condition': 100, 'resources': mill.get_resource_levels()}})
+    legacy_id = 'east-workshop'
+    legacy_key = str(runtime_uuid('buildings', legacy_id))
+    visual.map_controller.buildings.append({'uuid': legacy_key, 'type': 'workshop', 'name': 'East mill'})
+    visual.building_manager.register_building(legacy_key, 'workshop')
+    document['world']['buildings'].append(
+        {'id': legacy_id, 'kind': 'workshop', 'location_id': lot_id,
+         'state': {'name': 'East mill', 'condition': 100,
+                   'resources': visual.building_manager.get_building_resources(legacy_key)}})
     visual.paused = False
     visual.update_game_state(12.5)
     live = mill.get_resource_levels()
     assert (live['materials'], live['tools'], live['goods']) == (46, 13, 2)
+    assert visual.building_manager.get_building_resources(legacy_key) == live
     saved = decode_snapshot(encode_snapshot(visual.capture_actor_snapshot(document)))
     production = {row['building_id']: row['state'] for row in saved['economy']['production']}
     assert production[building_id]['last_production_tick'] == 12.5
+    assert production[legacy_id]['last_production_tick'] == 12.5
     headless = GameplayController.from_actor_snapshot(saved, time_manager=restored_clock(),
                                                         config={**config, 'headless': True})
     try:
@@ -1191,6 +1219,7 @@ try:
         headless.paused = False
         headless.update_game_state(0)
         assert restored.get_resource_levels() == live
+        assert headless._restored_world.buildings[legacy_id].get_resource_levels() == live
     finally:
         headless.close()
 finally:

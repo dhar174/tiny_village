@@ -3826,6 +3826,12 @@ class GameplayController:
         world = getattr(self, '_restored_world', None)
         return world.buildings.values() if world is not None else ()
 
+    @staticmethod
+    def _production_building_id(building):
+        if isinstance(building, dict):
+            return str(building.get('uuid', building.get('name', 'unknown')))
+        return str(getattr(building, 'uuid', None) or getattr(building, 'name', 'unknown'))
+
     def update_game_state(self, dt):
         """
         Update all game systems with delta time, improved error handling, and automatic recovery.
@@ -3935,12 +3941,11 @@ class GameplayController:
             try:
                 for building in self._production_buildings():
                     if isinstance(building, dict):
-                        building_id = str(building.get('uuid', building.get('name', 'unknown')))
                         building_type = building.get('type', 'building')
                     else:
-                        building_id = str(getattr(building, 'uuid', None) or getattr(building, 'name', 'unknown'))
                         building_type = getattr(building, 'building_type', getattr(building, 'type', 'building'))
-                    self.building_manager.process_production(building_id, building_type, self._planning_time)
+                    self.building_manager.process_production(
+                        self._production_building_id(building), building_type, self._planning_time)
                     if not self._validate_live_world(actors=True):
                         return
             except Exception as error:

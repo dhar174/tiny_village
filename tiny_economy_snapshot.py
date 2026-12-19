@@ -4,7 +4,7 @@ from itertools import chain
 from tiny_economic_simulation import EconomicSimulation, VillageEconomyTerms, credit_cents
 from tiny_items import FoodItem
 from tiny_snapshot import _fail, _integer, _object, _text
-from tiny_world_restore import _position, _runtime_real
+from tiny_world_restore import _position, _runtime_real, runtime_uuid
 
 
 _SLOT_FIELDS = ('last_meal_slot', 'last_village_purchase_slot')
@@ -96,6 +96,11 @@ def capture_economy(document, controller, actor_ids, entities):
     payload = document['economy']
     economy = controller.economic_simulation
     payload['elapsed_seconds'] = _elapsed(economy.elapsed, 'economy.elapsed_seconds')
+    planning_time = document['clock']['elapsed_seconds']
+    original = getattr(controller, '_restored_economy', None)
+    legacy_clock = original is not None and 'elapsed_seconds' not in original and economy.elapsed == planning_time
+    future_receipts = False
+    meal_slot = None if legacy_clock else economy.meal_slot
     terms = economy.village_terms
     if terms is None:
         payload.pop('village_terms', None)
@@ -117,38 +122,52 @@ def capture_economy(document, controller, actor_ids, entities):
         identifier = actor_ids[actor.uuid]
         path = f'economy.accounts[{identifier!r}]'
         native = controller.graph_manager.get_character_state(actor)
-        _verify_work_slot(native['last_work_slot'], economy, identifier)
+        if not legacy_clock:
+            _verify_work_slot(native['last_work_slot'], economy, identifier)
         account = old_accounts.get(identifier, {'actor_id': identifier, 'state': {}})
         account['balance_cents'] = _money(native['wealth_money'], f'{path}.balance_cents')
         # The actor record already owns the work slot, even if the template has a stale copy.
         account['state'].pop('last_work_slot', None)
-        account['state'].update(_receipts(native, f'{path}.state', economy.meal_slot))
+        receipts = _receipts(native, f'{path}.state', meal_slot)
+        if (native['last_work_slot'] > economy.work_slot
+                or any(receipts[field] > economy.meal_slot for field in _SLOT_FIELDS)):
+            future_receipts = True
+        account['state'].update(receipts)
         accounts.append(account)
     payload['accounts'] = accounts
 
     manager = controller.building_manager
+    live_buildings = {controller._production_building_id(building) for building in controller._production_buildings()}
+    live_buildings.update(str(building.uuid) for (kind, _), building in entities.objects.items() if kind == 'buildings')
     production = {row['building_id']: row for row in payload['production']}
     for row in document['world']['buildings']:
         identifier = row['id']
-        building = entities.objects.get(('buildings', identifier))
-        if building is None:
+        key = str(runtime_uuid('buildings', identifier))
+        if key not in live_buildings:
             continue  # The template may supply a building absent from the live controller.
-        key = str(building.uuid)
         resources = manager.get_building_resources(key)
         if resources is not None:
             for field, amount in resources.items():
                 _integer(amount, f'world.buildings[{identifier!r}].state.resources.{field}')
             row['state']['resources'] = resources
         record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})
-        record['state']['last_production_tick'] = _production_tick(
-            manager.last_production_tick.get(key, 0), document['clock']['elapsed_seconds'], identifier)
+        record['state']['last_production_tick'] = manager.last_production_tick.get(key, 0)
+    for identifier, record in production.items():
+        tick = _production_tick(record['state'].get('last_production_tick', 0),
+                                None if legacy_clock else planning_time, identifier)
+        if tick > planning_time:
+            future_receipts = True
     payload['production'] = list(production.values())
+    if legacy_clock and future_receipts:
+        # The controller clock is still the exact fallback. Keep it as the only saved
+        # clock until it catches up with the older receipts, so another load keeps them.
+        payload.pop('elapsed_seconds')
 
 
 def _production_tick(value, planning_time, building_id):
     path = f'economy.production[{building_id!r}].state.last_production_tick'
     value = _elapsed(value, path)
-    if value > planning_time:
+    if planning_time is not None and value > planning_time:
         _fail(path, 'production is later than the saved controller tick')
     return value
 
@@ -179,7 +198,7 @@ def restore_economy(payload, world, actors, planning_time):
         identifier = row['building_id']
         building_id = str(world.buildings[identifier].uuid)
         manager.last_production_tick[building_id] = _production_tick(
-            row['state'].get('last_production_tick', 0), planning_time, identifier)
+            row['state'].get('last_production_tick', 0), planning_time if has_economy_clock else None, identifier)
     graph.economic_simulation = economy
     if economy.village_terms is not None:
         # Staged stacks built their default Eat action before the market was bound.
