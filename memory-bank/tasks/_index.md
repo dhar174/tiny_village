@@ -1,6 +1,7 @@
 ## Tasks Index
 
 ## In Progress
+- [TASK044](TASK044-economy-restore-105.md) P7-05 settled economy restoration (#105) — restore native economy receipts and production into the paused snapshot candidate. Public activation belongs to #756 (Updated: 2026-12-19 America/New_York).
 - [TASK043](TASK043-actor-restore-102.md) P7-03 actor restoration (#102) — v1 actor capture and paused controller staging with ordered plan progress (Updated: 2026-12-14 America/New_York).
 - [TASK041](TASK041-versioned-snapshots-755.md) P7-01 snapshot contract and atomic saves (#755) — #846 includes validation against lossy Unicode and RNG states; portable runtime restore remains separate (Updated: 2026-12-10 America/New_York).
 - [TASK040](TASK040-economic-integration-198.md) P6-04 economic integration (#198) — one graph-backed work, trade, and consumption path. #750/#751 and final integration remain separate (Updated: 2026-12-05 America/New_York).

@@ -51,6 +51,294 @@ def restored_clock():
 
 
 class TestRestoreActors(RecoveryWorld):
+    def test_settled_economy_survives_disk_round_trip_and_resumes_on_the_same_tick(self):
+        self.run_python('''
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+import json
+from actions import BuyFoodAction, EatAction, WorkAction, apply_attribute_change
+from tests.test_world_restore import saved_village
+from tiny_actor_restore import restore_economy
+from tiny_gameplay_controller import GameplayController
+from tiny_snapshot import SnapshotFormatError, decode_snapshot, write_snapshot
+from tiny_time_manager import GameCalendar, GameTimeManager
+from tiny_world_restore import runtime_uuid
+from village_economy_scenario import HOME, MARKET, WORKSHOP, VillageEconomyEpisode
+
+config = {'headless': True, 'checkpoint': {'auto_enabled': False}}
+episode = VillageEconomyEpisode(market_meals=4, employer_credits=40, bob_credits=20)
+try:
+    source, graph = episode.controller, episode.graph
+    worker, payer, buyer, seller, diner = (episode.accounts[key] for key in (
+        'villager_emma', 'employer', 'villager_bob', 'market', 'villager_casey'))
+    identities = tuple(resident.uuid for resident in (worker, payer, buyer, seller, diner))
+    for resident in episode.accounts.values():
+        resident.home = episode.locations[HOME]
+    for resident, point in ((worker, WORKSHOP), (buyer, MARKET)):
+        graph.update_location(resident, point)
+        resident.position = point
+    apply_attribute_change(worker, graph, 'wealth_money', lambda _: 10)
+    apply_attribute_change(worker, graph, 'energy', lambda _: 95)
+    apply_attribute_change(diner, graph, 'hunger_level', lambda _: 100)
+    diner.inventory.get_food_items()[0].set_quantity(2)
+    market_stack = seller.inventory.get_food_items()[0].uuid
+    terms = episode.terms
+
+    template = saved_village()
+    template['actors'] = template['relationships'] = template['plans'] = template['memory'] = []
+    template['economy']['accounts'] = []
+    template['events']['pending'] = []
+    template['world']['items'] = []
+    template['world']['locations'] = [
+        {'id': str(location.uuid), 'kind': 'outdoor',
+         'state': {'name': location.name, 'position': list(point), 'size': [1, 1]}}
+        for point, location in episode.locations.items()
+    ]
+    workshop = template['world']['buildings'][0]
+    workshop['location_id'] = str(episode.locations[WORKSHOP].uuid)
+    workshop['state']['owner_id'] = str(payer.uuid)
+    workshop['state']['resources']['materials'] = 16
+    seed = source.capture_actor_snapshot(template)
+finally:
+    episode.close()
+
+building_id = str(runtime_uuid('buildings', 'workshop'))
+def restore(document):
+    return GameplayController.from_actor_snapshot(
+        document, time_manager=GameTimeManager(GameCalendar(start_year=2027)), config=config)
+
+def villagers(game):
+    return tuple(game.graph_manager.resolve_node(identifier, 'character') for identifier in identities)
+
+def observe(game):
+    economy = game.economic_simulation
+    residents = villagers(game)
+    worker, payer, customer, merchant, diner = residents
+    states = [game.graph_manager.get_character_state(resident) for resident in residents]
+    for resident, state in zip(residents, states):
+        assert resident.inventory is state['inventory']
+        for field in ('wealth_money', 'work_shifts_completed', 'work_wages_received',
+                      'last_work_slot', 'meals_consumed', 'last_meal_slot', 'last_village_purchase_slot'):
+            assert getattr(resident, field) == state[field]
+    pool = game.building_manager.building_resources[building_id]
+    return {
+        'balances': [state['wealth_money'] for state in states],
+        'inventories': [[(item.name, item.quantity) for item in resident.inventory.get_all_items()]
+                        for resident in (customer, merchant, diner)],
+        'available': economy.item_availability(),
+        'job': economy.jobs.career_checkpoint(worker),
+        'work': (worker.work_shifts_completed, states[0].get('work_wages_received'), worker.last_work_slot),
+        'purchase': states[2].get('last_village_purchase_slot'),
+        'meal': (diner.meals_consumed, diner.last_meal_slot, diner.hunger_level, diner.energy),
+        'production': (pool.materials, pool.tools, pool.goods,
+                       game.building_manager.last_production_tick.get(building_id)),
+        'slots': (economy.work_slot, economy.meal_slot),
+        'clocks': (game._planning_time, economy.elapsed),
+    }
+
+def execute_shift(game, slot):
+    worker = villagers(game)[0]
+    action = WorkAction('Farmer', occurrence=slot, graph_manager=game.graph_manager)
+    return game._execute_single_action(worker, action)
+
+def execute_purchase(game, slot):
+    customer, merchant = villagers(game)[2:4]
+    action = BuyFoodAction(market_stack, customer.uuid, seller_id=merchant.uuid, unit_price=5,
+                           graph_manager=game.graph_manager)
+    action.require_list_price = True
+    action.purchase_slot = slot
+    return game._execute_single_action(customer, action)
+
+def execute_meal(game, slot):
+    diner = villagers(game)[4]
+    action, = diner.inventory.get_food_items()[0].get_possible_interactions()
+    assert isinstance(action, EatAction) and action.energy_gain == terms.meal_energy_gain
+    action.offered_slot = slot
+    return game._execute_single_action(diner, action)
+
+def stacks(game):
+    return [[(item.uuid, item.quantity) for item in resident.inventory.get_all_items()]
+            for resident in villagers(game)]
+
+continuous = restore(seed)
+try:
+    continuous.paused = False
+    continuous.weather_system['current_weather'] = 'clear'
+    continuous.update_game_state(12.5)
+    assert execute_shift(continuous, 1)
+    assert execute_purchase(continuous, 12)
+    assert execute_meal(continuous, 12)
+    continuous.economic_simulation.advance(12.75)
+    settled = observe(continuous)
+    assert settled['balances'] == [20, 30, 15, 5, 0] and settled['work'] == (1, 10, 1), settled
+    assert settled['inventories'] == [[('Village Meal', 1)], [('Village Meal', 3)], [('Village Meal', 1)]], settled
+    assert settled['available'] == {'Village Meal': 5} and settled['purchase'] == 12, settled
+    assert settled['meal'][:3] == (1, 12, 40), settled
+    assert settled['production'] == (12, 5, 6, 12.5), settled
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / 'economy.json'
+        write_snapshot(path, continuous.capture_actor_snapshot(seed))
+        saved = decode_snapshot(path.read_bytes())
+
+    source_graph = continuous.graph_manager
+    def source_state():
+        return (tuple(source_graph.G.nodes), tuple(source_graph.G.edges(keys=True)),
+                [resident.inventory for resident in villagers(continuous)], stacks(continuous),
+                deepcopy(continuous.building_manager.last_production_tick), observe(continuous))
+
+    source_before = source_state()
+    for target, field, value, message in (
+        ('economy', 'elapsed_seconds', False, 'elapsed_seconds'),
+        ('account', 'balance_cents', 9999, 'disagrees'),
+        ('actor', 'last_work_slot', 2, 'last_work_slot'),
+        ('receipt', 'last_meal_slot', 12.5, 'last_meal_slot'),
+        ('receipt', 'last_village_purchase_slot', 13, 'last_village_purchase_slot'),
+        ('receipt', 'meals_consumed', -1, 'meals_consumed'),
+        ('receipt', 'work_wages_received', .123, 'whole cents'),
+        ('receipt', 'work_goods', {'food': True}, 'work_goods'),
+        ('receipt', 'work_services', [], 'work_services'),
+        ('terms', 'market_id', 'absent-market', 'unknown actor'),
+        ('terms', 'workshop', [1, 'x'], 'workshop'),
+        ('terms', 'meal_price', 0, 'meal_price'),
+        ('production', 'last_production_tick', 12.75, 'later than the saved controller tick'),
+        ('production', 'last_production_tick', True, 'last_production_tick'),
+        ('production', 'registered', False, 'unregistered building has a production receipt'),
+        ('production', 'registered', 'false', 'registered'),
+    ):
+        broken = deepcopy(saved)
+        payload = broken['economy']
+        account = next(row for row in payload['accounts'] if row['actor_id'] == str(identities[0]))
+        worker_row = next(row for row in broken['actors'] if row['id'] == account['actor_id'])
+        record = {'economy': payload, 'account': account, 'receipt': account['state'],
+                  'terms': payload['village_terms'], 'production': payload['production'][0]['state'],
+                  'actor': worker_row['state']}[target]
+        record[field] = value
+        with patch.object(GameplayController, '__init__', side_effect=AssertionError('published a candidate')):
+            try:
+                restore(broken)
+            except SnapshotFormatError as error:
+                assert message in str(error), str(error)
+            else:
+                raise AssertionError((target, field, value))
+        assert source_state() == source_before
+
+    def fail_after_install(payload, world, actors, clock):
+        assert world.graph is not source_graph
+        restore_economy(payload, world, actors, clock)
+        assert world.graph.economic_simulation.village_terms == terms
+        raise RuntimeError('injected late staging failure')
+
+    with (patch('tiny_actor_restore.restore_economy', side_effect=fail_after_install),
+          patch.object(GameplayController, '__init__', side_effect=AssertionError('published a candidate'))):
+        try:
+            restore(saved)
+        except RuntimeError as error:
+            assert str(error) == 'injected late staging failure'
+        else:
+            raise AssertionError('expected injected staging failure')
+    assert source_state() == source_before
+
+    legacy = deepcopy(saved)
+    del legacy['economy']['elapsed_seconds']
+    del legacy['economy']['village_terms']
+    for account in legacy['economy']['accounts']:
+        account['state'] = {'last_work_slot': 0}
+    old = restore(legacy)
+    try:
+        previous_worker, _, previous_buyer, _, previous_diner = villagers(old)
+        assert old.economic_simulation.elapsed == legacy['clock']['elapsed_seconds']
+        assert previous_worker.last_work_slot == 1 and previous_worker.work_wages_received == 0
+        assert previous_buyer.last_village_purchase_slot == previous_diner.last_meal_slot == -1
+        assert previous_diner.meals_consumed == 0
+    finally:
+        old.close()
+
+    historical = deepcopy(legacy)
+    historical['clock']['elapsed_seconds'] = 4
+    historical['economy']['production'] = deepcopy(saved['economy']['production'])
+    historical['economy']['village_terms'] = saved['economy']['village_terms']
+    for account in historical['economy']['accounts']:
+        if account['actor_id'] == str(identities[2]):
+            account['state']['last_village_purchase_slot'] = 12
+        elif account['actor_id'] == str(identities[4]):
+            account['state']['last_meal_slot'] = 12
+    old = restore(historical)
+    try:
+        assert old.economic_simulation.meal_slot == 4
+        assert villagers(old)[0].last_work_slot == 1
+        assert not any(isinstance(action, BuyFoodAction)
+                       for action in old.economic_simulation.decision_view(villagers(old)[2]).offers)
+        assert not any(isinstance(action, EatAction)
+                       for action in old.economic_simulation.decision_view(villagers(old)[4]).offers)
+        recaptured = old.capture_actor_snapshot(historical)
+        assert 'elapsed_seconds' not in recaptured['economy']
+        legacy_reload = restore(recaptured)
+        try:
+            production = observe(legacy_reload)['production']
+            assert production == settled['production']
+            legacy_reload.paused = False
+            legacy_reload.update_game_state(8.25)
+            assert observe(legacy_reload)['production'] == production
+            assert not execute_shift(legacy_reload, 1)
+            assert not execute_purchase(legacy_reload, 12)
+            assert not execute_meal(legacy_reload, 12)
+            assert 'elapsed_seconds' not in legacy_reload.capture_actor_snapshot(recaptured)['economy']
+            legacy_reload.update_game_state(.25)
+            assert observe(legacy_reload)['production'] == production
+            assert legacy_reload.capture_actor_snapshot(recaptured)['economy']['elapsed_seconds'] == 12.5
+        finally:
+            legacy_reload.close()
+    finally:
+        old.close()
+
+    recovered = restore(saved)
+    try:
+        assert recovered.paused and recovered.economic_simulation.village_terms == terms
+        recovered.weather_system['current_weather'] = 'clear'
+        assert all(resident.uuid not in recovered.characters for resident in villagers(recovered)[1:4:2])
+        assert stacks(recovered) == stacks(continuous)
+        assert observe(recovered) == settled, observe(recovered)
+        recovered.update_game_state(200)
+        assert observe(recovered) == settled
+        assert not any(isinstance(action, BuyFoodAction)
+                       for action in recovered.economic_simulation.decision_view(villagers(recovered)[2]).offers)
+        assert not any(isinstance(action, EatAction)
+                       for action in recovered.economic_simulation.decision_view(villagers(recovered)[4]).offers)
+        recovered.paused = False
+        for game in (continuous, recovered):
+            assert not execute_shift(game, 1)
+            assert not execute_purchase(game, 12)
+            assert not execute_meal(game, 12)
+            assert not game.building_manager.process_production(building_id, 'workshop', 12.5)
+            game.update_game_state(0)  # Revisit the saved tick.
+            assert observe(game) == settled
+            game.update_game_state(12)  # The next eligible production tick and fresh market/work slots.
+            assert execute_shift(game, 3)
+            assert execute_purchase(game, 24)
+            assert execute_meal(game, 24)
+            fresh = observe(game)
+            assert not execute_shift(game, 3)
+            assert not execute_purchase(game, 24)
+            assert not game.building_manager.process_production(building_id, 'workshop', 24.5)
+            assert observe(game) == fresh
+            assert game.get_recovery_status()['state'] == 'trusted'
+        after = observe(recovered)
+        assert after == observe(continuous), after
+        assert after['balances'] == [30, 20, 10, 10, 0] and after['work'] == (2, 20, 3), after
+        assert after['inventories'] == [[('Village Meal', 2)], [('Village Meal', 2)], []], after
+        assert after['available'] == {'Village Meal': 4} and after['purchase'] == 24, after
+        assert after['meal'][:3] == (2, 24, 0), after
+        assert after['production'] == (8, 8, 8, 24.5), after
+        print(json.dumps({'settled': settled, 'next_eligible': after}, sort_keys=True))
+    finally:
+        recovered.close()
+finally:
+    continuous.close()
+''')
+
     def test_badges_and_nine_shifts_restore_before_the_next_real_shift(self):
         self.run_world(FIXTURE + '''
 from actions import Action, WorkAction
@@ -886,6 +1174,86 @@ assert 'pygame' not in sys.modules and random.getstate() == before
 
 class TestRestoredActorMap(RecoveryWorld):
     visual = True
+
+    def test_capture_tracks_live_workshop_added_to_restored_map(self):
+        self.run_world(FIXTURE + '''
+from tiny_buildings import Building
+
+document = persisted(stage_input(actor))
+visual = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    lot_id = 'north-lot'
+    building_id = 'north-workshop'
+    lot = Location('North lot', 310, 240, 16, 16, visual.action_system,
+                   location_id=runtime_uuid('locations', lot_id))
+    visual.graph_manager.add_location_node(lot)
+    visual.map_controller.add_location(lot)
+    mill = Building('North mill', 310, 240, 16, 16, 16, action_system=visual.action_system,
+                    building_type='workshop', location=lot, building_manager=visual.building_manager,
+                    building_id=runtime_uuid('buildings', building_id))
+    visual.map_controller.add_building(mill)
+    document['world']['locations'].append(
+        {'id': lot_id, 'kind': 'building', 'state': {'name': lot.name, 'position': [310, 240], 'size': [16, 16]}})
+    document['world']['buildings'].append(
+        {'id': building_id, 'kind': 'workshop', 'location_id': lot_id,
+         'state': {'name': mill.name, 'condition': 100, 'resources': mill.get_resource_levels()}})
+    east_key = str(runtime_uuid('buildings', 'east-workshop')).upper()
+    legacy_buildings = (
+        ('east-workshop', east_key, {'uuid': east_key, 'type': 'workshop', 'name': 'East mill'}),
+        ('west-workshop', 'West mill', {'type': 'workshop', 'name': 'West mill'}),
+        ('central-workshop', 'Central mill', {'uuid': None, 'type': 'workshop', 'name': 'Central mill'}),
+        ('river-workshop', 'River mill', {'uuid': '', 'type': 'workshop', 'name': 'River mill'}),
+    )
+    for legacy_id, legacy_key, data in legacy_buildings:
+        visual.map_controller.buildings.append(data)
+        visual.building_manager.register_building(legacy_key, 'workshop')
+        document['world']['buildings'].append(
+            {'id': legacy_id, 'kind': 'workshop', 'location_id': lot_id,
+             'state': {'name': data['name'], 'condition': 100,
+                       'resources': visual.building_manager.get_building_resources(legacy_key)}})
+    visual.paused = False
+    visual.update_game_state(12.5)
+    live = mill.get_resource_levels()
+    assert (live['materials'], live['tools'], live['goods']) == (46, 13, 2)
+    for _, legacy_key, _ in legacy_buildings:
+        assert visual.building_manager.get_building_resources(legacy_key) == live
+    new_id = 'unregistered-workshop'
+    new_key = runtime_uuid('buildings', new_id)
+    new_mill = Building('New mill', 310, 240, 16, 16, 16, action_system=visual.action_system,
+                        building_type='workshop', location=lot, building_id=new_key)
+    visual.map_controller.add_building(new_mill)
+    document['world']['buildings'].append(
+        {'id': new_id, 'kind': 'workshop', 'location_id': lot_id,
+         'state': {'name': new_mill.name, 'condition': 100, 'resources': live}})
+    assert visual.building_manager.get_building_resources(str(new_key)) is None
+    saved = decode_snapshot(encode_snapshot(visual.capture_actor_snapshot(document)))
+    production = {row['building_id']: row['state'] for row in saved['economy']['production']}
+    assert production[building_id]['last_production_tick'] == 12.5
+    for legacy_id, _, _ in legacy_buildings:
+        assert production[legacy_id]['last_production_tick'] == 12.5
+    headless = GameplayController.from_actor_snapshot(saved, time_manager=restored_clock(),
+                                                        config={**config, 'headless': True})
+    try:
+        restored = headless._restored_world.buildings[building_id]
+        assert headless.building_manager.get_building_resources(str(new_key)) is None
+        headless.paused = False
+        headless.update_game_state(0)
+        visual.update_game_state(0)
+        assert restored.get_resource_levels() == live
+        for legacy_id, _, _ in legacy_buildings:
+            assert headless._restored_world.buildings[legacy_id].get_resource_levels() == live
+        for game in (headless, visual):
+            pool = game.building_manager.building_resources[str(new_key)]
+            assert (pool.materials, pool.tools, pool.goods) == (50, 10, 0)
+            assert game.building_manager.last_production_tick[str(new_key)] == 0
+            game.update_game_state(.25)
+            assert (pool.materials, pool.tools, pool.goods) == (46, 13, 2)
+            assert game.building_manager.last_production_tick[str(new_key)] == 12.75
+    finally:
+        headless.close()
+finally:
+    visual.close()
+''')
 
     def test_move_one_actor_preserves_shared_site_home_and_other_route(self):
         self.run_world(FIXTURE + '''
