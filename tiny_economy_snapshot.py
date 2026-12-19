@@ -4,7 +4,7 @@ from itertools import chain
 from tiny_economic_simulation import EconomicSimulation, VillageEconomyTerms, credit_cents
 from tiny_items import FoodItem
 from tiny_snapshot import _fail, _integer, _object, _text
-from tiny_world_restore import _position, _runtime_real, runtime_uuid
+from tiny_world_restore import _boolean, _position, _runtime_real, runtime_uuid
 
 
 _SLOT_FIELDS = ('last_meal_slot', 'last_village_purchase_slot')
@@ -149,7 +149,7 @@ def _capture_production(document, controller, entities, legacy_clock):
     native_keys = {controller._production_building_id(building) for building in buildings}
     native_keys.update(str(building.uuid) for (kind, _), building in entities.objects.items() if kind == 'buildings')
     live_names = {building['name'] for building in buildings
-                  if isinstance(building, dict) and 'uuid' not in building and type(building.get('name')) is str}
+                  if isinstance(building, dict) and not building.get('uuid') and type(building.get('name')) is str}
     canonical_keys = {runtime_uuid('buildings', key): key for key in native_keys}
     if len(canonical_keys) != len(native_keys):
         _fail('economy.production', 'live production keys collide after UUID normalization')
@@ -168,29 +168,34 @@ def _capture_production(document, controller, entities, legacy_clock):
             _fail(f'economy.production[{identifier!r}]', 'saved buildings share a live production key')
         matched_keys.add(key)
         resources = manager.get_building_resources(key)
-        if resources is not None:
+        record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})['state']
+        if resources is None:
+            record['registered'] = False
+        else:
             for field, amount in resources.items():
                 _integer(amount, f'world.buildings[{identifier!r}].state.resources.{field}')
             row['state']['resources'] = resources
-        record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})
-        record['state']['last_production_tick'] = manager.last_production_tick.get(key, 0)
+            record.pop('registered', None)
+        record['last_production_tick'] = manager.last_production_tick.get(key, 0)
     planning_time = document['clock']['elapsed_seconds']
     after_clock = False
     for identifier, record in production.items():
-        tick = _production_tick(record['state'].get('last_production_tick', 0),
-                                None if legacy_clock else planning_time, identifier)
+        _, tick = _production_receipt(record['state'], None if legacy_clock else planning_time, identifier)
         if tick > planning_time:
             after_clock = True
     payload['production'] = list(production.values())
     return after_clock
 
 
-def _production_tick(value, planning_time, building_id):
-    path = f'economy.production[{building_id!r}].state.last_production_tick'
-    value = _elapsed(value, path)
-    if planning_time is not None and value > planning_time:
-        _fail(path, 'production is later than the saved controller tick')
-    return value
+def _production_receipt(state, planning_time, building_id):
+    path = f'economy.production[{building_id!r}].state'
+    registered = _boolean(state.get('registered', True), f'{path}.registered')
+    tick = _elapsed(state.get('last_production_tick', 0), f'{path}.last_production_tick')
+    if not registered and tick:
+        _fail(f'{path}.last_production_tick', 'unregistered building has a production receipt')
+    if planning_time is not None and tick > planning_time:
+        _fail(f'{path}.last_production_tick', 'production is later than the saved controller tick')
+    return registered, tick
 
 
 def restore_economy(payload, world, actors, planning_time):
@@ -218,8 +223,12 @@ def restore_economy(payload, world, actors, planning_time):
     for row in payload['production']:
         identifier = row['building_id']
         building_id = str(world.buildings[identifier].uuid)
-        manager.last_production_tick[building_id] = _production_tick(
-            row['state'].get('last_production_tick', 0), planning_time if has_economy_clock else None, identifier)
+        registered, tick = _production_receipt(
+            row['state'], planning_time if has_economy_clock else None, identifier)
+        if registered:
+            manager.last_production_tick[building_id] = tick
+        else:
+            manager.building_resources.pop(building_id)
     graph.economic_simulation = economy
     if economy.village_terms is not None:
         # Staged stacks built their default Eat action before the market was bound.

@@ -205,6 +205,8 @@ try:
         ('terms', 'meal_price', 0, 'meal_price'),
         ('production', 'last_production_tick', 12.75, 'later than the saved controller tick'),
         ('production', 'last_production_tick', True, 'last_production_tick'),
+        ('production', 'registered', False, 'unregistered building has a production receipt'),
+        ('production', 'registered', 'false', 'registered'),
     ):
         broken = deepcopy(saved)
         payload = broken['economy']
@@ -1199,6 +1201,8 @@ try:
     legacy_buildings = (
         ('east-workshop', east_key, {'uuid': east_key, 'type': 'workshop', 'name': 'East mill'}),
         ('west-workshop', 'West mill', {'type': 'workshop', 'name': 'West mill'}),
+        ('central-workshop', 'Central mill', {'uuid': None, 'type': 'workshop', 'name': 'Central mill'}),
+        ('river-workshop', 'River mill', {'uuid': '', 'type': 'workshop', 'name': 'River mill'}),
     )
     for legacy_id, legacy_key, data in legacy_buildings:
         visual.map_controller.buildings.append(data)
@@ -1213,6 +1217,15 @@ try:
     assert (live['materials'], live['tools'], live['goods']) == (46, 13, 2)
     for _, legacy_key, _ in legacy_buildings:
         assert visual.building_manager.get_building_resources(legacy_key) == live
+    new_id = 'unregistered-workshop'
+    new_key = runtime_uuid('buildings', new_id)
+    new_mill = Building('New mill', 310, 240, 16, 16, 16, action_system=visual.action_system,
+                        building_type='workshop', location=lot, building_id=new_key)
+    visual.map_controller.add_building(new_mill)
+    document['world']['buildings'].append(
+        {'id': new_id, 'kind': 'workshop', 'location_id': lot_id,
+         'state': {'name': new_mill.name, 'condition': 100, 'resources': live}})
+    assert visual.building_manager.get_building_resources(str(new_key)) is None
     saved = decode_snapshot(encode_snapshot(visual.capture_actor_snapshot(document)))
     production = {row['building_id']: row['state'] for row in saved['economy']['production']}
     assert production[building_id]['last_production_tick'] == 12.5
@@ -1222,11 +1235,20 @@ try:
                                                         config={**config, 'headless': True})
     try:
         restored = headless._restored_world.buildings[building_id]
+        assert headless.building_manager.get_building_resources(str(new_key)) is None
         headless.paused = False
         headless.update_game_state(0)
+        visual.update_game_state(0)
         assert restored.get_resource_levels() == live
         for legacy_id, _, _ in legacy_buildings:
             assert headless._restored_world.buildings[legacy_id].get_resource_levels() == live
+        for game in (headless, visual):
+            pool = game.building_manager.building_resources[str(new_key)]
+            assert (pool.materials, pool.tools, pool.goods) == (50, 10, 0)
+            assert game.building_manager.last_production_tick[str(new_key)] == 0
+            game.update_game_state(.25)
+            assert (pool.materials, pool.tools, pool.goods) == (46, 13, 2)
+            assert game.building_manager.last_production_tick[str(new_key)] == 12.75
     finally:
         headless.close()
 finally:

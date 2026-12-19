@@ -2377,21 +2377,12 @@ class GameplayController:
                         try:
                             # Support both dict-based and instance-based buildings
                             if isinstance(building, dict):
-                                building_id = str(
-                                    building.get("uuid")
-                                    or building.get("name")
-                                    or "unknown"
-                                )
                                 building_type = building.get("type") or "building"
                             else:
-                                uuid_val = getattr(building, "uuid", None)
-                                name_val = getattr(building, "name", None)
-                                type_val = getattr(building, "type", None)
-                                building_id = str(uuid_val or name_val or "unknown")
-                                building_type = type_val or "building"
+                                building_type = getattr(building, "type", None) or "building"
 
                             self.building_manager.register_building(
-                                building_id, building_type
+                                self._production_building_id(building), building_type
                             )
                         except Exception as e:
                             logger.warning(
@@ -3829,8 +3820,8 @@ class GameplayController:
     @staticmethod
     def _production_building_id(building):
         if isinstance(building, dict):
-            return str(building.get('uuid', building.get('name', 'unknown')))
-        return str(getattr(building, 'uuid', None) or getattr(building, 'name', 'unknown'))
+            return str(building.get('uuid') or building.get('name') or 'unknown')
+        return str(getattr(building, 'uuid', None) or getattr(building, 'name', None) or 'unknown')
 
     def update_game_state(self, dt):
         """
