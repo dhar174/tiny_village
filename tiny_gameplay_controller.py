@@ -1929,7 +1929,9 @@ class GameplayController:
         self._runtime_actors = {character.uuid: character for character in self.characters.values()}
         self._runtime_map = self.map_controller
         self._runtime_time_manager = self.gametime_manager
-        self.economic_simulation = self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
+        if _restored is None:
+            self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
+        self.economic_simulation = self.graph_manager.economic_simulation
         self._runtime_economy = self.economic_simulation
         if _restored is not None:
             self._install_restored_plans(_restored.plans, _restored.request_counter)
@@ -3854,7 +3856,7 @@ class GameplayController:
         self._sync_execution_bindings()
         self._planning_time += dt
         try:
-            self.economic_simulation.advance(self._planning_time)
+            self.economic_simulation.advance(self.economic_simulation.elapsed + dt)
         except WorldIntegrityError as error:
             self._halt_runtime('economy', str(error), cause=error)
             return
@@ -3925,27 +3927,19 @@ class GameplayController:
         # Update building production and resource management
         if hasattr(self, "building_manager") and self.building_manager:
             try:
-                current_tick = self._planning_time
-                
-                # Process production for all buildings
-                if self.map_controller and hasattr(self.map_controller, 'buildings'):
-                    for building in self.map_controller.buildings:
-                        if isinstance(building, dict):
-                            building_id = str(building.get('uuid', building.get('name', 'unknown')))
-                            building_type = building.get('type', 'building')
-                        else:
-                            # Support Building instances or other objects without .get()
-                            b_uuid = getattr(building, "uuid", None)
-                            b_name = getattr(building, "name", "unknown")
-                            building_id = str(b_uuid or b_name)
-                            building_type = getattr(
-                                building,
-                                "building_type",
-                                getattr(building, "type", "building"),
-                            )
-                        self.building_manager.process_production(building_id, building_type, current_tick)
-                        if not self._validate_live_world(actors=True):
-                            return
+                buildings = getattr(self.map_controller, 'buildings', ())
+                if self.map_controller is None and hasattr(self, '_restored_world'):
+                    buildings = self._restored_world.buildings.values()
+                for building in buildings:
+                    if isinstance(building, dict):
+                        building_id = str(building.get('uuid', building.get('name', 'unknown')))
+                        building_type = building.get('type', 'building')
+                    else:
+                        building_id = str(getattr(building, 'uuid', None) or getattr(building, 'name', 'unknown'))
+                        building_type = getattr(building, 'building_type', getattr(building, 'type', 'building'))
+                    self.building_manager.process_production(building_id, building_type, self._planning_time)
+                    if not self._validate_live_world(actors=True):
+                        return
             except Exception as error:
                 self._halt_runtime('production', 'Production update did not reach a safe boundary', cause=error)
                 return

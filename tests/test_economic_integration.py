@@ -1,5 +1,6 @@
 """P6-04 transactions through real actors and the controller executor."""
 from tests import test_active_plan_execution
+from tests.test_actor_restore import FIXTURE
 from tests.test_graph_initialization import FreshPythonTestCase
 
 
@@ -117,11 +118,14 @@ assert destination.count_food_items_total() == 1 and buyer.hunger_level == 20
 ''')
 
     def test_shift_output_is_sold_and_the_received_unit_is_eaten(self):
-        self.run_world('''
+        self.run_world(FIXTURE + '''
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from actions import EatAction, TradeAction, WorkAction
 from tiny_economic_simulation import credit_cents
 from tiny_items import FoodItem, ItemInventory
+from tiny_snapshot import write_snapshot
 
 economy = controller.economic_simulation
 economy.jobs.assign_character_to_job(character, 'Farmer')
@@ -129,6 +133,7 @@ buyer = Character('Produce Buyer', 30, job='Unemployed', graph_manager=graph,
                   gametime_manager=controller.gametime_manager, memory_mode='basic',
                   personality_traits=character.personality_traits.to_dict())
 controller.characters[buyer.uuid] = buyer
+template = stage_input(character, buyer)
 seller_bag, buyer_bag = ItemInventory(), ItemInventory()
 set_value('inventory', seller_bag)
 set_value('wealth_money', 10)
@@ -175,6 +180,43 @@ after_sale = snapshot()
 assert after_sale['stock'] == [5, 1] and economy.item_availability() == {'Farm Produce': 6}
 assert after_sale['credits_cents'] == [after_work['credits_cents'][0] + 300,
                                       after_work['credits_cents'][1] - 300]
+
+with TemporaryDirectory() as directory:
+    path = Path(directory) / 'staffed-shift.json'
+    write_snapshot(path, controller.capture_actor_snapshot(template))
+    saved = decode_snapshot(path.read_bytes())
+candidate = GameplayController.from_actor_snapshot(saved, time_manager=restored_clock(), config=config)
+try:
+    rebuilt_graph = candidate.graph_manager
+    rebuilt_seller, rebuilt_buyer = (rebuilt_graph.resolve_node(actor.uuid, 'character')
+                                     for actor in (character, buyer))
+    rebuilt_economy = candidate.economic_simulation
+    assert candidate.paused and rebuilt_economy.village_terms is None
+    assert rebuilt_economy.item_availability() == {'Farm Produce': 6}
+    for rebuilt, live, balance in zip((rebuilt_seller, rebuilt_buyer), (character, buyer),
+                                      after_sale['credits_cents']):
+        assert [(item.uuid, item.quantity) for item in rebuilt.inventory.get_all_items()] == [
+            (item.uuid, item.quantity) for item in live.inventory.get_all_items()]
+        assert credit_cents(rebuilt.wealth_money) == balance
+    assert rebuilt_economy.jobs.career_checkpoint(rebuilt_seller) == economy.jobs.career_checkpoint(character)
+    assert rebuilt_seller.work_goods == after_work['goods_produced']
+    assert rebuilt_seller.work_shifts_completed == 1
+    assert credit_cents(rebuilt_seller.work_wages_credited) == after_work['wages_issued_cents']
+    candidate.paused = False
+    assert not candidate._execute_single_action(
+        rebuilt_seller, WorkAction('Farmer', occurrence=0, graph_manager=rebuilt_graph))
+    assert rebuilt_economy.item_availability() == {'Farm Produce': 6}
+    assert credit_cents(rebuilt_seller.wealth_money) == after_sale['credits_cents'][0]
+    new_sale, = [action for action in rebuilt_economy.decision_view(rebuilt_buyer).offers
+                 if isinstance(action, TradeAction)]
+    assert new_sale.item_key == produced.uuid and new_sale.purchase_slot is None
+    saved_meal, = [action for action in rebuilt_economy.decision_view(rebuilt_buyer).offers
+                   if isinstance(action, EatAction)]
+    assert saved_meal.food_id == received.uuid and candidate._execute_single_action(rebuilt_buyer, saved_meal)
+    assert rebuilt_buyer.meals_consumed == 1 and not rebuilt_buyer.inventory.get_all_items()
+    assert rebuilt_economy.item_availability() == {'Farm Produce': 5}
+finally:
+    candidate.close()
 
 meal, = [a for a in economy.decision_view(buyer).offers if isinstance(a, EatAction)]
 assert meal.food_id == received.uuid

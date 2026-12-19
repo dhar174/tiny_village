@@ -1,0 +1,169 @@
+"""Capture and install settled economy state using the native graph and building manager."""
+from tiny_economic_simulation import EconomicSimulation, VillageEconomyTerms, credit_cents
+from tiny_snapshot import _fail, _integer, _object, _text
+from tiny_world_restore import _position, _runtime_real
+
+
+_SLOT_FIELDS = ('last_meal_slot', 'last_village_purchase_slot')
+_WAGE_FIELDS = ('work_wages_received', 'work_wages_credited')
+_OUTPUT_FIELDS = ('work_goods', 'work_services')
+_ACTORS = ('employer_id', 'market_id')
+_PLACES = ('workshop', 'market')
+_PRICES = ('wage', 'meal_price')
+_ENERGY = ('work_energy_minimum', 'meal_energy_gain')
+
+
+def _elapsed(value, path):
+    value = _runtime_real(value, path)
+    if value < 0:
+        _fail(path, 'expected nonnegative logical time')
+    return value
+
+
+def _count(value, path, *, minimum=0):
+    # Existing action effects can write an integral float through a "set:" value.
+    value = _runtime_real(value, path)
+    if value < minimum or value != int(value):
+        _fail(path, f'expected an integer at least {minimum}')
+    return int(value)
+
+
+def _money(value, path):
+    try:
+        return credit_cents(value)
+    except (ValueError, OverflowError) as error:
+        _fail(path, str(error))
+
+
+def _receipts(state, path, meal_slot):
+    result = {}
+    for field in _SLOT_FIELDS:
+        where = f'{path}.{field}'
+        slot = _count(state.get(field, -1), where, minimum=-1)
+        if slot > meal_slot:
+            _fail(where, 'slot is later than the saved economy clock')
+        result[field] = slot
+    for field in _WAGE_FIELDS:
+        value = state.get(field, 0)
+        _money(value, f'{path}.{field}')
+        result[field] = value
+    result['meals_consumed'] = _count(state.get('meals_consumed', 0), f'{path}.meals_consumed')
+    for field in _OUTPUT_FIELDS:
+        totals = _object(state.get(field, {}), f'{path}.{field}')
+        result[field] = {_text(name, f'{path}.{field}'): _count(amount, f'{path}.{field}.{name}')
+                         for name, amount in totals.items()}
+    return result
+
+
+def _terms(record, actor_uuids):
+    path = 'economy.village_terms'
+    record = _object(record, path)
+    terms = {}
+    for field in _ACTORS:
+        identifier = _text(record.get(field), f'{path}.{field}')
+        if identifier not in actor_uuids:
+            _fail(f'{path}.{field}', 'unknown actor')
+        terms[field] = actor_uuids[identifier]
+    for field in _PLACES:
+        where = f'{path}.{field}'
+        terms[field] = tuple(_runtime_real(axis, where) for axis in _position(record.get(field), where))
+    for field in _PRICES:
+        where = f'{path}.{field}'
+        value = record.get(field)
+        cents = _money(value, where)
+        if field == 'meal_price' and cents == 0:
+            _fail(where, 'expected a positive meal price')
+        terms[field] = value
+    for field in _ENERGY:
+        where = f'{path}.{field}'
+        value = _runtime_real(record.get(field), where)
+        if not 0 <= value <= 100:
+            _fail(where, 'expected a value from 0 to 100')
+        terms[field] = value
+    return VillageEconomyTerms(**terms)
+
+
+def capture_economy(document, controller, actor_ids, entities):
+    """Refresh the economy and live resource pools on a detached v1 document."""
+    payload = document['economy']
+    economy = controller.economic_simulation
+    payload['elapsed_seconds'] = _elapsed(economy.elapsed, 'economy.elapsed_seconds')
+    terms = economy.village_terms
+    if terms is None:
+        payload.pop('village_terms', None)
+    else:
+        saved = {}
+        for field in _ACTORS:
+            identifier = actor_ids.get(getattr(terms, field))
+            if identifier is None:
+                _fail(f'economy.village_terms.{field}', 'actor is absent from the snapshot')
+            saved[field] = identifier
+        saved.update({field: list(getattr(terms, field)) for field in _PLACES})
+        saved.update({field: getattr(terms, field) for field in (*_PRICES, *_ENERGY)})
+        _terms(saved, {saved_id: uid for uid, saved_id in actor_ids.items()})
+        payload['village_terms'] = saved
+
+    old_accounts = {row['actor_id']: row for row in payload['accounts']}
+    accounts = []
+    for actor in controller.graph_manager.characters.values():
+        identifier = actor_ids[actor.uuid]
+        path = f'economy.accounts[{identifier!r}]'
+        native = controller.graph_manager.get_character_state(actor)
+        account = old_accounts.get(identifier, {'actor_id': identifier, 'state': {}})
+        account['balance_cents'] = _money(native['wealth_money'], f'{path}.balance_cents')
+        # The actor record already owns the work slot, even if the template has a stale copy.
+        account['state'].pop('last_work_slot', None)
+        account['state'].update(_receipts(native, f'{path}.state', economy.meal_slot))
+        accounts.append(account)
+    payload['accounts'] = accounts
+
+    manager = controller.building_manager
+    production = {row['building_id']: row for row in payload['production']}
+    for row in document['world']['buildings']:
+        identifier = row['id']
+        building = entities.objects.get(('buildings', identifier))
+        if building is None:
+            continue  # The template may supply a building absent from the live controller.
+        key = str(building.uuid)
+        resources = manager.get_building_resources(key)
+        if resources is not None:
+            for field, amount in resources.items():
+                _integer(amount, f'world.buildings[{identifier!r}].state.resources.{field}')
+            row['state']['resources'] = resources
+        record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})
+        record['state']['last_production_tick'] = _production_tick(
+            manager.last_production_tick.get(key, 0), document['clock']['elapsed_seconds'], identifier)
+    payload['production'] = list(production.values())
+
+
+def _production_tick(value, planning_time, building_id):
+    path = f'economy.production[{building_id!r}].state.last_production_tick'
+    value = _elapsed(value, path)
+    if value > planning_time:
+        _fail(path, 'production is later than the saved controller tick')
+    return value
+
+
+def restore_economy(payload, world, actors, planning_time):
+    """Install validated receipts on the isolated candidate before exposing any offers."""
+    graph = world.graph
+    economy = EconomicSimulation(graph)
+    economy.advance(_elapsed(payload.get('elapsed_seconds', planning_time), 'economy.elapsed_seconds'))
+    if 'village_terms' in payload:
+        economy.village_terms = _terms(payload['village_terms'], {key: actor.uuid for key, actor in actors.items()})
+
+    for row in payload['accounts']:
+        actor = actors[row['actor_id']]
+        path = f"economy.accounts[{row['actor_id']!r}].state"
+        receipts = _receipts(row['state'], path, economy.meal_slot)
+        graph.G.nodes[actor].update(receipts)
+        for field, value in receipts.items():
+            setattr(actor, field, value)
+
+    manager = world.building_manager
+    for row in payload['production']:
+        identifier = row['building_id']
+        building_id = str(world.buildings[identifier].uuid)
+        manager.last_production_tick[building_id] = _production_tick(
+            row['state'].get('last_production_tick', 0), planning_time, identifier)
+    graph.economic_simulation = economy
