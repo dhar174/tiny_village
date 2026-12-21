@@ -1,6 +1,6 @@
 # P7-01 versioned snapshots and atomic saves
 
-[#755](https://github.com/dhar174/tiny_village/issues/755) defines the portable save contract and its file commit boundary. The v1 codec round-trips **detached data only**. The gameplay controller still writes and reads the existing partial same-session format. It rejects versioned input until the ordered restoration work can reconstruct a complete session.
+[#755](https://github.com/dhar174/tiny_village/issues/755) defines the portable save contract and its file commit boundary. The v1 codec validates detached data. [#756](https://github.com/dhar174/tiny_village/issues/756) adds the portable file API for the approved village economy episode. The gameplay controller’s checkpoint methods apply the partial same-session format.
 
 ## Snapshot v1
 
@@ -25,14 +25,40 @@ IDs are stable strings scoped to the referenced record kind. Retain the source I
 - The shared writer serializes before I/O, writes to a unique sibling temporary file, flushes and syncs it, closes the handle, and replaces the destination with `os.replace`. Before replacement, failure leaves an existing save untouched and removes the temporary file. A successful replacement is the commit point. Checkpoint history, successful timestamp, and retention change only afterward. This is atomic file replacement, not a hardware or power-loss durability guarantee.
 - On a missing, corrupt, or incompatible save, keep the live session and existing files. The controller reports failure and logs the cause. Use a known compatible checkpoint for the same session when available. The runtime integrity-halt guard still refuses unsafe saves and restores.
 
+## Portable village saves
+
+Call `episode.save_snapshot(path)` between completed episode updates. Call
+`VillageEconomyEpisode.load_snapshot(path)` to create a separate paused episode.
+Inspect its world or call `resume()` before advancing an unfinished episode
+with `step()` or `run()`. A Finished episode can be inspected and saved again.
+The caller owns the returned episode and closes it with `close()`.
+
+The loader stages and validates the entire candidate before returning it.
+An invalid or unsupported record raises `SnapshotFormatError`. File access
+errors use `OSError` and its subclasses. Any episode already owned by the
+caller continues independently. The atomic writer replaces a prior save
+only after serialization and a successful file commit.
+
+This adapter covers the headless `village-economy-v1` fixture, named episode
+RNG, basic recent and ranked memory, typed village actions, and native
+declarative event schedules. The actor adapter restores supported GOAP
+records separately from the approved episode’s request policy. Controller
+time uses five village minutes per logical second. The episode tick and the
+independent economy clock also travel in the save.
+
+[#757](https://github.com/dhar174/tiny_village/issues/757) uses this API for
+fresh-process continuation proof. [#658](https://github.com/dhar174/tiny_village/issues/658)
+owns the release command and presentation. [#614](https://github.com/dhar174/tiny_village/issues/614)
+owns full NLP, model, embedding, and FAISS index persistence in Phase 9.
+
 ## Verification and handoff
 
 Run the focused checks in locked Python 3.12 core:
 
 ```sh
-python -B -m unittest -v tests.test_snapshot_contract tests.test_tiny_jobs tests.test_runtime_recovery.TestCoreRecovery
+python -B -m unittest -v tests.test_village_economy_snapshot tests.test_snapshot_contract tests.test_tiny_jobs tests.test_runtime_recovery.TestCoreRecovery
 python -B scripts/run_ci_checks.py --profile core --artifacts <core-evidence>
 python -B scripts/run_ci_checks.py --profile visual --artifacts <visual-evidence>
 ```
 
-[#103](https://github.com/dhar174/tiny_village/issues/103) through [#756](https://github.com/dhar174/tiny_village/issues/756) own the restore adapters and eventual activation of portable saves. [#757](https://github.com/dhar174/tiny_village/issues/757) owns fresh-process continuation proof, including failed loads and the paused and Finished states. [#614](https://github.com/dhar174/tiny_village/issues/614) owns full model/index persistence later.
+[#103](https://github.com/dhar174/tiny_village/issues/103) through [#756](https://github.com/dhar174/tiny_village/issues/756) supply the world, actor, economy, and continuation adapters used by the portable episode API. [#757](https://github.com/dhar174/tiny_village/issues/757) owns fresh-process continuation proof, including failed loads and the paused and Finished states. [#614](https://github.com/dhar174/tiny_village/issues/614) owns full model/index persistence later.

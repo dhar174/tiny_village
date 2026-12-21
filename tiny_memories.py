@@ -23,6 +23,8 @@ import time
 from collections import deque
 from datetime import datetime, timedelta
 
+from uuid import uuid4
+
 import networkx as nx
 from networkx import node_link_data
 import numpy as np
@@ -613,6 +615,7 @@ class MemoryQuery:
 # @track_calls
 class Memory:
     def __init__(self, description, creation_time=None, importance_score=0):
+        self.snapshot_id = str(uuid4())
         self.description = description
         self.creation_time = datetime.now() if creation_time is None else creation_time
         self.last_access_time = self.creation_time
@@ -2628,6 +2631,9 @@ class MemoryManager:
             return False
 
     def add_memory(self, memory):
+        logical_tick = getattr(self.gametime_manager, 'logical_tick', None)
+        if logical_tick is not None and isinstance(memory, Memory) and not hasattr(memory, 'snapshot_tick'):
+            memory.snapshot_tick = logical_tick()
         self.flat_access.add_memory(memory)
 
     @_requires_memory_feature('nlp')

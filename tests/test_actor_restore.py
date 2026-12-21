@@ -1090,6 +1090,38 @@ finally:
     candidate.close()
 ''')
 
+    def test_pending_event_plan_keeps_the_occurrence_and_request(self):
+        self.run_world(FIXTURE + '''
+from datetime import datetime
+from tiny_event_handler import Event
+
+template = stage_input(actor)
+apply_attribute_change(actor, graph, 'safety', lambda _: 75)
+apply_attribute_change(actor, graph, 'energy', lambda _: 60)
+event = Event('Cold front', datetime.now(), 'weather', 5, -5, participants=[actor],
+              action_system=controller.action_system)
+controller.events.append(event)
+controller.update_game_state(.25)
+queued, = controller._plan_records[actor.uuid]['pending']
+origin = queued['event_origin']
+assert origin.occurrence_id == controller.event_handler.last_successful_occurrences[id(event)]
+document = persisted(template)
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    rebound, = candidate._plan_records[actor.uuid]['pending']
+    assert rebound['event_origin'] == origin
+    assert rebound['request'].request_id == queued['request'].request_id
+    candidate.paused = False
+    for simulation in (controller, candidate):
+        simulation.update_game_state(.75)
+    old, = controller.action_resolver.execution_history
+    new, = candidate.action_resolver.execution_history
+    assert new['action_name'] == old['action_name'] == 'Take Shelter'
+    assert new['plan'] == old['plan'] and new['event_origin'] == old['event_origin']
+finally:
+    candidate.close()
+''')
+
     def test_owned_stock_can_be_dropped_after_a_partial_drop_and_restore(self):
         self.run_world(FIXTURE + '''
 from tiny_items import FoodItem, ItemInventory, ItemObject

@@ -52,6 +52,16 @@ def _effect(attribute, change):
     return {'targets': ['initiator'], 'attribute': attribute, 'change_value': change}
 
 
+def move_action(graph, origin, destination):
+    return Action('Move', [Condition('Bound tile', 'coordinates_location', None, origin, 'eq')],
+                  [_effect('coordinates_location', destination)], cost=1, graph_manager=graph)
+
+
+def home_rest_action(graph):
+    return Action('Rest at home', [Condition('At home', 'coordinates_location', None, HOME, 'eq')],
+                  [_effect('energy', _need(3))], cost=1, graph_manager=graph)
+
+
 @dataclass(frozen=True)
 class Objective:
     name: str
@@ -60,20 +70,38 @@ class Objective:
     target: object
     operator: str
 
+    @classmethod
+    def from_goal(cls, goal):
+        condition, = goal.iter_completion_conditions()
+        return cls(goal.description, goal.name, condition.attribute, condition.satisfy_value, condition.operator)
+
 
 class VillageEconomyEpisode:
     """Drive one accepted fixture through the actual controller and Action contracts."""
 
-    def __init__(self, *, market_meals=6, employer_credits=100, bob_credits=5):
-        for value in (market_meals, employer_credits, bob_credits):
-            if type(value) is not int or value < 0:
-                raise ValueError('Episode inputs must be nonnegative integers')
-        self.graph = GraphManager.create_isolated()
-        self.controller = GameplayController(self.graph, {
+    @staticmethod
+    def controller_config(*, planning=None):
+        return {
             'headless': True, 'memory': {'mode': 'basic'},
             'characters': {'count': 0, 'use_llm': False},
-            'checkpoint': {'auto_enabled': False},
-        })
+            'checkpoint': {'auto_enabled': False}, 'planning': planning or {},
+        }
+
+    def __init__(self, *, market_meals=6, employer_credits=100, bob_credits=5):
+        from village_economy_snapshot import VillageClock
+
+        self.inputs = dict(market_meals=market_meals, employer_credits=employer_credits, bob_credits=bob_credits)
+        for value in self.inputs.values():
+            if type(value) is not int or value < 0:
+                raise ValueError('Episode inputs must be nonnegative integers')
+        self.tick = 0
+        self._stepping = self._closed = False
+        self.graph = GraphManager.create_isolated()
+        self.controller = GameplayController(self.graph, self.controller_config())
+        clock = VillageClock(lambda: self.controller._planning_time, lambda: self.tick)
+        self.controller.gametime_manager = self.controller._runtime_time_manager = clock
+        self.controller.event_handler.time_manager = clock
+        self.controller.event_handler.occurrence_history = {}
         try:
             self._setup(market_meals, employer_credits, bob_credits)
         except BaseException:
@@ -86,9 +114,14 @@ class VillageEconomyEpisode:
         self.rng_initial = self._rng_digest()
         self.locations = {}
         for label, point in (('Home', HOME), ('Workshop', WORKSHOP), ('Market', MARKET)):
-            self.locations[point] = Location(label, *point, 1, 1, controller.action_system)
+            self.locations[point] = Location(label, *point, 1, 1, controller.action_system,
+                                             location_id=_stable_id(f'site/{label}'))
             self.graph.add_location_node(self.locations[point])
-        self.house = House('Village Home', *HOME, 3, 1, 1, 'Village square')
+        self.house = House('Village Home', *HOME, 3, 1, 1, 'Village square',
+                           location=self.locations[HOME], action_system=controller.action_system,
+                           building_id=_stable_id('house'))
+        self.house.building_manager = controller.building_manager
+        self.house.building_manager.register_building(str(self.house.uuid), 'house')
         self.actors = {
             key: self._actor(key, name, HOME, hunger, energy,
                              bob_credits if key == 'villager_bob' else credits, meals)
@@ -106,6 +139,8 @@ class VillageEconomyEpisode:
         controller.weather_system['current_weather'] = 'clear'
         self.event = Event('scenario_started', VILLAGE_START, 'scenario_started', 1, 0,
                            action_system=controller.action_system)
+        self.event.snapshot_id = str(_stable_id('event/scenario_started'))
+        self.event.created_at = VILLAGE_START
         self.initial = self.snapshot()
         self.totals = self._totals(self.initial)
         # Settle the fixed event at tick zero before any villager picks an objective.
@@ -113,7 +148,6 @@ class VillageEconomyEpisode:
         controller.update_game_state(0)
         _require(self.event.trigger_count == 1 and self.snapshot() == self.initial,
                  'Scenario start must settle exactly once without granting resources')
-        self.tick = 0
         self.trace = []
         self.blocked = {}
         self.progress = dict.fromkeys(self.actors, 0)
@@ -133,7 +167,8 @@ class VillageEconomyEpisode:
                             controller.action_system, calories=600, cooked=True)
             meal.set_id(_stable_id(f'{key}/meal'))
             stocks.append(meal)
-        return Character(name, 30, job='unemployed', hunger_level=_need(hunger),
+        anchor = Location(name, *point, 0, 0, controller.action_system)
+        actor = Character(name, 30, job='unemployed', hunger_level=_need(hunger),
                          energy=_need(energy), wealth_money=credits,
                          home=self.house,
                          inventory=ItemInventory(food_items=stocks),
@@ -142,8 +177,16 @@ class VillageEconomyEpisode:
                          personality_traits=PersonalityTraits(50, 50, 50, 50, 50),
                          physical_beauty=self.rng.randrange(45, 56), romanceable=False,
                          graph_manager=self.graph, action_system=controller.action_system,
-                         gametime_manager=controller.gametime_manager, location=self.locations[point],
+                         gametime_manager=controller.gametime_manager, location=anchor,
                          memory_mode='basic', actor_id=_stable_id(key), rng=self.rng)
+        actor._movement_anchor = anchor
+        self._update_site(actor)
+        return actor
+
+    def _update_site(self, actor):
+        actor.location.set_coordinates(*actor.coordinates_location)
+        actor.site = self.locations.get(actor.coordinates_location)
+        self.graph.G.nodes[actor]['site'] = actor.site
 
     def snapshot(self):
         result = {}
@@ -161,7 +204,7 @@ class VillageEconomyEpisode:
             for field in counters:
                 value = node.get(field, -1 if field.startswith('last_') else 0)
                 _require(value == getattr(actor, field, value), f'{key}: receipt mismatch for {field}')
-                totals[field] = value
+                totals[field] = int(value) if field.startswith('last_') else value
             meals = 0
             for item in stock.get_all_items():
                 quantity = item.get_quantity()
@@ -224,17 +267,15 @@ class VillageEconomyEpisode:
                         continue
                     step = 1 if target[axis] > origin else -1
                     destination = (x + step, y) if axis == 0 else (x, y + step)
-                    actions.append(Action('Move', [Condition('Bound tile', 'coordinates_location',
-                                                             None, (x, y), 'eq')],
-                                          [_effect('coordinates_location', destination)],
-                                          cost=1, graph_manager=graph))
+                    actions.append(move_action(graph, (x, y), destination))
         elif objective.attribute == 'energy':
-            actions.append(Action('Rest at home', [Condition('At home', 'coordinates_location', None, HOME, 'eq')],
-                                  [_effect('energy', _need(3))], cost=1, graph_manager=graph))
+            actions.append(home_rest_action(graph))
         condition = Condition(objective.name, objective.attribute, actor, objective.target, objective.operator)
         goal = Goal(objective.name, actor, actor, 1, objective.reason, {False: [condition]},
                     None, None, None, None, None, None, [], graph, 'Basic Needs', {})
-        return PlanRequest(actor.uuid, goal, source=VILLAGE_PLAN_SOURCE, extra_actions=tuple(actions))
+        next_arrival = self.controller._request_counter + 1
+        return PlanRequest(actor.uuid, goal, source=VILLAGE_PLAN_SOURCE, extra_actions=tuple(actions),
+                           request_id=str(_stable_id(f'request/{self.tick}/{actor.uuid}/{next_arrival}')))
 
     def _block_reason(self, key, objective):
         if objective is None:
@@ -256,6 +297,7 @@ class VillageEconomyEpisode:
         _require(not self.turn_actors or expected_order.index(self.turn_actors[-1]) < expected_order.index(key),
                  'An actor acted twice or out of fixture order')
         self.turn_actors.append(key)
+        self._update_site(self.actors[key])
         after = self.snapshot()
         _require(self._totals(after) == self.totals, 'Action violated village credit or meal conservation')
         if receipt['success']:
@@ -264,21 +306,56 @@ class VillageEconomyEpisode:
             self.progress[key] = self.tick
         else:
             _require(after == self.turn_state, 'A failed action changed authoritative episode state')
-        objective = self.objectives[key]
+        record = self.controller._plan_records[receipt['character_id']]
+        objective = Objective.from_goal(record['active']['request'].goal)
+        self.objectives[key] = objective
         self.trace.append({'id': f'{self.tick}:{key}', 'tick': self.tick, 'actor': key, 'goal': objective.name,
                            'reason': objective.reason, 'action': receipt['action_name'],
                            'outcome': 'committed' if receipt['success'] else 'failed',
                            'before': self.turn_state, 'after': after})
         self.turn_state = after
 
+    @property
+    def finished(self):
+        return self.tick >= TICKS
+
+    def resume(self):
+        if self._closed or self.finished or self.controller._runtime_halted():
+            return False
+        self.controller.paused = False
+        return True
+
+    def save_snapshot(self, path):
+        from village_economy_snapshot import save_episode
+
+        save_episode(self, path)
+
+    @classmethod
+    def load_snapshot(cls, path):
+        from village_economy_snapshot import load_episode
+
+        return load_episode(cls, path)
+
     def step(self):
-        if self.controller.paused:
+        if self._closed or self.controller._runtime_halted():
+            return False
+        if self.finished or self.controller.paused:
             return True
+        if self._stepping:
+            raise RuntimeError('Village update is already in progress')
+        self._stepping = True
+        try:
+            return self._step()
+        finally:
+            self._stepping = False
+
+    def _step(self):
         self.tick += 1
         self.turn_actors = []
         for key, actor in self.actors.items():
             active = self.controller.get_plan_execution_state(actor)
-            if active['phase'] in ('IDLE', 'COMPLETE', 'ERROR') and key not in self.blocked:
+            if (active['phase'] in ('IDLE', 'COMPLETE', 'ERROR') and not active['pending']
+                    and key not in self.blocked):
                 objective = self.objective(key, self.turn_state[key])
                 self.objectives[key] = objective
                 if objective is not None:
@@ -298,7 +375,7 @@ class VillageEconomyEpisode:
         return True
 
     def run(self):
-        while self.tick < TICKS:
+        while not self.finished:
             if self.controller.paused:
                 raise ValueError('Resume the village episode before running to completion')
             if not self.step():
@@ -321,6 +398,7 @@ class VillageEconomyEpisode:
         return result
 
     def close(self):
+        self._closed = True
         self.controller.close()
 
 

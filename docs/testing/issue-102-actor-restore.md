@@ -4,7 +4,7 @@
 
 `restore_actors(document, time_manager=clock)` stages actors, supported relationships, and settled economy state on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of unsupported relationship kinds and the source economy payload. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
 
-The public `load_game_state()` still handles same-session checkpoints and refuses portable snapshots pending #756. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
+The controller’s `load_game_state()` handles same-session checkpoints. [The portable episode API](issue-755-snapshot-contract.md#portable-village-saves) restores `village-economy-v1` from a versioned file. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
 
 ## Saved state
 
