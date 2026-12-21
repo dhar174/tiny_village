@@ -12,6 +12,7 @@ from tiny_actor_goals import (EntityReferences, capture_goal, capture_plans, pac
 from tiny_buildings import Building
 from tiny_characters import Character, Motive, PersonalMotives, PersonalityTraits
 from tiny_economic_simulation import credit_cents
+from tiny_economy_snapshot import capture_economy, restore_economy
 from tiny_items import InvestmentPortfolio, ItemInventory, ItemObject, Stock
 from tiny_jobs import JobManager
 from tiny_locations import Location
@@ -219,11 +220,8 @@ def capture_actors(document, controller):
     graph = controller.graph_manager
     entities = EntityReferences(graph)
     world = result['world']
-    restored_world = getattr(controller, '_restored_world', None)
-    buildings = (restored_world.buildings.values() if restored_world is not None else
-                 getattr(controller.map_controller, 'buildings', ()))
     for kind, live in (('locations', graph.locations.values()),
-                       ('buildings', buildings),
+                       ('buildings', controller._production_buildings()),
                        ('items', graph.objects.values())):
         indexed = {entity.uuid: entity for entity in live if hasattr(entity, 'uuid')}
         for row in world[kind]:
@@ -260,16 +258,10 @@ def capture_actors(document, controller):
                         for actor in graph.characters.values()]
     result['active_actor_ids'] = [actor_ids[actor.uuid] for actor in controller.characters.values()]
     result['relationships'] = _capture_relationships(result['relationships'], graph, actor_ids)
-    accounts = {row['actor_id']: row for row in result['economy']['accounts']}
-    result['economy']['accounts'] = []
-    for row in result['actors']:
-        identifier = row['id']
-        account = accounts.get(identifier, {'actor_id': identifier, 'state': {}})
-        account['balance_cents'] = credit_cents(row['state']['wealth_money'])
-        result['economy']['accounts'].append(account)
     result['plans'] = capture_plans(controller, actor_ids, entities)
     result['clock']['elapsed_seconds'] = controller._planning_time
     result['clock']['plan_request_counter'] = controller._request_counter
+    capture_economy(result, controller, actor_ids, entities)
     validate_snapshot(result)
     return result
 
@@ -551,6 +543,9 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
         world.buildings[building_id].set_owner(actors[actor_id])
 
     _restore_relationships(document['relationships'], actors, graph)
+    clock = document['clock']
+    elapsed = _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds')
+    restore_economy(document['economy'], world, actors, elapsed)
     active = {identifier: actors[identifier] for identifier in document['active_actor_ids']}
     strategy = StrategyManager(graph_manager=graph, use_llm=False)
     plans = restore_plans(document['plans'], active, strategy, references)
@@ -558,7 +553,6 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
         (entry['arrival'] for record in plans.values()
          for entry in (record['active'], *record['pending']) if entry is not None), default=0,
     )
-    clock = document['clock']
     request_counter = clock.get('plan_request_counter', latest_arrival)
     _integer(request_counter, 'clock.plan_request_counter')
     if request_counter < latest_arrival:
@@ -566,4 +560,4 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
     deferred = [row for row in document['relationships'] if row['kind'] not in _RELATIONSHIP_KINDS]
     return RestoredActors(world, actors, tuple(active.values()), plans, time_manager, actions, strategy,
                           deepcopy(deferred), deepcopy(document['economy']),
-                          _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds'), request_counter)
+                          elapsed, request_counter)
