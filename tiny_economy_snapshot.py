@@ -1,6 +1,7 @@
 """Capture and install settled economy state using the native graph and building manager."""
 from itertools import chain
 
+from tiny_building_manager import ResourcePool
 from tiny_economic_simulation import EconomicSimulation, VillageEconomyTerms, credit_cents
 from tiny_items import FoodItem
 from tiny_snapshot import _fail, _integer, _object, _text
@@ -91,16 +92,22 @@ def _terms(record, actor_uuids):
     return VillageEconomyTerms(**terms)
 
 
+def _has_legacy_receipts(payload):
+    marked = _boolean(payload.get('legacy_receipts', False), 'economy.legacy_receipts')
+    return marked or 'elapsed_seconds' not in payload
+
+
 def capture_economy(document, controller, actor_ids, entities):
     """Refresh the economy and live resource pools on a detached v1 document."""
     payload = document['economy']
     economy = controller.economic_simulation
     payload['elapsed_seconds'] = _elapsed(economy.elapsed, 'economy.elapsed_seconds')
+    payload.pop('legacy_receipts', None)
     planning_time = document['clock']['elapsed_seconds']
     original = getattr(controller, '_restored_economy', None)
-    legacy_clock = original is not None and 'elapsed_seconds' not in original and economy.elapsed == planning_time
+    legacy_receipts = original is not None and _has_legacy_receipts(original)
     future_receipts = False
-    meal_slot = None if legacy_clock else economy.meal_slot
+    meal_slot = None if legacy_receipts else economy.meal_slot
     terms = economy.village_terms
     if terms is None:
         payload.pop('village_terms', None)
@@ -122,28 +129,32 @@ def capture_economy(document, controller, actor_ids, entities):
         identifier = actor_ids[actor.uuid]
         path = f'economy.accounts[{identifier!r}]'
         native = controller.graph_manager.get_character_state(actor)
-        if not legacy_clock:
+        if not legacy_receipts:
             _verify_work_slot(native['last_work_slot'], economy, identifier)
         account = old_accounts.get(identifier, {'actor_id': identifier, 'state': {}})
         account['balance_cents'] = _money(native['wealth_money'], f'{path}.balance_cents')
+        state = dict(account['state'])
         # The actor record already owns the work slot, even if the template has a stale copy.
-        account['state'].pop('last_work_slot', None)
+        state.pop('last_work_slot', None)
         receipts = _receipts(native, f'{path}.state', meal_slot)
         if (native['last_work_slot'] > economy.work_slot
                 or any(receipts[field] > economy.meal_slot for field in _SLOT_FIELDS)):
             future_receipts = True
-        account['state'].update(receipts)
+        state.update(receipts)
+        account['state'] = state
         accounts.append(account)
     payload['accounts'] = accounts
 
-    production_after_clock = _capture_production(document, controller, entities, legacy_clock)
-    if legacy_clock and (future_receipts or production_after_clock):
-        # The controller clock is still the exact fallback. Keep it as the only saved
-        # clock until it catches up with the older receipts, so another load keeps them.
-        payload.pop('elapsed_seconds')
+    production_after_clock = _capture_production(document, controller, entities, legacy_receipts)
+    if legacy_receipts and (future_receipts or production_after_clock):
+        if economy.elapsed == planning_time:
+            payload.pop('elapsed_seconds')
+        else:
+            # Keep the independent clock and carry the legacy guards until both clocks catch up.
+            payload['legacy_receipts'] = True
 
 
-def _capture_production(document, controller, entities, legacy_clock):
+def _capture_production(document, controller, entities, legacy_receipts):
     manager = controller.building_manager
     buildings = controller._production_buildings()
     native_keys = {controller._production_building_id(building) for building in buildings}
@@ -168,9 +179,14 @@ def _capture_production(document, controller, entities, legacy_clock):
             _fail(f'economy.production[{identifier!r}]', 'saved buildings share a live production key')
         matched_keys.add(key)
         resources = manager.get_building_resources(key)
-        record = production.setdefault(identifier, {'building_id': identifier, 'state': {}})['state']
+        entry = production.setdefault(identifier, {'building_id': identifier, 'state': {}})
+        record = dict(entry['state'])
+        entry['state'] = record
+        row['state'] = dict(row['state'])
         if resources is None:
             record['registered'] = False
+            # World staging expects a complete pool. The registration marker discards it on restore.
+            row['state']['resources'] = ResourcePool().to_dict()
         else:
             for field, amount in resources.items():
                 _integer(amount, f'world.buildings[{identifier!r}].state.resources.{field}')
@@ -180,7 +196,7 @@ def _capture_production(document, controller, entities, legacy_clock):
     planning_time = document['clock']['elapsed_seconds']
     after_clock = False
     for identifier, record in production.items():
-        _, tick = _production_receipt(record['state'], None if legacy_clock else planning_time, identifier)
+        _, tick = _production_receipt(record['state'], None if legacy_receipts else planning_time, identifier)
         if tick > planning_time:
             after_clock = True
     payload['production'] = list(production.values())
@@ -203,18 +219,18 @@ def restore_economy(payload, world, actors, planning_time):
     graph = world.graph
     economy = EconomicSimulation(graph)
     economy.advance(_elapsed(payload.get('elapsed_seconds', planning_time), 'economy.elapsed_seconds'))
-    has_economy_clock = 'elapsed_seconds' in payload
+    legacy_receipts = _has_legacy_receipts(payload)
     if 'village_terms' in payload:
         economy.village_terms = _terms(payload['village_terms'], {key: actor.uuid for key, actor in actors.items()})
 
     for row in payload['accounts']:
         actor = actors[row['actor_id']]
-        if has_economy_clock:
+        if not legacy_receipts:
             _verify_work_slot(actor.last_work_slot, economy, row['actor_id'])
         path = f"economy.accounts[{row['actor_id']!r}].state"
         # Older v1 writers could carry receipts over from a template while replacing
         # the controller clock. Preserve their typed guards against duplicate effects.
-        receipts = _receipts(row['state'], path, economy.meal_slot if has_economy_clock else None)
+        receipts = _receipts(row['state'], path, None if legacy_receipts else economy.meal_slot)
         graph.G.nodes[actor].update(receipts)
         for field, value in receipts.items():
             setattr(actor, field, value)
@@ -224,7 +240,7 @@ def restore_economy(payload, world, actors, planning_time):
         identifier = row['building_id']
         building_id = str(world.buildings[identifier].uuid)
         registered, tick = _production_receipt(
-            row['state'], planning_time if has_economy_clock else None, identifier)
+            row['state'], None if legacy_receipts else planning_time, identifier)
         if registered:
             manager.last_production_tick[building_id] = tick
         else:

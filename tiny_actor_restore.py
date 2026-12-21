@@ -543,6 +543,9 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
         world.buildings[building_id].set_owner(actors[actor_id])
 
     _restore_relationships(document['relationships'], actors, graph)
+    clock = document['clock']
+    elapsed = _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds')
+    restore_economy(document['economy'], world, actors, elapsed)
     active = {identifier: actors[identifier] for identifier in document['active_actor_ids']}
     strategy = StrategyManager(graph_manager=graph, use_llm=False)
     plans = restore_plans(document['plans'], active, strategy, references)
@@ -550,9 +553,6 @@ def restore_actors(document, *, time_manager, memory_mode='basic') -> RestoredAc
         (entry['arrival'] for record in plans.values()
          for entry in (record['active'], *record['pending']) if entry is not None), default=0,
     )
-    clock = document['clock']
-    elapsed = _runtime_real(clock['elapsed_seconds'], 'clock.elapsed_seconds')
-    restore_economy(document['economy'], world, actors, elapsed)
     request_counter = clock.get('plan_request_counter', latest_arrival)
     _integer(request_counter, 'clock.plan_request_counter')
     if request_counter < latest_arrival:

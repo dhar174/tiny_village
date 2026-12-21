@@ -62,7 +62,7 @@ from actions import BuyFoodAction, EatAction, WorkAction, apply_attribute_change
 from tests.test_world_restore import saved_village
 from tiny_actor_restore import restore_economy
 from tiny_gameplay_controller import GameplayController
-from tiny_snapshot import SnapshotFormatError, decode_snapshot, write_snapshot
+from tiny_snapshot import SnapshotFormatError, decode_snapshot, encode_snapshot, write_snapshot
 from tiny_time_manager import GameCalendar, GameTimeManager
 from tiny_world_restore import runtime_uuid
 from village_economy_scenario import HOME, MARKET, WORKSHOP, VillageEconomyEpisode
@@ -192,6 +192,7 @@ try:
     source_before = source_state()
     for target, field, value, message in (
         ('economy', 'elapsed_seconds', False, 'elapsed_seconds'),
+        ('economy', 'legacy_receipts', 'yes', 'legacy_receipts'),
         ('account', 'balance_cents', 9999, 'disagrees'),
         ('actor', 'last_work_slot', 2, 'last_work_slot'),
         ('receipt', 'last_meal_slot', 12.5, 'last_meal_slot'),
@@ -291,6 +292,28 @@ try:
             assert legacy_reload.capture_actor_snapshot(recaptured)['economy']['elapsed_seconds'] == 12.5
         finally:
             legacy_reload.close()
+        old.economic_simulation.advance(4.25)
+        offset_save = decode_snapshot(encode_snapshot(old.capture_actor_snapshot(historical)))
+        assert offset_save['clock']['elapsed_seconds'] == 4
+        assert offset_save['economy']['elapsed_seconds'] == 4.25
+        assert offset_save['economy']['legacy_receipts'] is True
+        offset_reload = restore(offset_save)
+        try:
+            assert observe(offset_reload)['clocks'] == (4, 4.25)
+            offset_reload.paused = False
+            offset_reload.update_game_state(8.25)
+            assert observe(offset_reload)['production'] == production
+            assert not execute_shift(offset_reload, 1)
+            assert not execute_purchase(offset_reload, 12)
+            assert not execute_meal(offset_reload, 12)
+            assert offset_reload.capture_actor_snapshot(offset_save)['economy']['legacy_receipts'] is True
+            offset_reload.update_game_state(.25)
+            current = offset_reload.capture_actor_snapshot(offset_save)
+            assert current['clock']['elapsed_seconds'] == 12.5
+            assert current['economy']['elapsed_seconds'] == 12.75
+            assert 'legacy_receipts' not in current['economy']
+        finally:
+            offset_reload.close()
     finally:
         old.close()
 
@@ -337,6 +360,106 @@ try:
         recovered.close()
 finally:
     continuous.close()
+''')
+
+    def test_restores_economy_before_validating_saved_goals(self):
+        self.run_world(FIXTURE + '''
+from tiny_items import FoodItem, ItemInventory
+from tiny_utility_functions import UtilityGoal
+
+template = stage_input(actor)
+food = FoodItem('Meal', '', 3, True, 1, 2, controller.action_system, calories=100)
+apply_attribute_change(actor, graph, 'inventory', lambda _: ItemInventory(food_items=[food]))
+apply_attribute_change(actor, graph, 'hunger_level', lambda _: 60)
+apply_attribute_change(actor, graph, 'energy', lambda _: 80)
+meal, = food.get_possible_interactions()
+assert controller._execute_single_action(actor, meal)
+assert controller.queue_plan_request(PlanRequest(actor.uuid, UtilityGoal('Already fed', {'meals_consumed': 1})))
+document = persisted(template)
+request, = document['plans'][0]['state']['pending']
+assert request['phase'] == 'READY' and request['request']['extra_actions'] == []
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    staged = candidate.graph_manager.resolve_node(actor.uuid, 'character')
+    assert candidate.paused and staged.meals_consumed == 1
+    candidate.paused = False
+    for game, villager in ((controller, actor), (candidate, staged)):
+        game.update_game_state(1)
+        assert game.get_plan_execution_state(villager)['phase'] == 'COMPLETE'
+        assert villager.meals_consumed == 1
+finally:
+    candidate.close()
+''')
+
+    def test_capture_keeps_aliased_account_receipts_separate(self):
+        self.run_world(FIXTURE + '''
+from tiny_items import FoodItem, ItemInventory
+
+other = second_actor()
+template = stage_input(actor, other)
+shared = {}
+template['economy']['accounts'] = [
+    {'actor_id': str(villager.uuid), 'balance_cents': 0, 'state': shared} for villager in (actor, other)]
+food = FoodItem('Meal', '', 3, True, 1, 2, controller.action_system, calories=100)
+apply_attribute_change(actor, graph, 'inventory', lambda _: ItemInventory(food_items=[food]))
+apply_attribute_change(actor, graph, 'hunger_level', lambda _: 85)
+apply_attribute_change(actor, graph, 'energy', lambda _: 80)
+meal, = food.get_possible_interactions()
+assert controller._execute_single_action(actor, meal)
+document = persisted(template)
+accounts = {row['actor_id']: row['state'] for row in document['economy']['accounts']}
+assert accounts[str(actor.uuid)]['last_meal_slot'] == 0 and accounts[str(actor.uuid)]['meals_consumed'] == 1
+assert accounts[str(other.uuid)]['last_meal_slot'] == -1 and accounts[str(other.uuid)]['meals_consumed'] == 0
+assert shared == {}
+candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    staged = candidate.graph_manager.resolve_node(actor.uuid, 'character')
+    stock, = staged.inventory.get_food_items()
+    replay, = stock.get_possible_interactions()
+    candidate.paused = False
+    assert not candidate._execute_single_action(staged, replay)
+    assert stock.quantity == 1 and staged.meals_consumed == 1
+finally:
+    candidate.close()
+''')
+
+    def test_capture_keeps_aliased_production_receipts_separate(self):
+        self.run_world(FIXTURE + '''
+document = persisted(stage_input(actor))
+primary = document['world']['buildings'][0]
+primary['state']['resources']['materials'] = 16
+inactive = deepcopy(primary)
+inactive['id'] = 'inactive-workshop'
+inactive['state']['name'] = 'Inactive workshop'
+inactive['state']['resources']['materials'] = 0
+document['world']['buildings'].append(inactive)
+game = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
+try:
+    game.paused = False
+    game.update_game_state(12.5)
+    first = game._restored_world.buildings[primary['id']]
+    assert game.building_manager.last_production_tick[str(first.uuid)] == 12.5
+    live_primary = first.get_resource_levels()
+    live_inactive = game._restored_world.buildings[inactive['id']].get_resource_levels()
+    shared_receipt = {}
+    document['economy']['production'] = [
+        {'building_id': row['id'], 'state': shared_receipt} for row in (primary, inactive)]
+    # A caller can also reuse the same world-state template for multiple buildings.
+    inactive['state'] = primary['state']
+    saved = decode_snapshot(encode_snapshot(game.capture_actor_snapshot(document)))
+    ticks = {row['building_id']: row['state']['last_production_tick']
+             for row in saved['economy']['production']}
+    assert ticks == {primary['id']: 12.5, inactive['id']: 0} and shared_receipt == {}
+    replay = GameplayController.from_actor_snapshot(saved, time_manager=restored_clock(), config=config)
+    try:
+        replay.paused = False
+        replay.update_game_state(0)
+        assert replay._restored_world.buildings[primary['id']].get_resource_levels() == live_primary
+        assert replay._restored_world.buildings[inactive['id']].get_resource_levels() == live_inactive
+    finally:
+        replay.close()
+finally:
+    game.close()
 ''')
 
     def test_badges_and_nine_shifts_restore_before_the_next_real_shift(self):
@@ -1224,7 +1347,7 @@ try:
     visual.map_controller.add_building(new_mill)
     document['world']['buildings'].append(
         {'id': new_id, 'kind': 'workshop', 'location_id': lot_id,
-         'state': {'name': new_mill.name, 'condition': 100, 'resources': live}})
+         'state': {'name': new_mill.name, 'condition': 100, 'resources': new_mill.get_resource_levels()}})
     assert visual.building_manager.get_building_resources(str(new_key)) is None
     saved = decode_snapshot(encode_snapshot(visual.capture_actor_snapshot(document)))
     production = {row['building_id']: row['state'] for row in saved['economy']['production']}
