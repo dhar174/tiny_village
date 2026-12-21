@@ -13,6 +13,7 @@ import logging
 import math
 import random
 from typing import List, Dict, Any, Optional, Callable
+from uuid import uuid4
 
 # from tiny_graph_manager import GraphManager as graph_manager
 from actions import Action, ActionSystem, resolve_registered_actor
@@ -142,6 +143,7 @@ class Event:
         max_participants=None,
     ):
         ActionSystem = importlib.import_module("actions").ActionSystem
+        self.snapshot_id = str(uuid4())
         self.name = name
         self.date = date
         self.type = event_type
@@ -427,6 +429,8 @@ class EventHandler:
         # Initialize Effect Schema v2 dispatcher
         self.effect_dispatcher = EffectDispatcher(self.graph_manager)
         self.last_dispatch_failures = []
+        self.last_successful_occurrences = {}
+        self.occurrence_history = None
 
     def add_event(self, event):
         """Add an event or event-like payload to the handler and register it in the graph."""
@@ -548,6 +552,7 @@ class EventHandler:
         successful_events = []
         settled_events = []
         self.last_dispatch_failures.clear()
+        self.last_successful_occurrences.clear()
         pending = []
         for due, event in self.cascading_event_queue:
             try:
@@ -571,9 +576,15 @@ class EventHandler:
             event = ready.event
             event_name = self._event_name(event)
             occurrence_id = f'{ready.sequence}:{(ready.slot or now).isoformat()}'
+            history = self.occurrence_history
+            if history is not None and occurrence_id in history:
+                self._consume(ready, invalid=ready.problem is not None)
+                continue
             try:
                 if verify_world is not None:
                     verify_world()
+                if history is not None:
+                    history[occurrence_id] = False
                 if ready.problem is not None:
                     self._consume(ready, invalid=True)
                     raise ValueError(ready.problem)
@@ -614,6 +625,9 @@ class EventHandler:
 
             results["processed_events"].append(event_name)
             successful_events.append(event)
+            self.last_successful_occurrences[id(event)] = occurrence_id
+            if history is not None:
+                history[occurrence_id] = True
             settled_events.append({'event_id': occurrence_id, 'name': event_name})
             if ready.cascade:
                 results["cascading_events"].append(event_name)

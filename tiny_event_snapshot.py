@@ -1,0 +1,334 @@
+"""Declarative event schedules and occurrence receipts for portable village saves."""
+from datetime import datetime
+from math import ceil
+
+from tiny_actor_goals import pack_data, unpack_data
+from tiny_economic_simulation import VILLAGE_START
+from tiny_event_handler import Event, EventHandler, _event_datetime, _scalar
+from tiny_snapshot import _array, _fail, _integer, _object, _text
+from tiny_world_restore import _boolean, _runtime_real
+
+
+def saved_datetime(value, path):
+    try:
+        date = datetime.fromisoformat(_text(value, path))
+        return _event_datetime(date)
+    except (ValueError, OverflowError) as error:
+        _fail(path, str(error))
+
+
+def _date(value, path):
+    try:
+        return _event_datetime(value).isoformat() if value is not None else None
+    except ValueError as error:
+        _fail(path, str(error))
+
+
+def _optional_date(value, path):
+    return None if value is None else saved_datetime(value, path)
+
+
+def _tick(date):
+    return max(0, ceil((date - VILLAGE_START).total_seconds() / 300))
+
+
+def _actor_ids(participants, graph, path):
+    ids = {}
+    for subject in participants:
+        try:
+            actor = graph.resolve_node(subject, 'character')
+        except (KeyError, TypeError, ValueError):
+            _fail(path, 'participant is not a registered actor')
+        ids[str(actor.uuid)] = None
+    return list(ids)
+
+
+def _preconditions(rows, path, convert):
+    result = []
+    for raw in rows:
+        condition = dict(_object(raw, path))
+        if condition.get('type') not in {'attribute_check', 'time_check', 'weather_check', 'location_check'}:
+            _fail(path, 'unsupported event precondition')
+        if condition['type'] == 'time_check':
+            for key in ('start_time', 'end_time'):
+                if key in condition:
+                    condition[key] = convert(condition[key], f'{path}.{key}')
+        if condition['type'] == 'attribute_check':
+            attribute = _text(condition.get('attribute'), f'{path}.attribute')
+            if attribute.startswith('_') or '.' in attribute:
+                _fail(path, 'expected a public participant attribute')
+            if (condition.get('target') != 'participants'
+                    or condition.get('operator', '>=') not in {'>=', '>', '<=', '<', '==', '!='}):
+                _fail(path, 'expected a supported participant comparison')
+        result.append(condition)
+    return result
+
+
+def _event_point(value, path):
+    if type(value) not in (tuple, list) or len(value) != 2:
+        _fail(path, 'expected two event coordinates')
+    return tuple(_runtime_real(axis, path) for axis in value)
+
+
+def _event_data(event, graph, locations, ground, path):
+    recurrence = event.recurrence_pattern
+    if recurrence is not None:
+        try:
+            event._recurrence()
+        except (ValueError, TypeError, OverflowError) as error:
+            _fail(f'{path}.recurrence', str(error))
+        recurrence = {**recurrence, 'end_date': _date(recurrence.get('end_date'), path)}
+    cascades = []
+    for definition in event.cascading_events:
+        child = dict(_object(definition, path))
+        allowed = {'name', 'type', 'delay', 'location', 'coordinates_location', 'importance',
+                   'impact', 'participants', 'required_items', 'effects', 'preconditions',
+                   'max_participants'}
+        if child.keys() - allowed:
+            _fail(path, 'unsupported cascade definition field')
+        if child.get('location') is not None:
+            child['location'] = _location_id(child['location'], locations, path)
+        if 'participants' in child:
+            child['participants'] = _actor_ids(child['participants'], graph, path)
+        if 'preconditions' in child:
+            child['preconditions'] = _preconditions(child['preconditions'], path, _date)
+        if 'effects' in child:
+            child['effects'] = _effects(child, f'{path}.cascades.effects')
+        if 'required_items' in child:
+            child['required_items'] = _required_items(child['required_items'], ground, path)
+        if 'delay' in child:
+            child['delay'] = _scalar(child['delay'], 0)
+            if child['delay'] < 0:
+                _fail(path, 'negative cascade delay')
+        cascades.append(child)
+    maximum = event.max_participants
+    if maximum is not None:
+        _integer(maximum, f'{path}.max_participants')
+    return pack_data(dict(name=_text(event.name, f'{path}.name'), date=_date(event.date, path),
+                          importance=_scalar(event.importance, 5), impact=_scalar(event.impact, 0),
+                          coordinates_location=_event_point(event.coordinates_location, f'{path}.coordinates_location'),
+                          required_items=_required_items(event.required_items, ground, path), recurrence=recurrence,
+                          effects=_effects(event, path), preconditions=_preconditions(event.preconditions, path, _date),
+                          cascades=cascades, max_participants=event.max_participants,
+                          is_active=event.is_active, trigger_count=event.trigger_count,
+                          last_attempted=_date(event._last_attempted_slot, path),
+                          last_triggered=_date(event.last_triggered, path),
+                          created_at=_date(event.created_at, path)), path)
+
+
+def _effects(event, path):
+    try:
+        return [effect.to_dict() for effect in EventHandler._prepare_effects(event)]
+    except (ValueError, TypeError, OverflowError) as error:
+        _fail(f'{path}.effects', str(error))
+
+
+def _required_items(items, ground, path):
+    if items is None:
+        return []
+    if not isinstance(items, (list, tuple, set, frozenset)):
+        _fail(path, 'required items must be a collection')
+    result = []
+    for item in items:
+        if type(item) is str:
+            result.append(item)
+        else:
+            identity = str(getattr(item, 'uuid', ''))
+            if ground.get(identity) is not item or not identity:
+                _fail(path, 'required item is not a placed world stack')
+            result.append({'id': identity})
+    return sorted(result, key=repr) if isinstance(items, (set, frozenset)) else result
+
+
+def _restore_required_items(items, ground, path):
+    result = []
+    for item in _array(items, path):
+        if type(item) is str:
+            result.append(item)
+            continue
+        identity = _text(_object(item, path).get('id'), path)
+        if identity not in ground:
+            _fail(path, 'unknown required world stack')
+        result.append(ground[identity])
+    return result
+
+
+def _location_id(location, locations, path):
+    identifier = str(getattr(location, 'uuid', ''))
+    if locations.get(identifier) is not location or location is None:
+        _fail(path, 'expected a canonical location')
+    return identifier
+
+
+def _check_unforwarded(event, active, processed, path):
+    if (event.trigger_count or event.is_active or event._last_attempted_slot is not None
+            or event.last_triggered is not None or event.snapshot_id in active or event.snapshot_id in processed):
+        _fail(path, 'unforwarded event has already been processed')
+
+
+def capture_events(controller, locations, ground_ids):
+    graph, handler = controller.graph_manager, controller.event_handler
+    ground = {str(item.uuid): item for item in graph.objects.values() if str(item.uuid) in ground_ids}
+    if handler.event_triggers:
+        _fail('events', 'custom event callbacks cannot be saved')
+    rows = {}
+    active = [event.snapshot_id for event in handler.active_events]
+    processed = [event.snapshot_id for event in handler.processed_events]
+    queue = [('root', None, event) for event in handler.events]
+    queue += [('controller', None, event) for event in controller.events]
+    queue += [('cascade', due, event) for due, event in handler.cascading_event_queue]
+    queued_objects = {id(event) for _, _, event in queue}
+    for event in (*handler.processed_events, *handler.active_events):
+        if id(event) not in queued_objects:
+            queue.append(('archive', None, event))
+            queued_objects.add(id(event))
+    for route, due, event in queue:
+        if type(event) is not Event:
+            _fail('events', 'expected a native declarative Event')
+        identifier = event.snapshot_id
+        path = f'events[{identifier!r}]'
+        if identifier in rows:
+            _fail(path, 'event appears in multiple queues')
+        if route == 'controller':
+            _check_unforwarded(event, active, processed, path)
+        data = _event_data(event, graph, locations, ground, path)
+        data.update(queue=route, sequence=handler._enqueue_order.get(id(event)),
+                    cascade_due=_date(due, path))
+        rows[identifier] = dict(
+            id=identifier, kind=event.type, due_tick=_tick(_event_datetime(due or event.date)),
+            participant_ids=_actor_ids(event.participants, graph, path),
+            location_id=None if event.location is None else _location_id(event.location, locations, path),
+            state=data,
+        )
+    history = handler.occurrence_history
+    return dict(pending=list(rows.values()), next_sequence=handler._next_sequence,
+                attempted_occurrence_ids=list(history),
+                committed_occurrence_ids=[key for key in history if history[key]],
+                active=active, processed=processed)
+
+
+def _participants(ids, actors, path):
+    result = []
+    for identity in _array(ids, path):
+        if _text(identity, path) not in actors:
+            _fail(path, 'unknown event participant')
+        result.append(actors[identity])
+    return result
+
+
+def _restore_event(row, controller, actors, locations, ground, path):
+    state = unpack_data(row['state'], path)
+    recurrence = state.get('recurrence')
+    if recurrence is not None:
+        recurrence = dict(_object(recurrence, path))
+        recurrence['end_date'] = _optional_date(recurrence.get('end_date'), path)
+    cascades = []
+    for raw in _array(state.get('cascades'), f'{path}.cascades'):
+        child = dict(_object(raw, path))
+        if child.get('location') is not None:
+            location = locations.get(_text(child['location'], path))
+            if location is None:
+                _fail(path, 'unknown cascade location')
+            child['location'] = location
+        if 'participants' in child:
+            child['participants'] = _participants(child['participants'], actors, path)
+        if 'preconditions' in child:
+            child['preconditions'] = _preconditions(child['preconditions'], path, _optional_date)
+        if 'delay' in child and _runtime_real(child['delay'], f'{path}.delay') < 0:
+            _fail(path, 'negative cascade delay')
+        if child.get('cascading_events'):
+            _fail(path, 'nested cascade definitions are unsupported')
+        if 'required_items' in child:
+            child['required_items'] = _restore_required_items(child['required_items'], ground, path)
+        child['effects'] = _effects(child, path)
+        cascades.append(child)
+    maximum = state.get('max_participants')
+    if maximum is not None:
+        _integer(maximum, f'{path}.max_participants')
+    event = Event(
+        _text(state.get('name'), f'{path}.name'), saved_datetime(state.get('date'), f'{path}.date'),
+        row['kind'], _runtime_real(state.get('importance'), f'{path}.importance'),
+        _runtime_real(state.get('impact'), f'{path}.impact'),
+        required_items=_restore_required_items(state.get('required_items'), ground, f'{path}.required_items'),
+        coordinates_location=_event_point(state.get('coordinates_location'), f'{path}.coordinates_location'),
+        location=locations.get(row['location_id']), action_system=controller.action_system,
+        recurrence_pattern=recurrence, effects=_array(state.get('effects'), f'{path}.effects'),
+        preconditions=_preconditions(_array(state.get('preconditions'), path), path, _optional_date),
+        cascading_events=cascades, participants=_participants(row['participant_ids'], actors, path),
+        max_participants=maximum,
+    )
+    event.snapshot_id = row['id']
+    event.is_active = _boolean(state.get('is_active'), f'{path}.is_active')
+    event.trigger_count = state.get('trigger_count')
+    _integer(event.trigger_count, f'{path}.trigger_count')
+    event.last_triggered = _optional_date(state.get('last_triggered'), path)
+    event._last_attempted_slot = _optional_date(state.get('last_attempted'), path)
+    event.created_at = saved_datetime(state.get('created_at'), path)
+    try:
+        if recurrence is not None:
+            event._recurrence()
+        EventHandler._prepare_effects(event)
+    except (TypeError, ValueError, OverflowError) as error:
+        _fail(path, str(error))
+    return event
+
+
+def restore_events(payload, controller, actors, locations, ground):
+    handler = controller.event_handler
+    handler.time_manager = controller.gametime_manager
+    next_sequence = payload.get('next_sequence')
+    _integer(next_sequence, 'events.next_sequence')
+    committed = set(payload['committed_occurrence_ids'])
+    history = {}
+    for identity in payload['attempted_occurrence_ids']:
+        seq, sep, stamp = identity.partition(':')
+        if (not sep or not seq.isascii() or not seq.isdecimal() or len(seq) > 20
+                or str(int(seq)) != seq or int(seq) >= next_sequence):
+            _fail('events.attempted_occurrence_ids', 'invalid occurrence sequence')
+        if saved_datetime(stamp, 'events.attempted_occurrence_ids').isoformat() != stamp:
+            _fail('events.attempted_occurrence_ids', 'expected a canonical occurrence timestamp')
+        history[identity] = identity in committed
+    events, sequences = {}, {}
+    for row in payload['pending']:
+        path = f"events[{row['id']!r}]"
+        event = _restore_event(row, controller, actors, locations, ground, path)
+        events[row['id']] = event
+        state = row['state']
+        route = state.get('queue')
+        due = _optional_date(state.get('cascade_due'), f'{path}.cascade_due')
+        if (route == 'cascade') != (due is not None) or row['due_tick'] != _tick(due or event.date):
+            _fail(path, 'event due tick disagrees with its schedule')
+        sequence = state.get('sequence')
+        if route in ('root', 'cascade'):
+            _integer(sequence, f'{path}.sequence')
+            if sequence >= next_sequence or sequence in sequences.values():
+                _fail(path, 'invalid or repeated event sequence')
+            sequences[id(event)] = sequence
+            if route == 'root':
+                # Register the graph node without forwarding a second story notification.
+                EventHandler.add_event(handler, event)
+            else:
+                handler.cascading_event_queue.append((due, event))
+            if event._last_attempted_slot is not None:
+                identity = f'{sequence}:{event._last_attempted_slot.isoformat()}'
+                if identity not in history:
+                    _fail(path, 'missing receipt for last attempted slot')
+            settled = sum(key.startswith(f'{sequence}:') for key in committed)
+            if (settled != event.trigger_count
+                    or settled and (event._last_attempted_slot is None or event.last_triggered is None)):
+                _fail(path, 'trigger count disagrees with committed occurrences')
+        elif sequence is not None or route not in ('archive', 'controller'):
+            _fail(path, 'invalid event queue')
+        elif route == 'controller':
+            _check_unforwarded(event, payload['active'], payload['processed'], path)
+            controller.events.append(event)
+    handler._enqueue_order = sequences
+    handler._next_sequence = next_sequence
+    handler.occurrence_history = history
+    for field, target in (('active', handler.active_events), ('processed', handler.processed_events)):
+        for identifier in _array(payload.get(field), f'events.{field}'):
+            identifier = _text(identifier, f'events.{field}')
+            if identifier not in events:
+                _fail(f'events.{field}', 'unknown event ID')
+            target.append(events[identifier])
+    return events

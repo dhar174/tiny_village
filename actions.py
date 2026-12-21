@@ -2311,14 +2311,19 @@ class BuyFoodAction(TradeAction):
 
     @classmethod
     def for_village_offer(cls, quote, graph_manager):
-        action = cls(quote.item.uuid, quote.buyer.uuid, seller_id=quote.seller.uuid,
-                     unit_price=quote.unit_price, graph_manager=graph_manager)
+        return cls.for_village_binding(quote.item.uuid, quote.buyer.uuid, quote.seller.uuid,
+                                       quote.unit_price, quote.purchase_slot, graph_manager)
+
+    @classmethod
+    def for_village_binding(cls, item_id, buyer_id, seller_id, unit_price, purchase_slot, graph_manager):
+        action = cls(item_id, buyer_id, seller_id=seller_id,
+                     unit_price=unit_price, graph_manager=graph_manager)
         action.require_list_price = True
-        action.purchase_slot = quote.purchase_slot
-        action.preconditions = [Condition('Can afford meal', 'wealth_money', None, quote.unit_price)]
+        action.purchase_slot = purchase_slot
+        action.preconditions = [Condition('Can afford meal', 'wealth_money', None, unit_price)]
         # GOAP predicts buyer cash only; execution also transfers actual stock and seller cash.
         action.effects = [{'targets': ['initiator'], 'attribute': 'wealth_money',
-                           'change_value': -quote.unit_price}]
+                           'change_value': -unit_price}]
         return action
 
 
@@ -2355,7 +2360,7 @@ class WorkAction(Action):
         self.planning_shift = False
 
     @classmethod
-    def for_actor(cls, character, graph_manager):
+    def for_actor(cls, character, graph_manager, *, occurrence=None):
         economy = getattr(graph_manager, 'economic_simulation', None)
         if economy is None:
             return None
@@ -2363,7 +2368,8 @@ class WorkAction(Action):
             role, shift, wages = economy.jobs.shift_offer(character)
         except ValueError:
             return None
-        action = cls(role.job_name, occurrence=economy.work_slot, graph_manager=graph_manager)
+        action = cls(role.job_name, occurrence=economy.work_slot if occurrence is None else occurrence,
+                     graph_manager=graph_manager)
         action.name = f'Work as {role.job_name}'
         action.planning_shift = True
         minimum = getattr(getattr(economy, 'village_terms', None), 'work_energy_minimum', shift.energy_cost)

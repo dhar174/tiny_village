@@ -3,7 +3,10 @@ import ast
 from copy import deepcopy
 from uuid import UUID
 
-from actions import Condition, _ATTRIBUTE_ALIASES, _canonical_attribute, _resolve_action_entity
+from action_outcomes import EventOrigin
+from actions import (Action, BuyFoodAction, Condition, EatAction, WorkAction,
+                     _ATTRIBUTE_ALIASES, _canonical_attribute, _resolve_action_entity)
+from tiny_economic_simulation import VILLAGE_PLAN_SOURCE
 from tiny_characters import Goal
 from tiny_items import ItemInventory
 from tiny_snapshot import _array, _fail, _integer, _json_data, _object, _text
@@ -73,7 +76,7 @@ def unpack_data(value, path):
 
 
 _SCALAR_CONDITIONS = frozenset(_ATTRIBUTE_ALIASES) | {
-    'age', 'beauty', 'community', 'control', 'current_mood', 'current_satisfaction',
+    'age', 'beauty', 'community', 'coordinates_location', 'control', 'current_mood', 'current_satisfaction',
     'energy', 'happiness', 'has_investment', 'has_job', 'health_status', 'hope', 'hunger_level',
     'job_performance', 'luxury', 'material_goods', 'mental_health', 'romanceable', 'safety',
     'shelter', 'social_wellbeing', 'stability', 'stamina', 'success', 'wealth_money',
@@ -142,6 +145,8 @@ def _condition_attribute(attribute, path):
 def _condition_value(attribute, value, operator, path):
     if operator not in _OPERATORS:
         _fail(path, 'unsupported condition operator')
+    if attribute == 'coordinates_location':
+        return _tile(value, path) if operator == 'eq' else _fail(path, 'expected tile equality')
     if attribute.startswith('inventory.') or attribute in _BOOLEAN_CONDITIONS:
         if operator not in {'eq', 'ne'}:
             _fail(path, 'boolean condition requires an equality operator')
@@ -156,7 +161,7 @@ def _capture_condition(condition, entities, path):
         'name': _text(condition.name, f'{path}.name'),
         'attribute': attribute,
         'target': entities.capture(condition.target, f'{path}.target', markers=_MARKERS),
-        'value': value,
+        'value': list(value) if condition.attribute == 'coordinates_location' else value,
         'operator': condition.operator,
         'weight': _runtime_real(condition.weight, f'{path}.weight'),
     }
@@ -315,7 +320,110 @@ _ACTION_NAMES = {
     'noop': 'NoOp', 'wander': 'Wander', 'rest': 'Rest',
     'leisure': 'Leisure Activity', 'exercise': 'Exercise',
 }
-_PHASES = {'READY', 'RUNNING', 'COMPLETE'}
+_PHASES = {'READY', 'RUNNING', 'COMPLETE', 'BLOCKED', 'RECOVERING', 'ERROR'}
+
+
+def _tile(value, path):
+    if type(value) not in (tuple, list) or len(value) != 2:
+        _fail(path, 'expected a tile coordinate')
+    for coordinate in value:
+        _integer(coordinate, path)
+    return tuple(value)
+
+
+def _capture_scheduler_key(value, path):
+    if isinstance(value, UUID):
+        return {'uuid': str(value)}
+    if type(value) is tuple:
+        return {'tuple': [_capture_scheduler_key(item, path) for item in value]}
+    if type(value) in (set, frozenset):
+        return {'set': [_capture_scheduler_key(item, path) for item in sorted(value, key=repr)]}
+    _json_data(value, path)
+    return value
+
+
+def _restore_scheduler_key(value, path):
+    if type(value) is dict:
+        if set(value) == {'uuid'}:
+            return _uuid(value['uuid'], path)
+        if set(value) == {'tuple'}:
+            return tuple(_restore_scheduler_key(item, path) for item in _array(value['tuple'], path))
+        if set(value) == {'set'}:
+            return frozenset(_restore_scheduler_key(item, path) for item in _array(value['set'], path))
+        _fail(path, 'invalid scheduler key')
+    if type(value) is list:
+        _fail(path, 'expected a typed scheduler key')
+    return value
+
+
+def _uuid(value, path):
+    try:
+        return UUID(_text(value, path))
+    except ValueError:
+        _fail(path, 'expected a UUID')
+
+
+def _village_action(data, actor, path):
+    from village_economy_scenario import HOME, MARKET, WORKSHOP, home_rest_action, move_action
+
+    graph = actor.graph_manager
+    economy = graph.economic_simulation
+    terms = economy.village_terms
+    if terms is None:
+        _fail(path, 'village action requires village terms')
+    kind = data.get('kind')
+    if kind == 'move':
+        start = _tile(data.get('from'), f'{path}.from')
+        end = _tile(data.get('to'), f'{path}.to')
+        if (sum(abs(a - b) for a, b in zip(start, end)) != 1
+                or any(not HOME[i] <= point[i] <= max(MARKET[i], WORKSHOP[i])
+                       for point in (start, end) for i in range(2))):
+            _fail(path, 'expected adjacent village tiles')
+        return move_action(graph, start, end)
+    if kind == 'home_rest':
+        return home_rest_action(graph)
+    slot = data.get('slot')
+    _integer(slot, f'{path}.slot')
+    if kind == 'work':
+        action = WorkAction.for_actor(actor, graph, occurrence=slot)
+        if action is None or action.job_type != data.get('role'):
+            _fail(path, 'shift binding disagrees with the saved role')
+        return action
+    identity = _uuid(data.get('item_id'), f'{path}.item_id')
+    if kind == 'buy_food':
+        seller = _uuid(data.get('seller_id'), f'{path}.seller_id')
+        price = _runtime_real(data.get('price'), f'{path}.price')
+        if seller != terms.market_id or price != terms.meal_price:
+            _fail(path, 'purchase binding disagrees with village market terms')
+        return BuyFoodAction.for_village_binding(identity, actor.uuid, seller, price, slot, graph)
+    if kind == 'eat':
+        name = _text(data.get('item_name'), f'{path}.item_name')
+        delta = _runtime_real(data.get('hunger_delta'), f'{path}.hunger_delta')
+        if not -100 <= delta < 0:
+            _fail(path, 'invalid nutrition binding')
+        action = EatAction(name, name=f'Eat {name}', graph_manager=graph, cost=.05)
+        action.food_id, action.offered_slot, action.expected_hunger_delta = identity, slot, delta
+        action.effects = action._need_effects(delta, action.energy_gain)
+        return action
+    _fail(path, 'unknown village action')
+
+
+def _village_action_data(action):
+    if type(action) is Action and action.name == 'Move':
+        return {'kind': 'move', 'from': list(action.preconditions[0].satisfy_value),
+                'to': list(action.effects[0]['change_value'])}
+    if type(action) is Action and action.name == 'Rest at home':
+        return {'kind': 'home_rest'}
+    if type(action) is WorkAction and action.planning_shift:
+        return {'kind': 'work', 'role': action.job_type, 'slot': action.occurrence}
+    if type(action) is BuyFoodAction:
+        return dict(kind='buy_food', item_id=str(action.item_key), seller_id=str(action.target),
+                    price=action.unit_price, slot=action.purchase_slot)
+    if type(action) is EatAction and action.food_id is not None:
+        return dict(kind='eat', item_id=str(action.food_id), item_name=action.item_name,
+                    slot=action.offered_slot, hunger_delta=action.expected_hunger_delta)
+    return None
+
 
 
 def _action_catalog(strategy, actor):
@@ -326,25 +434,29 @@ def _action_catalog(strategy, actor):
 def _capture_execution(execution, actor, strategy, entities, path):
     if execution is None:
         return None
-    if (execution['phase'] not in _PHASES or execution['event_origin'] is not None
-            or execution['excluded'] or execution['recoveries'] or execution['failed_action'] is not None):
-        _fail(path, 'execution phase or recovery/event context requires full scheduler restoration')
-    catalog = _action_catalog(strategy, actor)
-    def capture_actions(actions):
-        result = []
-        for action in actions:
-            for key, candidate in catalog.items():
-                if (type(action) is type(candidate) and action.name == candidate.name
-                        and action.graph_manager is actor.graph_manager
-                        and action.cost == candidate.cost
-                        and strategy.action_key(action, actor) == strategy.action_key(candidate, actor)):
-                    result.append(key)
-                    break
-            else:
-                _fail(path, f'unsupported scheduled action {action.name!r}')
-        return result
+    if execution['phase'] not in _PHASES:
+        _fail(path, 'unsupported execution phase')
     request = execution['request']
-    _validate_source(execution['source'], path)
+    source = execution['source']
+    _validate_source(source, path)
+    catalog = _action_catalog(strategy, actor)
+    if source.startswith('event:') and request is not None:
+        catalog.update({f'event:{index}': action for index, action in enumerate(
+            strategy._event_planning_actions(source[6:], request.goal))})
+
+    def capture_action(action):
+        for key, candidate in catalog.items():
+            if _same_action(action, candidate, strategy, actor):
+                return key
+        if source == VILLAGE_PLAN_SOURCE:
+            data = _village_action_data(action)
+            if data is not None and _same_action(action, _village_action(data, actor, path), strategy, actor):
+                return data
+        _fail(path, f'unsupported scheduled action {action.name!r}')
+
+    def capture_actions(actions):
+        return [capture_action(action) for action in actions]
+
     saved_request = None if request is None else {
         'id': request.request_id, 'source': request.source, 'priority': list(request.priority),
         'goal': capture_goal(request.goal, actor, entities, f'{path}.request.goal'),
@@ -353,7 +465,12 @@ def _capture_execution(execution, actor, strategy, entities, path):
     return dict(request=saved_request, actions=capture_actions(execution['actions']),
                 cursor=execution['cursor'], phase=execution['phase'], reason=execution['reason'],
                 arrival=execution['arrival'], revision=execution['revision'],
-                priority=list(execution['priority']), source=execution['source'])
+                priority=list(execution['priority']), source=source,
+                event_origin=vars(execution['event_origin']) if execution['event_origin'] else None,
+                blocked_at=execution['blocked_at'], recoveries=execution['recoveries'],
+                excluded=_capture_scheduler_key(execution['excluded'], path),
+                fingerprint=_capture_scheduler_key(execution['fingerprint'], path),
+                failed_action=capture_action(execution['failed_action']) if execution['failed_action'] else None)
 
 
 def capture_plans(controller, actor_ids, entities):
@@ -380,23 +497,42 @@ def _priority(value, path):
     return tuple(_runtime_real(item, path) for item in values)
 
 
+def _same_action(action, candidate, strategy, actor):
+    return (type(action) is type(candidate) and action.name == candidate.name
+            and action.graph_manager is actor.graph_manager and action.cost == candidate.cost
+            and strategy.action_key(action, actor) == strategy.action_key(candidate, actor))
+
+
 def _validate_source(source, path):
-    if _text(source, f'{path}.source').startswith(('event:', 'scenario:')):
-        _fail(f'{path}.source', 'event or scenario request requires full scheduler restoration')
+    if _text(source, f'{path}.source').startswith('scenario:') and source != VILLAGE_PLAN_SOURCE:
+        _fail(f'{path}.source', 'unsupported scenario request')
 
 
-def _restore_execution(data, actor, catalog, entities, state, path):
-    def restore_actions(values, where):
-        actions = []
-        for value in _array(values, where):
-            key = _text(value, where)
-            if key not in catalog:
-                _fail(where, f'unknown scheduled action {key!r}')
-            # Repeated occurrences retain independent Action objects.
-            actions.append(deepcopy(catalog[key], {id(actor.graph_manager): actor.graph_manager}))
-        return tuple(actions)
-
+def _restore_execution(data, actor, catalog, strategy, entities, state, path):
     data = _object(data, path)
+    source = data.get('source')
+    _validate_source(source, path)
+    catalog = dict(catalog)
+    spec = data.get('request')
+    goal = None
+    if spec is not None:
+        spec = _object(spec, f'{path}.request')
+        goal = restore_goal(spec.get('goal'), actor, entities, f'{path}.request.goal')
+        if source.startswith('event:'):
+            catalog.update({f'event:{index}': action for index, action in enumerate(
+                strategy._event_planning_actions(source[6:], goal))})
+
+    def restore_action(value, where):
+        if type(value) is dict and source == VILLAGE_PLAN_SOURCE:
+            return _village_action(value, actor, where)
+        key = _text(value, where)
+        if key not in catalog:
+            _fail(where, f'unknown scheduled action {key!r}')
+        return deepcopy(catalog[key], {id(actor.graph_manager): actor.graph_manager})
+
+    def restore_actions(values, where):
+        return tuple(restore_action(value, where) for value in _array(values, where))
+
     actions = restore_actions(data.get('actions'), f'{path}.actions')
     phase = _text(data.get('phase'), f'{path}.phase')
     cursor, arrival, revision = (data.get(key) for key in ('cursor', 'arrival', 'revision'))
@@ -418,7 +554,7 @@ def _restore_execution(data, actor, catalog, entities, state, path):
         _fail(f'{path}.reason', 'expected a string')
     request = None
     if data['request'] is None:
-        if source != 'sequence' or not actions or revision != 1:
+        if source != 'sequence' or not actions or revision != 1 or phase in {'BLOCKED', 'RECOVERING'}:
             _fail(f'{path}.request', 'only a valid action sequence can omit its request')
         if phase == 'COMPLETE' and cursor != len(actions):
             _fail(f'{path}.cursor', 'a completed action sequence must have consumed its actions')
@@ -428,7 +564,6 @@ def _restore_execution(data, actor, catalog, entities, state, path):
             _fail(f'{path}.request.source', 'inconsistent request source')
         if phase == 'READY' and actions:
             _fail(f'{path}.actions', 'a ready goal request cannot have an installed plan')
-        goal = restore_goal(spec.get('goal'), actor, entities, f'{path}.request.goal')
         if isinstance(goal, UtilityGoal):
             for attribute in goal.target_effects:
                 where = f'{path}.request.goal.effects.{attribute}'
@@ -436,9 +571,28 @@ def _restore_execution(data, actor, catalog, entities, state, path):
         request = PlanRequest(actor.uuid, goal, source, _priority(spec.get('priority'), f'{path}.request.priority'),
                               restore_actions(spec.get('extra_actions'), f'{path}.request.extra_actions'),
                               request_id=_text(spec.get('id'), f'{path}.request.id'))
+    origin = data.get('event_origin')
+    if origin is not None:
+        origin = _object(origin, f'{path}.event_origin')
+        origin = EventOrigin(*(_text(origin.get(key), f'{path}.event_origin.{key}')
+                               for key in ('occurrence_id', 'name', 'event_type', 'route')))
+        if request is None or source != f'event:{origin.event_type}':
+            _fail(f'{path}.event_origin', 'origin disagrees with the request source')
+    excluded = _restore_scheduler_key(data.get('excluded', {'set': []}), f'{path}.excluded')
+    if not isinstance(excluded, frozenset):
+        _fail(f'{path}.excluded', 'expected a set of action keys')
+    fingerprint = _restore_scheduler_key(data.get('fingerprint'), f'{path}.fingerprint')
+    blocked = _runtime_real(data.get('blocked_at', 0), f'{path}.blocked_at')
+    if blocked < 0 or (phase == 'BLOCKED' and not isinstance(fingerprint, tuple)):
+        _fail(path, 'invalid blocked execution')
+    recoveries = data.get('recoveries', 0)
+    _integer(recoveries, f'{path}.recoveries')
+    failed = data.get('failed_action')
     return dict(request=request, actions=actions, cursor=cursor, phase=phase, reason=reason,
-                arrival=arrival, revision=revision, priority=priority, source=source, event_origin=None,
-                excluded=set(), recoveries=0, failed_action=None, blocked_at=0., fingerprint=None)
+                arrival=arrival, revision=revision, priority=priority, source=source, event_origin=origin,
+                excluded=set(excluded), recoveries=recoveries,
+                failed_action=None if failed is None else restore_action(failed, f'{path}.failed_action'),
+                blocked_at=blocked, fingerprint=fingerprint)
 
 
 def restore_plans(records, active, strategy, entities):
@@ -459,8 +613,8 @@ def restore_plans(records, active, strategy, entities):
         if 'active' not in data:
             _fail(f'{path}.active', 'required field')
         current = (None if data['active'] is None else
-                   _restore_execution(data['active'], actor, catalog, entities, state, f'{path}.active'))
-        pending = [_restore_execution(entry, actor, catalog, entities, state, f'{path}.pending[{index}]')
+                   _restore_execution(data['active'], actor, catalog, strategy, entities, state, f'{path}.active'))
+        pending = [_restore_execution(entry, actor, catalog, strategy, entities, state, f'{path}.pending[{index}]')
                    for index, entry in enumerate(_array(data.get('pending'), f'{path}.pending'))]
         for entry in pending if current is None else [current, *pending]:
             request = entry['request']

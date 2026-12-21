@@ -4706,7 +4706,8 @@ class GameplayController:
             description = f"Performed action: {action_label(action)}"
             create_memory = getattr(character, "create_memory", None)
             if callable(create_memory):
-                return create_memory(description, None, 0) is not False
+                now = getattr(self.gametime_manager, 'logical_now', None)
+                return create_memory(description, now() if now else None, 0) is not False
             elif hasattr(character, "add_memory"):
                 return character.add_memory(description) is not False
         except Exception as error:
@@ -5087,7 +5088,10 @@ class GameplayController:
                 logger.warning("Some events failed processing: %s", failures)
                 update_errors.append(f"Event processing failures: {len(failures)}")
 
-            events = self._normalize_and_prioritize_events(successful, update_errors, prioritize=False)
+            events = self._normalize_and_prioritize_events(
+                successful, update_errors, prioritize=False,
+                occurrences=getattr(self.event_handler, 'last_successful_occurrences', None),
+            )
             if successful:
                 self._apply_event_consequences(
                     events, event_results, update_errors, successful_only=True,
@@ -5121,7 +5125,7 @@ class GameplayController:
             read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
             event_type = read('_normalized_event_type', DEFAULT_EVENT_TYPE)
             name = read('name') or event_type
-            origin = EventOrigin(str(uuid4()), str(name), event_type, route)
+            origin = EventOrigin(read('_occurrence_id') or str(uuid4()), str(name), event_type, route)
 
             def reject_actor(subject, error):
                 logger.warning("Event %r rejected actor %r: %s", name, getattr(subject, "uuid", subject), error)
@@ -5144,12 +5148,18 @@ class GameplayController:
                 except (AttributeError, KeyError, TypeError, ValueError) as error:
                     reject_actor(request.actor_uuid, error)
 
-    def _normalize_and_prioritize_events(self, events, update_errors, *, prioritize=True):
+    def _normalize_and_prioritize_events(self, events, update_errors, *, prioritize=True, occurrences=None):
         """Normalize events; live success receipts already have their effect order."""
         normalized = []
         for event in events:
             try:
-                normalized.append(normalize_event(event))
+                result = normalize_event(event)
+                if occurrences and id(event) in occurrences:
+                    if isinstance(result, dict):
+                        result['_occurrence_id'] = occurrences[id(event)]
+                    else:
+                        result._occurrence_id = occurrences[id(event)]
+                normalized.append(result)
             except (AttributeError, TypeError, ValueError, OverflowError) as error:
                 logger.warning("Failed to normalize event %r: %s", event, error)
                 update_errors.append("Event normalization failed")
@@ -5910,7 +5920,7 @@ class GameplayController:
             game_state = decode_save_document(Path(filepath).read_bytes())
             if has_snapshot_marker(game_state):
                 validate_snapshot(game_state)
-                raise SnapshotFormatError('Portable snapshot restore is not available yet; live state was not changed')
+                raise SnapshotFormatError('Open a village-economy-v1 portable save with VillageEconomyEpisode.load_snapshot')
 
             self._validate_partial_checkpoint_sections(game_state)
             quests = None

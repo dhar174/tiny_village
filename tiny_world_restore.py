@@ -6,7 +6,7 @@ from uuid import UUID, uuid5, NAMESPACE_URL
 
 from actions import ActionSystem
 from tiny_building_manager import BuildingManager, ResourcePool, ResourceType
-from tiny_buildings import BUILDING_TYPE_INTERACTIONS, Building
+from tiny_buildings import BUILDING_TYPE_INTERACTIONS, Building, House
 from tiny_graph_manager import GraphManager
 from tiny_items import (ClothingItem, FoodItem, ItemInventory, ItemObject, MedicineItem,
                         QuestItem, ResourceItem, ToolItem, WeaponItem)
@@ -136,15 +136,35 @@ def _building(record, path, actions, lot, manager):
         _fail(path, 'expected a complete building resource pool')
     for key, amount in resources.items():
         _integer(amount, f'{path}.resources.{key}')
-    building = Building(
-        _text(state.get('name'), f'{path}.name'), lot.x, lot.y,
-        height=_positive_int(state.get('height', lot.height), f'{path}.height'),
-        width=lot.width, length=lot.height, location=lot, action_system=actions,
-        building_type=record['kind'], building_id=runtime_uuid('buildings', record['id']),
-        condition=condition, stories=_positive_int(state.get('stories', 1), f'{path}.stories'),
-        num_rooms=_positive_int(state.get('num_rooms', 1), f'{path}.num_rooms'),
-        address=_text(state.get('address', lot.name), f'{path}.address'),
-    )
+    name = _text(state.get('name'), f'{path}.name')
+    height = _positive_int(state.get('height', lot.height), f'{path}.height')
+    stories = _positive_int(state.get('stories', 1), f'{path}.stories')
+    rooms = _positive_int(state.get('num_rooms', 1), f'{path}.num_rooms')
+    address = _text(state.get('address', lot.name), f'{path}.address')
+    identifier = runtime_uuid('buildings', record['id'])
+    if 'house' in state:
+        if record['kind'] != 'house':
+            _fail(path, 'house profile requires a house building')
+        house = _object(state['house'], f'{path}.house')
+        bedrooms, bathrooms = house.get('bedrooms'), house.get('bathrooms')
+        _integer(bedrooms, f'{path}.house.bedrooms')
+        _integer(bathrooms, f'{path}.house.bathrooms')
+        beauty = _runtime_real(house.get('beauty_value'), f'{path}.house.beauty_value')
+        price = _runtime_real(house.get('price'), f'{path}.house.price')
+        shelter = _runtime_real(house.get('shelter_value'), f'{path}.house.shelter_value')
+        if bedrooms + bathrooms != rooms or not 1 <= beauty <= 100 or min(price, shelter) < 0:
+            _fail(f'{path}.house', 'inconsistent house profile')
+        activities = list(lot.activities_available)
+        building = House(name, lot.x, lot.y, height, lot.width, lot.height, address, stories=stories,
+                         bedrooms=bedrooms, bathrooms=bathrooms, initial_beauty_value=beauty,
+                         price_value=price, location=lot, action_system=actions, building_id=identifier)
+        lot.activities_available = activities
+        building.price, building.shelter_value, building.condition = price, shelter, condition
+    else:
+        building = Building(name, lot.x, lot.y, height=height, width=lot.width, length=lot.height,
+                            location=lot, action_system=actions, building_type=record['kind'],
+                            building_id=identifier, condition=condition, stories=stories,
+                            num_rooms=rooms, address=address)
     # Normal registration seeds a new game's supplies. A depleted saved pool must stay empty.
     manager.building_resources[str(building.uuid)] = ResourcePool(**resources)
     building.building_manager = manager
@@ -184,7 +204,7 @@ def _restore_stack(record, path, actions, *, location=None):
             _fail(f'{path}.usability', 'required field for an owned stack')
         if ('stack_type' in state or 'item_type' in state) and state.get('stack_type') != 'generic':
             _fail(f'{path}.stack_type', 'expected the generic discriminator for this owned stack')
-    if location is None and state.get('stack_type') == 'generic':
+    if state.get('stack_type') == 'generic':
         item_type = _text(state.get('item_type'), f'{path}.item_type')
         if ItemInventory._category(item_type) != category:
             _fail(f'{path}.item_type', 'item type disagrees with its category')
