@@ -10,6 +10,21 @@ import logging
 
 from effect_schema import EffectV2, EffectType, OperatorType
 from character_attribute_mapper import AttributeMapper
+from runtime_recovery import WorldIntegrityError, note_attempt_failure
+from actions import (
+    apply_attribute_change, clamp_need_value, resolve_registered_actor,
+    _resolve_action_entity, _validate_numeric_change,
+)
+
+
+def resolve_event_venue(manager, venue):
+    """Return the live venue for an explicit object, registered name or UUID."""
+    if venue is None or not callable(getattr(type(manager), "resolve_node", None)):
+        return venue  # Standalone/legacy adapters lack a node registry.
+    resolved, _ = _resolve_action_entity(manager, venue, "location")
+    if hasattr(venue, "uuid") and resolved is not venue:
+        raise ValueError("Event venue has been replaced")
+    return resolved
 
 
 class EffectDispatcher:
@@ -34,7 +49,9 @@ class EffectDispatcher:
         self,
         effect: EffectV2,
         event: Any,
-        context: Optional[Dict[str, Any]] = None
+        context: Optional[Dict[str, Any]] = None,
+        *,
+        require_complete: bool = False,
     ) -> bool:
         """
         Apply a single effect to game entities.
@@ -46,9 +63,12 @@ class EffectDispatcher:
             effect: The effect to apply
             event: The event triggering this effect
             context: Optional context dictionary with additional data
+            require_complete: For event receipts, accept intentional no-ops but
+                fail on any unsuccessful attempted write. No rollback is implied.
             
         Returns:
-            bool: True if effect was applied successfully, False otherwise
+            bool: Whether the effect applied, or completed without required
+                writes when require_complete is set.
             
         Example:
             dispatcher = EffectDispatcher(graph_manager)
@@ -65,153 +85,140 @@ class EffectDispatcher:
             effect.validate()
             
             # Route to appropriate handler based on effect type
-            if effect.type == EffectType.ATTRIBUTE_CHANGE:
-                return self._apply_attribute_change(effect, event, context)
+            if effect.type in (EffectType.ATTRIBUTE_CHANGE, EffectType.LOCATION_CHANGE):
+                return self._apply_scalar_change(effect, event, context, require_complete)
             elif effect.type == EffectType.RELATIONSHIP_CHANGE:
-                return self._apply_relationship_change(effect, event, context)
-            elif effect.type == EffectType.LOCATION_CHANGE:
-                return self._apply_location_change(effect, event, context)
+                return self._apply_relationship_change(effect, event, context, require_complete)
             elif effect.type == EffectType.WORLD_STATE_CHANGE:
                 return self._apply_world_state_change(effect, event, context)
             else:
                 logging.error(f"Unknown effect type: {effect.type}")
                 return False
                 
+        except WorldIntegrityError:
+            raise
         except Exception as e:
+            note_attempt_failure(e)
             logging.error(f"Error applying effect {effect.attribute}: {e}")
             return False
-    
-    def _apply_attribute_change(
+
+    def _effect_entities(self, effect, event, context, require_complete, node_type):
+        """Resolve the target list once. An empty group is not a missed explicit target."""
+        seen = set()
+        for target in effect.targets:
+            matches = self._resolve_targets(
+                target, event, context, node_type=node_type if require_complete else None,
+            )
+            if require_complete and not matches and target not in ("participants", "location"):
+                raise ValueError(f"No entity for effect target {target!r}")
+            for entity in matches:
+                if not require_complete or id(entity) not in seen:
+                    seen.add(id(entity))
+                    yield entity
+
+    def _apply_scalar_change(
         self,
         effect: EffectV2,
         event: Any,
-        context: Optional[Dict[str, Any]]
+        context: Optional[Dict[str, Any]],
+        require_complete: bool,
     ) -> bool:
-        """Apply an attribute change effect to target entities."""
+        """Apply an attribute or location effect including any chained writes."""
+        node_type = "location" if effect.type == EffectType.LOCATION_CHANGE else "character"
+        entities = list(self._effect_entities(effect, event, context, require_complete, node_type))
         applied_count = 0
-        
-        for target_spec in effect.targets:
-            entities = self._resolve_targets(target_spec, event, context)
-            
-            for entity in entities:
-                # Check conditions
-                if not effect.should_apply(entity):
-                    logging.debug(
-                        f"Effect conditions not met for {entity}, skipping"
-                    )
-                    continue
-                
-                # Apply the attribute change
-                if self._modify_entity_attribute(
-                    entity,
-                    effect.attribute,
-                    effect.change_value,
-                    effect.operator
-                ):
-                    applied_count += 1
-                    
-                    # Apply chained effects if specified
-                    if effect.chain:
-                        self._apply_chained_attributes(
-                            entity,
-                            effect.chain,
-                            effect.change_value,
-                            effect.operator
-                        )
-        
+        for entity in entities:
+            if not effect.should_apply(entity):
+                logging.debug("Effect conditions not met for %s, skipping", entity)
+                continue
+            write_type = ("location" if require_complete and entity is getattr(event, "location", None)
+                          else node_type)
+            if not self._modify_entity_attribute(
+                entity, effect.attribute, effect.change_value, effect.operator, node_type=write_type,
+            ):
+                if require_complete:
+                    return False
+                continue
+            applied_count += 1
+            if require_complete or node_type == "character":
+                for attribute in effect.chain or ():
+                    if not self._modify_entity_attribute(
+                        entity, attribute, effect.change_value, effect.operator, node_type=write_type,
+                    ) and require_complete:
+                        return False
         if applied_count > 0:
             self._log_effect_application(effect, event, applied_count)
-            return True
-        
-        return False
+        return require_complete or applied_count > 0
     
     def _apply_relationship_change(
         self,
         effect: EffectV2,
         event: Any,
-        context: Optional[Dict[str, Any]]
+        context: Optional[Dict[str, Any]],
+        require_complete: bool,
     ) -> bool:
         """Apply a relationship change effect between entities."""
+        entities = list(self._effect_entities(effect, event, context, require_complete, "character"))
+        if require_complete and len(entities) < 2:
+            return True
         if not self.graph_manager:
             logging.warning("Cannot apply relationship effect: no graph_manager")
             return False
         
+        # Legacy event descriptors express social standing in percentage points.
+        standing_deltas = {"relationship_strength", "community_bond", "reputation",
+                           "mutual_support", "romantic_interest", "relationship_depth"}
+        if effect.attribute not in standing_deltas | {"tension", "trust"}:
+            return False
+        if effect.operator not in (OperatorType.ADD, OperatorType.SUBTRACT):
+            return False
+        points = effect.change_value
+        if effect.operator == OperatorType.SUBTRACT:
+            points = -points
+        if effect.attribute == "tension":
+            points = -points
+
+        trust_change = {"trust_delta": points / 100} if effect.attribute == "trust" else {}
+        impact = 0 if trust_change else points / 10
         applied_count = 0
-        
-        # Get participants or specified targets
-        entities = []
-        for target_spec in effect.targets:
-            entities.extend(self._resolve_targets(target_spec, event, context))
-        
+
         # Apply relationship changes between all pairs
         for i, entity1 in enumerate(entities):
             for entity2 in entities[i + 1:]:
                 try:
                     # Check if edge exists
-                    if self.graph_manager.G.has_edge(entity1, entity2):
+                    manager = self.graph_manager
+                    lookup = getattr(type(manager), "_relationship_key", None)
+                    exists = (lookup(manager, entity1, entity2) is not None if lookup is not None
+                              else manager.G.has_edge(entity1, entity2))
+                    if exists:
                         # Update the relationship
-                        self.graph_manager.update_character_character_edge(
+                        updated = self.graph_manager.update_character_character_edge(
                             entity1,
                             entity2,
                             impact_factor=1,
-                            impact_value=effect.change_value,
+                            impact_value=impact,
+                            **trust_change,
                         )
+                        if require_complete and updated is False:
+                            return False
                         applied_count += 1
                     else:
                         logging.debug(
                             f"No relationship edge between {entity1} and {entity2}"
                         )
+                except WorldIntegrityError:
+                    raise
                 except Exception as e:
+                    note_attempt_failure(e)
                     logging.error(
                         f"Error updating relationship between {entity1} and {entity2}: {e}"
                     )
-        
+                    if require_complete:
+                        return False
         if applied_count > 0:
             self._log_effect_application(effect, event, applied_count)
-            return True
-        
-        return False
-    
-    def _apply_location_change(
-        self,
-        effect: EffectV2,
-        event: Any,
-        context: Optional[Dict[str, Any]]
-    ) -> bool:
-        """Apply a change to location attributes."""
-        applied_count = 0
-        
-        for target_spec in effect.targets:
-            # For location effects, "location" refers to event.location
-            if target_spec == "location" and hasattr(event, 'location') and event.location:
-                location = event.location
-                
-                if effect.should_apply(location):
-                    if self._modify_entity_attribute(
-                        location,
-                        effect.attribute,
-                        effect.change_value,
-                        effect.operator
-                    ):
-                        applied_count += 1
-            else:
-                # Try to resolve other location targets
-                locations = self._resolve_targets(target_spec, event, context)
-                for location in locations:
-                    if effect.should_apply(location):
-                        if self._modify_entity_attribute(
-                            location,
-                            effect.attribute,
-                            effect.change_value,
-                            effect.operator
-                        ):
-                            applied_count += 1
-        
-        if applied_count > 0:
-            self._log_effect_application(effect, event, applied_count)
-            return True
-        
-        return False
+        return require_complete or applied_count > 0
     
     def _apply_world_state_change(
         self,
@@ -245,7 +252,9 @@ class EffectDispatcher:
         self,
         target_spec: str,
         event: Any,
-        context: Optional[Dict[str, Any]]
+        context: Optional[Dict[str, Any]],
+        *,
+        node_type: Optional[str] = None,
     ) -> List[Any]:
         """
         Resolve a target specification to actual entities.
@@ -275,9 +284,11 @@ class EffectDispatcher:
             if context and "world_state" in context:
                 entities = [context["world_state"]]
         
-        else:
-            # Try to find target by name in graph
-            if self.graph_manager:
+        elif self.graph_manager:
+            if node_type and callable(getattr(type(self.graph_manager), "resolve_node", None)):
+                resolver = resolve_event_venue if node_type == "location" else resolve_registered_actor
+                entities = [resolver(self.graph_manager, target_spec)]
+            else:
                 node = self.graph_manager.get_node(target_spec)
                 if node:
                     entities = [node]
@@ -289,7 +300,9 @@ class EffectDispatcher:
         entity: Any,
         attribute: str,
         change_value: Any,
-        operator: OperatorType
+        operator: OperatorType,
+        *,
+        node_type: str = "character",
     ) -> bool:
         """
         Modify an attribute on an entity using the specified operator.
@@ -321,7 +334,65 @@ class EffectDispatcher:
                     f"Modifying {entity} attribute '{attribute}' (mapped to '{actual_attr}'): "
                     f"current={current_value}, change={change_value}, operator={operator.value}"
                 )
-            
+
+            # Native needs (#740): route bounded numeric fields through the
+            # synchronized updater shared with action execution — graph-first read,
+            # synchronized object+graph write, per-attribute rollback, and the
+            # shared 0-100 clamp. Mapper bounds stay the safety net for other fields.
+            # Only native Characters have this ownership contract. Legacy
+            # entities retain AttributeMapper's declared-field compatibility path;
+            # a supplied adapter is not evidence of Character registration.
+            native_character = getattr(type(entity), '_mutate_scalar', None) is not None
+            manager = self.graph_manager
+            if manager is None and native_character:
+                manager = entity.graph_manager
+            registered_location = (
+                node_type == "location" and manager is not None
+                and callable(getattr(type(manager), "resolve_node", None))
+            )
+            if registered_location:
+                entity = resolve_event_venue(manager, entity)
+            if manager is not None and (native_character or registered_location):
+                def calculate(current):
+                    if operator == OperatorType.ADD:
+                        result = current + change_value
+                    elif operator == OperatorType.SUBTRACT:
+                        result = current - change_value
+                    elif operator == OperatorType.MULTIPLY:
+                        result = current * change_value
+                    elif operator == OperatorType.SET:
+                        result = change_value
+                    elif operator == OperatorType.MIN:
+                        result = min(current, change_value)
+                    elif operator == OperatorType.MAX:
+                        result = max(current, change_value)
+                    else:
+                        logging.warning(f"Unknown operator {operator}, using ADD")
+                        result = current + change_value
+                    # #818 review: validate before the synchronized write — a
+                    # non-finite or non-numeric result raises here, so the
+                    # synchronized updater rolls back both stores and the
+                    # dispatcher reports not-applied (base-path behavior).
+                    validation_current = 0 if min_val is not None or max_val is not None else None
+                    result = _validate_numeric_change(actual_attr, validation_current, result)
+                    if result is None:
+                        return None
+                    if min_val is not None:
+                        result = max(min_val, result)
+                    if max_val is not None:
+                        result = min(max_val, result)
+                    return clamp_need_value(actual_attr, result)
+
+                success = apply_attribute_change(entity, manager, actual_attr, calculate, node_type=node_type)
+                if success is None:
+                    # calculate returned None (e.g., write returned None); treat as not applied
+                    return False
+                if success is not None:
+                    logging.info(
+                        f"Modified {entity} {actual_attr} via synchronized updater "
+                        f"(operator: {operator.value}, graph-first)"
+                    )
+                return True
             # Apply operator
             if operator == OperatorType.ADD:
                 new_value = current_value + change_value
@@ -357,25 +428,12 @@ class EffectDispatcher:
             
             return success
             
+        except WorldIntegrityError:
+            raise
         except Exception as e:
-            logging.error(f"Error modifying attribute {attribute} on {entity}: {e}")
+            note_attempt_failure(e)
+            logging.error("Error modifying attribute %s: %s", attribute, e)
             return False
-    
-    def _apply_chained_attributes(
-        self,
-        entity: Any,
-        chain: List[str],
-        change_value: Any,
-        operator: OperatorType
-    ):
-        """Apply the same change to chained attributes."""
-        for chained_attr in chain:
-            self._modify_entity_attribute(
-                entity,
-                chained_attr,
-                change_value,
-                operator
-            )
     
     def _log_effect_application(
         self,

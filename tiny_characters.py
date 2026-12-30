@@ -24,13 +24,14 @@ from actions import (
     Condition,
     Skill,
     JobSkill,
+    LegacyEconomicAction,
     ActionSkill,
     State,
 )
 from tiny_event_handler import Event
 import tiny_utility_functions as goap_planner
 from tiny_goap_system import GOAPPlanner
-from tiny_jobs import JobRoles, JobRules, Job
+from tiny_jobs import JobRoles, JobRules, Job, normalize_education_credentials, normalize_job_experience_hours
 
 
 from tiny_util_funcs import ClampedIntScore, tweener
@@ -294,7 +295,7 @@ class Goal:
         target_effects,# list of desired results (as dicts of dicts representing State attributes) when the goal is completed
     ):
         self.name = name
-        self.completion_conditions = completion_conditions
+        self.completion_conditions = self._normalize_completion_conditions(completion_conditions)
         self.description = description
         self.score = score
         self.character = character
@@ -316,76 +317,31 @@ class Goal:
         # self.desired_results = desired_results
 
     def extract_required_items(self):
-        ##TODO: We will need multiple paths to adding items to the required items list, including with the agents decisions and with the completion conditions. Some of this will require the agent to remember which items fulfill goals
-        required_items = (
-            []
-        )  # list of tuples, each tuple is (dict of item requirements, quantity needed).
-        # The dict of item requirements is composed of various keys like item_type, value, usability, sentimental_value, trade_value, scarcity, coordinates_location, name,
+        """Retain criterion requirements and extract literal inventory predicates."""
+        import ast
+        required_items = []
         for criterion in self.criteria:
-            if "node_attributes" in criterion:
-                if (
-                    "item_type" in criterion["node_attributes"]
-                    or criterion["node_attributes"]["type"] == "item"
-                ):
-                    required_items.append(criterion["node_attributes"])
-        # logging.debug(f"self.completion_conditions: {self.completion_conditions}")
-        for condition_list in self.completion_conditions.values():
-            for condition in condition_list:
-                # logging.debug(
-                #     f"Condition: {condition.attribute} of type {type(condition.attribute)}"
-                # )
-                # Skip processing if condition.attribute is not a string (e.g., during testing with Mock objects)
-                if not isinstance(condition.attribute, str):
+            attributes = criterion.get("node_attributes", {})
+            if "item_type" in attributes or attributes.get("type") == "item":
+                required_items.append(attributes)
+        for condition in self.iter_completion_conditions():
+            for field in ("type", "name", "value", "usability", "sentimental_value", "trade_value"):
+                prefix = f"inventory.check_has_item_by_{field}("
+                if not isinstance(condition.attribute, str) or not condition.attribute.startswith(prefix):
                     continue
-
-                if "inventory.check_has_item_by_type" in condition.attribute:
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [item["item_type"] for item in required_items]:
-                        required_items.append(
-                            ({"item_type": args[0]}, condition.satisfy_value)
-                        )
-                elif "inventory.check_has_item_by_name" in condition.attribute:
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [item["name"] for item in required_items]:
-                        required_items.append(
-                            ({"name": args[0]}, condition.satisfy_value)
-                        )
-                elif "inventory.check_has_item_by_value" in condition.attribute:
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [item["value"] for item in required_items]:
-                        required_items.append(
-                            ({"value": args[0]}, condition.satisfy_value)
-                        )
-                elif "inventory.check_has_item_by_usability" in condition.attribute:
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [item["usability"] for item in required_items]:
-                        required_items.append(
-                            ({"usability": args[0]}, condition.satisfy_value)
-                        )
-                elif (
-                    "inventory.check_has_item_by_sentimental_value"
-                    in condition.attribute
-                ):
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [
-                        item["sentimental_value"] for item in required_items
-                    ]:
-                        required_items.append(
-                            ({"sentimental_value": args[0]}, condition.satisfy_value)
-                        )
-                elif "inventory.check_has_item_by_trade_value" in condition.attribute:
-                    args = re.search(r"\[.*\]", condition.attribute).group().strip("[]")
-                    args = [arg.strip("'") for arg in args.split(",")]
-                    if args[0] not in [item["trade_value"] for item in required_items]:
-                        required_items.append(
-                            ({"trade_value": args[0]}, condition.satisfy_value)
-                        )
-
+                try:
+                    arguments = ast.literal_eval(condition.attribute[len(prefix):-1])
+                except (SyntaxError, ValueError) as error:
+                    raise ValueError(
+                        f"Goal {self.name!r}, condition {condition.name!r}: invalid literal arguments"
+                    ) from error
+                if not isinstance(arguments, (list, tuple)) or not arguments:
+                    raise ValueError(f"Goal {self.name!r}, condition {condition.name!r}: inventory condition requires nonempty literal arguments")
+                key = "item_type" if field == "type" else field
+                requirement = ({key: arguments[0]}, condition.satisfy_value)
+                existing = [item[0] if isinstance(item, tuple) else item for item in required_items]
+                if requirement[0] not in existing:
+                    required_items.append(requirement)
         return required_items
 
     def __repr__(self):
@@ -409,7 +365,7 @@ class Goal:
             and self.criteria == other.criteria
             and self.required_items == other.required_items
             and self.environment == other.environment
-            and self.goal_type == other
+            and self.goal_type == other.goal_type
         )
 
     def hash_nested_list(self, obj):
@@ -449,48 +405,7 @@ class Goal:
             logging.error(f"Error hashing object: {e}")
             return None
 
-    def __hash__(self):
-        def make_hashable(obj):
-            if isinstance(obj, dict):
-                return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
-            elif isinstance(obj, list):
-                return tuple(make_hashable(e) for e in obj)
-            elif isinstance(obj, set):
-                return frozenset(make_hashable(e) for e in obj)
-            elif isinstance(obj, tuple):
-                return tuple(make_hashable(e) for e in obj)
-            elif type(obj).__name__ == "Character":
-                Character = importlib.import_module("tiny_characters").Character
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-            elif type(obj).__name__ == "Location":
-                Location = importlib.import_module("tiny_locations").Location
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-
-            return obj
-
-        return hash(
-            (
-                self.name,
-                self.description,
-                self.score,
-                make_hashable(self.completion_conditions),
-                str(self.evaluate_utility_function),
-                self.difficulty,
-                make_hashable(self.completion_reward),
-                self.failure_penalty,
-                self.completion_message,
-                self.failure_message,
-                make_hashable(self.criteria),
-                make_hashable(self.required_items),
-                self.goal_type,
-            )
-        )
+    __hash__ = None
 
     def get_name(self):
         return self.name
@@ -533,21 +448,100 @@ class Goal:
             "goal_type": self.goal_type,
         }
 
-    def check_completion(self):
-        return all(
-            [
-                condition.check_condition()
-                for condition in self.completion_conditions.values()
-            ]
-        )
+    def _normalize_completion_conditions(self, conditions):
+        if not isinstance(conditions, dict):
+            raise TypeError(f"Goal {self.name!r}, completion_conditions: expected a boolean-keyed dictionary")
+        result = {}
+        for status, values in conditions.items():
+            if type(status) is not bool:
+                raise TypeError(f"Goal {self.name!r}, completion_conditions[{status!r}]: bucket keys must be bool")
+            if isinstance(values, Condition):
+                values = [values]
+            if not isinstance(values, (list, tuple)):
+                raise TypeError(f"Goal {self.name!r}, completion_conditions[{status!r}]: expected Conditions")
+            for index, value in enumerate(values):
+                if not isinstance(value, Condition):
+                    raise TypeError(f"Goal {self.name!r}, completion_conditions[{status!r}][{index}]: expected Condition")
+            result[status] = list(values)
+        return result
 
-    def evaluate_utility_function(self):
-        return self.evaluate_utility_function(
-            self.character,
-            self.character.environment,
-            self.difficulty,
-            self.criteria,
-        )
+    def iter_completion_conditions(self):
+        """Iterate all requirements; bucket labels are legacy status metadata."""
+        conditions = self._normalize_completion_conditions(self.completion_conditions)
+        return iter(condition for values in conditions.values() for condition in values)
+
+    def check_completion(self, state=None):
+        """Evaluate native conditions without changing the goal or world.
+
+        A supplied State/mapping models this goal's actor only. Other entities
+        retain their own graph-first state; target_effects do not override these
+        requirements. Both legacy buckets are always reevaluated.
+        """
+        from collections.abc import Mapping
+        from actions import _canonical_attribute, _resolve_action_entity
+        from tiny_utility_functions import native_character_state, GoalEvaluationError, job_is_employed
+
+        if state is not None:
+            if not isinstance(state, (State, Mapping)):
+                raise TypeError(f"Goal {self.name!r}, state: expected a State or mapping")
+            state = State(native_character_state(dict(state) if isinstance(state, Mapping) else state))
+        results = []
+        conditions = self.iter_completion_conditions()
+        actor = self.character
+        try:
+            actor, _ = _resolve_action_entity(self.environment, actor, 'character')
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"Goal {self.name!r}, actor: {error}") from error
+        for condition in conditions:
+            try:
+                target = condition.target
+                if target is None or (isinstance(target, str) and target == 'initiator'):
+                    target = actor
+                elif isinstance(target, str) and target == 'target':
+                    target = self.target
+                target, node = _resolve_action_entity(self.environment, target)
+                if state is not None and target is actor:
+                    current = state
+                else:
+                    snapshot = native_character_state(target)
+                    if node is not None:
+                        snapshot.update(native_character_state(dict(self.environment.G.nodes[node])))
+                    current = State(native_character_state(snapshot))
+                if condition.attribute == 'has_job':
+                    values = dict(current.dict_or_obj)
+                    if node is not None and not (state is not None and target is actor):
+                        values = self.environment.G.nodes[node]
+                    if 'job' not in values:
+                        raise ValueError('Missing condition source job')
+                    derived = dict(current.dict_or_obj)
+                    derived['has_job'] = job_is_employed(values['job'])
+                    current = State(derived)
+                elif condition.attribute == 'has_investment':
+                    derived = dict(current.dict_or_obj)
+                    if type(derived.get('has_investment')) is not bool:
+                        derived['has_investment'] = target.has_investment()
+                    current = State(derived)
+                results.append(bool(condition.check_condition(
+                    current, attribute=_canonical_attribute(condition.attribute))))
+            except Exception as error:
+                raise GoalEvaluationError(
+                    f"Goal {self.name!r}, condition {condition.name!r}: {error}"
+                ) from error
+        return all(results)
+
+    def evaluate_utility(self):
+        """Invoke the configured three-argument scorer exactly once."""
+        import math
+        from tiny_utility_functions import GoalEvaluationError
+        try:
+            if not callable(self.evaluate_utility_function):
+                raise TypeError('Goal has no utility evaluator')
+            result = self.evaluate_utility_function(self.character, self, self.environment)
+            if isinstance(result, bool) or not isinstance(result, (int, float)) or not math.isfinite(result):
+                raise ValueError('Utility score must be finite numeric data')
+            return float(result)
+        except Exception as error:
+            raise GoalEvaluationError(f"Goal {self.name!r}, utility evaluation: {error}") from error
 
     def calculate_goal_difficulty(self):
         return self.difficulty(self.character, self.environment)
@@ -1060,39 +1054,38 @@ example_criteria_h = [
         "max_distance": 20,
     }
 ]
-example_criteria_i = [
-    {
-        "event_participation": Event(
-            name="Festival",
-            date="2022-07-04",
-            event_type="annual",
-            importance=0.8,
-            impact=0.8,
-            required_items=["food", "decorations"],
-            coordinates_location=(100.0, 100.0),
-        ),
+def build_example_world_criteria(graph_manager: "GraphManager") -> dict[str, list[dict]]:
+    """Build object-valued examples only when an explicit world owner is supplied."""
+    if graph_manager is None:
+        raise ValueError("An explicit graph manager is required for world examples")
+    action_system = importlib.import_module("actions").ActionSystem(graph_manager=graph_manager)
+    return {
+        "example_criteria_i": [{
+            "event_participation": Event(
+                name="Festival",
+                date="2022-07-04",
+                event_type="annual",
+                importance=0.8,
+                impact=0.8,
+                required_items=["food", "decorations"],
+                coordinates_location=(100.0, 100.0),
+                action_system=action_system,
+            ),
+        }],
+        "example_criteria_j": [{
+            "offer_item_trade": ItemInventory(food_items=[FoodItem(
+                name="Apple",
+                description="A juicy red apple.",
+                value=1,
+                perishable=True,
+                weight=0.5,
+                quantity=1,
+                calories=2,
+                action_system=action_system,
+            )]),
+            "max_distance": 20,
+        }],
     }
-]
-
-example_criteria_j = [
-    {
-        "offer_item_trade": ItemInventory(
-            food_items=[
-                FoodItem(
-                    name="Apple",
-                    description="A juicy red apple.",
-                    value=1,
-                    perishable=True,
-                    weight=0.5,
-                    quantity=1,
-                    calories=2,
-                    action_system=importlib.import_module("actions").ActionSystem(),
-                )
-            ]
-        ),
-        "max_distance": 20,
-    }
-]
 
 example_criteria_k = [
     {
@@ -1263,12 +1256,10 @@ def motive_to_goals(
                                 satisfy_value=True,
                                 op="==",
                                 weight=1,
-                            )
-                        ],
-                        False: [
+                            ),
                             Condition(
                                 name="has_cooked_food",
-                                attribute="inventory.check_has_item_by_attribute_value(['cooked'], ['True'])",
+                                attribute="inventory.check_has_item_by_attribute_value(['cooked', True, '==', 'food'])",
                                 target=character,
                                 satisfy_value=True,
                                 op="==",
@@ -1624,6 +1615,7 @@ class CharacterSkills:
         self.action_skills = []
         self.job_skills = []
         self.other_skills = []
+        self._skill_dict = {}
         self.skills = []
         self.set_skills(skills)
 
@@ -1717,18 +1709,76 @@ class CharacterSkills:
     def get_skills_as_list_of_strings(self):
         return [skill.name for skill in self.skills]
 
+    def _get_skill_by_name(self, skill_name):
+        return self._skill_dict.get(skill_name)
+
+    def get(self, skill_name, default=None):
+        skill = self._get_skill_by_name(skill_name)
+        return skill.level if skill is not None else default
+
+    def keys(self):
+        return [skill.name for skill in self.skills]
+
+    def values(self):
+        return [skill.level for skill in self.skills]
+
+    def items(self):
+        return [(skill.name, skill.level) for skill in self.skills]
+
+    def __contains__(self, skill_name):
+        return self._get_skill_by_name(skill_name) is not None
+
+    def __getattr__(self, skill_name):
+        if skill_name.startswith("_"):
+            raise AttributeError(
+                f"{self.__class__.__name__} object has no attribute {skill_name!r}"
+            )
+
+        skill = self._get_skill_by_name(skill_name)
+        if skill is not None:
+            return skill.level
+        raise AttributeError(
+            f"{self.__class__.__name__} object has no attribute {skill_name!r}"
+        )
+
+    def __setattr__(self, name, value):
+        if name.startswith("_") or name in {
+            "action_skills",
+            "job_skills",
+            "other_skills",
+            "_skill_dict",
+            "skills",
+        }:
+            object.__setattr__(self, name, value)
+            return
+
+        if "skills" in self.__dict__:
+            skill = self._get_skill_by_name(name)
+            if skill is not None:
+                skill.level = value
+                return
+            raise AttributeError(
+                f"{self.__class__.__name__} object has no attribute {name!r}"
+            )
+
+        object.__setattr__(self, name, value)
+
+    def _register_skill(self, skill):
+        self.skills.append(skill)
+        self._skill_dict[skill.name] = skill
+        if isinstance(skill, JobSkill):
+            self.job_skills.append(skill)
+        elif isinstance(skill, ActionSkill):
+            self.action_skills.append(skill)
+        else:
+            self.other_skills.append(skill)
+
     def set_skills(self, skills):
         for skill in skills:
-            self.skills.append(skill)
-            if isinstance(skill, JobSkill):
-                self.job_skills.append(skill)
-            elif isinstance(skill, ActionSkill):
-                self.action_skills.append(skill)
-            else:
-                self.other_skills.append(skill)
+            self._register_skill(skill)
 
     def add_skill(self, skill):
-        self.skills.append(skill)
+        self._register_skill(skill)
         return self.skills
 
 
@@ -2043,13 +2093,13 @@ class Character:
         age,
         pronouns: str = "they/them",
         job: str = "unemployed",
-        health_status: int = 10,
-        hunger_level: int = 2,
+        health_status: int = 100,
+        hunger_level: int = 20,
         wealth_money: int = 10,
-        mental_health: int = 8,
-        social_wellbeing: int = 8,
+        mental_health: int = 80,
+        social_wellbeing: int = 80,
         job_performance: int = 20,
-        community: int = 5,
+        community: int = 50,
         friendship_grid=[],
         recent_event: str = "",
         long_term_goal: str = "",
@@ -2064,38 +2114,48 @@ class Character:
         action_system: ActionSystem = None,
         gametime_manager: GameTimeManager = None,
         location: Location = None,
-        energy: int = 10,
+        energy: int = 100,
         romanceable: bool = True,
         physical_appearance: str = "",
-        physical_beauty: int = random.randint(0, 100),
+        physical_beauty: int | None = None,
+        *,
+        memory_mode: str = "full",
+        education_credentials=(),
+        job_experience_hours=None,
+        actor_id: uuid.UUID | None = None,
+        rng: random.Random | None = None,
+        _restored_fields=None,
     ):
+        if actor_id is not None and not isinstance(actor_id, uuid.UUID):
+            raise TypeError('Character actor_id must be a UUID')
         GraphManager = importlib.import_module("tiny_graph_manager").GraphManager
         self._updating = False  # Flag to prevent recursion
         self._initialized = False  # Flag to prevent recursion
         self.work_action_count = 0 # Added to track work actions
+        self.last_work_slot = -1
 
 
-        ActionSystem = importlib.import_module("actions")
+        ActionSystem = importlib.import_module("actions").ActionSystem
         Action = importlib.import_module("actions").Action
         GraphManager = importlib.import_module("tiny_graph_manager").GraphManager
         self.move_speed = move_speed
-        if not action_system:
-            action_system = ActionSystem()
+        if graph_manager is None:
+            try:
+                from tiny_globals import get_global_graph_manager
+                graph_manager = get_global_graph_manager()
+            except ImportError as e:
+                raise ValueError("GraphManager instance required and could not import global instance.") from e
+        self.graph_manager = graph_manager
+        if actor_id is not None and self.graph_manager.get_node(actor_id):
+            raise ValueError('Character actor_id is already registered')
+        if action_system is None:
+            action_system = ActionSystem(graph_manager=self.graph_manager)
         self.action_system = action_system
         self.name = self.set_name(name)
         self.age = self.set_age(age)
         self.destination = None
         self.path = []
         self.speed = 1.0  # Units per tick
-        if graph_manager is None:
-            # Use the global GraphManager instance from tiny_globals
-            try:
-                from tiny_globals import get_global_graph_manager
-                self.graph_manager = get_global_graph_manager()
-            except ImportError as e:
-                raise ValueError("GraphManager instance required and could not import global instance.") from e
-        else:
-            self.graph_manager = graph_manager
         self.energy = energy
         self.character_actions = [
             Action(
@@ -2103,24 +2163,28 @@ class Character:
                 self.action_system.instantiate_conditions(preconditions_dict["Talk"]),
                 effects=effect_dict["Talk"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Trade",
                 self.action_system.instantiate_conditions(preconditions_dict["Trade"]),
                 effects=effect_dict["Trade"],
                 cost=2,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Help",
                 self.action_system.instantiate_conditions(preconditions_dict["Help"]),
                 effects=effect_dict["Help"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Attack",
                 self.action_system.instantiate_conditions(preconditions_dict["Attack"]),
                 effects=effect_dict["Attack"],
                 cost=3,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Befriend",
@@ -2129,59 +2193,83 @@ class Character:
                 ),
                 effects=effect_dict["Befriend"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Teach",
                 self.action_system.instantiate_conditions(preconditions_dict["Teach"]),
                 effects=effect_dict["Teach"],
                 cost=2,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Learn",
                 self.action_system.instantiate_conditions(preconditions_dict["Learn"]),
                 effects=effect_dict["Learn"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
             Action(
                 "Heal",
                 self.action_system.instantiate_conditions(preconditions_dict["Heal"]),
                 effects=effect_dict["Heal"],
                 cost=2,
+                graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Gather",
                 self.action_system.instantiate_conditions(preconditions_dict["Gather"]),
                 effects=effect_dict["Gather"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Build",
                 self.action_system.instantiate_conditions(preconditions_dict["Build"]),
                 effects=effect_dict["Build"],
                 cost=2,
+                graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Give Item",
                 self.action_system.instantiate_conditions(
                     preconditions_dict["Give Item"]
                 ),
                 effects=effect_dict["Give Item"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
-            Action(
+            LegacyEconomicAction(
                 "Receive Item",
                 self.action_system.instantiate_conditions(
                     preconditions_dict["Receive Item"]
                 ),
                 effects=effect_dict["Receive Item"],
                 cost=1,
+                graph_manager=self.graph_manager,
             ),
         ]
         self.possible_interactions = possible_interactions + self.character_actions
         self.goap_planner = GOAPPlanner(self.graph_manager)
         from tiny_prompt_builder import PromptBuilder
 
-        self.prompt_builder = PromptBuilder(self)
+        self.prompt_builder = PromptBuilder(self, graph_manager=self.graph_manager)
+        self.physical_appearance = physical_appearance
+        self.physical_beauty = physical_beauty
+
+        if _restored_fields is not None:
+            # Only the actor adapter supplies these validated runtime objects.
+            self.__dict__.update(_restored_fields)
+            self._uuid = actor_id
+            self.gametime_manager = gametime_manager
+            self.memory_manager = MemoryManager(gametime_manager, mode=memory_mode)
+            self.prompt_builder.memory_manager = self.memory_manager
+            self.prompt_builder.context_manager.memory_manager = self.memory_manager
+            self.friendship_grid = []
+            self.goals = []
+            self.state = self.get_state()
+            return
+
         self.pronouns = self.set_pronouns(pronouns)
         self.friendship_grid = friendship_grid if friendship_grid else [{}]
         self.job = None
@@ -2198,7 +2286,7 @@ class Character:
         self.beauty = 0  # fluctuates with environment
         self.community = self.set_community(community)
 
-        self.friendship_grid = self.set_friendship_grid(friendship_grid)
+        self.set_friendship_grid(friendship_grid)
         self.recent_event = self.set_recent_event(recent_event)
         self.long_term_goal = self.set_long_term_goal(long_term_goal)
 
@@ -2238,9 +2326,12 @@ class Character:
         self.current_mood = 50
         self.current_activity = None
         self.skills = CharacterSkills([])
+        self.education_credentials = normalize_education_credentials(education_credentials)
+        self.job_experience_hours = normalize_job_experience_hours(
+            {} if job_experience_hours is None else job_experience_hours)
         self.career_goals = career_goals
         self.short_term_goals = []
-        self.uuid = uuid.uuid4()
+        self._uuid = actor_id if actor_id is not None else uuid.uuid4()
         # Check that character has a unique id
 
         if gametime_manager:
@@ -2248,7 +2339,7 @@ class Character:
         else:
             raise ValueError("GameTimeManager instance required.")
         self.memory_manager = MemoryManager(
-            gametime_manager
+            gametime_manager, mode=memory_mode
         )  # Initialize MemoryManager with GameTimeManager instance
         if location is None:
             self.location = Location(name, 0, 0, 0, 0, action_system)
@@ -2262,10 +2353,8 @@ class Character:
         self.goals = []
 
         self.state = self.get_state()
-        self.romantic_relationships = []
         self.romanceable = romanceable
-        self.exclusive_relationship = None
-        self.base_libido = self.calculate_base_libido()
+        self.base_libido = self.calculate_base_libido() if rng is None else self.calculate_base_libido(rng=rng)
         self.monogamy = 0
         self.investment_portfolio = InvestmentPortfolio([])
 
@@ -2339,11 +2428,10 @@ class Character:
         return self.location.get_coordinates()
 
     def set_coordinates_location(self, *coordinates):
-        if len(coordinates) == 1:
-            if isinstance(coordinates[0], tuple):
-                self.location.set_coordinates(coordinates[0])
-        elif len(coordinates) == 2:
-            self.location.set_coordinates(coordinates)
+        if len(coordinates) == 1 and isinstance(coordinates[0], tuple):
+            coordinates = coordinates[0]
+        if len(coordinates) == 2:
+            self.location.set_coordinates(*coordinates)
 
         return self.location.coordinates_location
 
@@ -2687,31 +2775,58 @@ class Character:
                 
         return chosen_building, decision_factors
 
+    def get_partners(self):
+        """Return current partner objects and detached metadata from the graph."""
+        graph = getattr(self, "graph_manager", None)
+        return graph.get_character_partners(self) if graph is not None and self in graph.G else {}
+
+    @property
+    def romantic_relationships(self):
+        return list(self.get_partners())
+
+    @property
+    def exclusive_relationship(self):
+        return next((other for other, state in self.get_partners().items() if state.get("exclusive")), None)
+
+    def _partner_names(self):
+        partners = self.get_partners()
+        exclusive = next((other.name for other, state in partners.items() if state.get("exclusive")), None)
+        return [other.name for other in partners], exclusive
+
     def __repr__(self):
-        return f"Character({self.name}, {self.age}, {self.pronouns}, {self.job}, {self.health_status}, {self.hunger_level}, {self.wealth_money}, {self.mental_health}, {self.social_wellbeing}, {self.job_performance}, {self.community}, {self.recent_event}, {self.long_term_goal}, {self.home}, {self.inventory}, {self.motives}, {self.personality_traits}, {self.skills}, {self.career_goals}, {self.possible_interactions}, {self.move_speed}, {self.location}, {self.energy}, {self.romanceable}, {self.romantic_relationships}, {self.exclusive_relationship}, {self.base_libido}, {self.monogamy}, {self.investment_portfolio}, {self.goals}, {self.needed_items}, {self.stamina}, {self.current_satisfaction}, {self.current_mood}, {self.current_activity}, {self.speed}, {self.path}, {self.destination})"
+        partners, exclusive = self._partner_names()
+        return f"Character({self.name}, {self.age}, {self.pronouns}, {self.job}, {self.health_status}, {self.hunger_level}, {self.wealth_money}, {self.mental_health}, {self.social_wellbeing}, {self.job_performance}, {self.community}, {self.recent_event}, {self.long_term_goal}, {self.home}, {self.inventory}, {self.motives}, {self.personality_traits}, {self.skills}, {self.career_goals}, {self.possible_interactions}, {self.move_speed}, {self.location}, {self.energy}, {self.romanceable}, {partners}, {exclusive}, {self.base_libido}, {self.monogamy}, {self.investment_portfolio}, {self.goals}, {self.needed_items}, {self.stamina}, {self.current_satisfaction}, {self.current_mood}, {self.current_activity}, {self.speed}, {self.path}, {self.destination})"
 
     def __str__(self):
+        from tiny_buildings import House
+
+        partners, exclusive = self._partner_names()
+
+        if not isinstance(self.home, House):
+            site = self.site if getattr(self, 'site', None) is not None else self.location
+            summary = f"{self.name}, age {self.age}, at {site.name} {self.coordinates_location}"
+            return f"{summary}. Partners: {', '.join(partners)}." if partners else summary
         return f"\n{self.name} is a {self.age}-year-old {self.pronouns}. {pronoun_mapper[self.pronouns][0].capitalize()} is a {self.job.job_title if isinstance(self.job, JobRoles) else self.job} with {self.wealth_money} money. {pronoun_mapper[self.pronouns][0].capitalize()} is feeling {self.current_mood}. {pronoun_mapper[self.pronouns][0].capitalize()} is currently located at {self.location.name} with coordinates {self.location.get_coordinates()}. \n \
           {self.name} has the following investment portfolio: {self.investment_portfolio}. \n \
           {self.name} has the following motives: {self.motives}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following skills: {self.skills.get_skills_as_list_of_strings()}. \n \
           {self.name} has the following career goals: {[goal for goal in self.career_goals]}.\n \
           {self.name} has the following long-term goals: {self.long_term_goal}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following recent event: {self.recent_event}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following inventory: {self.inventory}. \n \
           {self.name} has the following personality traits: {self.personality_traits}. \n \
-          {self.name} has the following romantic relationships: {self.romantic_relationships}. \n \
-          {self.name} is currently in an exclusive relationship: {self.exclusive_relationship}. \n \
+          {self.name} has the following romantic relationships: {partners}. \n \
+          {self.name} is currently in an exclusive relationship: {exclusive}. \n \
           {self.name} has the following investment portfolio: {self.investment_portfolio}. \n \
           {self.name} lives at {self.home.name} at {self.home.address} with a shelter level of {self.home.shelter_value} and a beauty level of {self.home.beauty_value}, with {self.home.bedrooms} bedrooms, {self.home.bathrooms} bathrooms, {self.home.stories} stories, and {self.home.area_val} square feet with a price of {self.home.price} and is located on the map at {self.home.get_coordinates()}.\n \
           {self.name} has the following energy: {self.energy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following health status: {self.health_status}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following hunger level: {self.hunger_level}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following mental health: {self.mental_health}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following social wellbeing: {self.social_wellbeing}.\n \
           {self.name} has the following job performance: {self.job_performance}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following community: {self.community}. {pronoun_mapper[self.pronouns][0].capitalize()} has the current mood: {self.current_mood}{pronoun_mapper[self.pronouns][0].capitalize()} has the following stamina: {self.stamina}.\n \
           {self.name} has the following current satisfaction: {self.current_satisfaction}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following current activity: {self.current_activity}. \n \
           {self.name} has the following speed: {self.speed}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following path: {self.path}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following destination: {self.destination}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following move speed: {self.move_speed}. \n \
-          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following monogamy level: {self.monogamy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following base libido: {self.base_libido}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {[f'Exclusive with {self.exclusive_relationship}' if self.exclusive_relationship else 'Not exclusive']}.\n \
+          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following monogamy level: {self.monogamy}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following base libido: {self.base_libido}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {[f'Exclusive with {exclusive}' if exclusive else 'Not exclusive']}.\n \
           {self.name} has the following luxury level: {self.luxury}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following success level: {self.success}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following control level: {self.control}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following hope level: {self.hope}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following happiness level: {self.happiness}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following stability level: {self.stability}.\n \
           {self.name} has the following shelter level: {self.shelter}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following beauty level: {self.beauty}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following state: {self.state}. \n \
           {self.name} has the following goals: {[goal[1].name for goal in self.goals]}.  \n \
-          {pronoun_mapper[self.pronouns][0].capitalize()} has the following needed items: {self.needed_items}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following friendship grid: {self.friendship_grid}. \n \
+          {pronoun_mapper[self.pronouns][0].capitalize()} has the following needed items: {self.needed_items}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following friendship grid: {self.get_friendship_grid()}. \n \
           {self.name} has the following id: {self.uuid}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following character actions: {[action_name.name for action_name in self.character_actions]}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following possible interactions: {[action_name.name for action_name in self.possible_interactions]}.\n \
-          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following romantic relationships: {self.romantic_relationships}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {self.exclusive_relationship}.\n\n\n"
+          {self.name} has the following romanceable status: {self.romanceable}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following romantic relationships: {partners}. {pronoun_mapper[self.pronouns][0].capitalize()} has the following exclusive relationship status: {exclusive}.\n\n\n"
 
     def get_char_attribute(self, attribute):
         if attribute in self.__dict__:
@@ -2719,50 +2834,19 @@ class Character:
         else:
             return None
 
+    @property
+    def uuid(self):
+        """Identity assigned at construction and exposed read-only."""
+        return self._uuid
+
     def __eq__(self, other):
-        if not isinstance(other, Character):
-            return False
-        return (
-            self.name == other.name
-            and self.age == other.age
-            and self.pronouns == other.pronouns
-            and self.job == other.job
-            and self.health_status == other.health_status
-            and self.hunger_level == other.hunger_level
-            and self.wealth_money == other.wealth_money
-            and self.mental_health == other.mental_health
-            and self.social_wellbeing == other.social_wellbeing
-            and self.job_performance == other.job_performance
-            and self.community == other.community
-            and self.recent_event == other.recent_event
-            and self.long_term_goal == other.long_term_goal
-            and self.home == other.home
-            and self.inventory == other.inventory
-            and self.motives == other.motives
-            and self.personality_traits == other.personality_traits
-            and self.skills == other.skills
-            and self.career_goals == other.career_goals
-            and self.possible_interactions == other.possible_interactions
-            and self.move_speed == other.move_speed
-            and self.location == other.location
-            and self.energy == other.energy
-            and self.romanceable == other.romanceable
-            and self.romantic_relationships == other.romantic_relationships
-            and self.exclusive_relationship == other.exclusive_relationship
-            and self.base_libido == other.base_libido
-            and self.monogamy == other.monogamy
-            and self.investment_portfolio == other.investment_portfolio
-            and self.needed_items == other.needed_items
-            and self.stamina == other.stamina
-            and self.current_satisfaction == other.current_satisfaction
-            and self.current_mood == other.current_mood
-            and self.current_activity == other.current_activity
-            and self.speed == other.speed
-            and self.path == other.path
-            and self.destination == other.destination
-        )
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.uuid == other.uuid
 
     def get_possible_interactions(self):
+        if getattr(self.graph_manager, 'economic_simulation', None) is not None:
+            return [action for action in self.possible_interactions if not isinstance(action, LegacyEconomicAction)]
         return self.possible_interactions
 
     def play_animation(self, animation):
@@ -2822,35 +2906,17 @@ class Character:
             return "avoids the situation entirely"
         return "confronts the issue directly"
 
-    def respond_to_talk(self, initiator):
-        """
-        Respond to a conversation initiated by another character.
-        This method provides additional social interaction beyond the effects 
-        handled by TalkAction.
-        """
-        # Give a small additional boost to social wellbeing when talked to
-        self.social_wellbeing += 0.1
-        
-        # Boost based on personality compatibility
-        if hasattr(initiator, 'personality_traits') and self.personality_traits:
-            # Simple compatibility boost - agreeable characters get along better
-            initiator_agreeable = getattr(initiator.personality_traits, 'agreeableness', 50)
-            self_agreeable = getattr(self.personality_traits, 'agreeableness', 50)
-            
-            if initiator_agreeable > 60 and self_agreeable > 60:
-                self.social_wellbeing += 0.1  # Bonus for agreeable personalities
-                
-        # Update friendship grid if it exists
-        if hasattr(self, 'friendship_grid') and hasattr(initiator, 'name'):
-            if initiator.name not in self.friendship_grid:
-                self.friendship_grid[initiator.name] = 0.1  # New acquaintance
-            else:
-                # Strengthen existing relationship slightly
-                self.friendship_grid[initiator.name] = min(
-                    self.friendship_grid[initiator.name] + 0.05, 
-                    1.0
-                )
-        
+    def talk_response_wellbeing(self, initiator):
+        """The recipient's small response gain, including agreeable pairs."""
+        their_agreeableness = getattr(getattr(initiator, "personality_traits", None), "agreeableness", 50)
+        our_agreeableness = getattr(self.personality_traits, "agreeableness", 50)
+        return 0.2 if their_agreeableness > 60 and our_agreeableness > 60 else 0.1
+
+    def respond_to_talk(self, initiator, *, adjust_wellbeing=True):
+        """Describe the response without maintaining a separate friendship store."""
+        if adjust_wellbeing:
+            gain = self.talk_response_wellbeing(initiator)
+            self._mutate_scalar("social_wellbeing", lambda current: current + gain)
         # Return a response based on personality traits
         if hasattr(self.personality_traits, 'extraversion') and self.personality_traits.extraversion > 65:
             return f"{self.name} engages enthusiastically in conversation with {getattr(initiator, 'name', 'someone')}"
@@ -2866,7 +2932,7 @@ class Character:
         Respond to a greeting from another character.
         """
         # Small boost to social wellbeing from being greeted
-        self.social_wellbeing += 0.05
+        self._mutate_scalar("social_wellbeing", lambda current: current + 0.05)
         
         # Update friendship grid if it exists
         if hasattr(self, 'friendship_grid') and hasattr(initiator, 'name'):
@@ -2893,7 +2959,7 @@ class Character:
         Respond to a compliment from another character.
         """
         # Significant boost to social wellbeing from compliments
-        self.social_wellbeing += 0.2
+        self._mutate_scalar("social_wellbeing", lambda current: current + 0.2)
         
         # Compliments have a stronger effect on friendship
         if hasattr(self, 'friendship_grid') and hasattr(initiator, 'name'):
@@ -2922,12 +2988,15 @@ class Character:
         Creates comprehensive descriptors for the character based on their attributes,
         personality, relationships, and current state.
         """
+        partners, exclusive = self._partner_names()
         descriptors = {
             # Basic information
             "name": self.name,
             "age": self.age,
             "pronouns": self.pronouns,
             "job": self.job,
+            "physical_appearance": self.physical_appearance,
+            "physical_beauty": self.physical_beauty,
             # Physical and mental state
             "health_status": self.health_status,
             "mental_health": self.mental_health,
@@ -2969,6 +3038,8 @@ class Character:
             # Life status
             "recent_event": self.recent_event,
             "long_term_goal": self.long_term_goal,
+            "career_goals": list(self.career_goals),
+            "short_term_goals": list(self.short_term_goals),
             "current_mood": getattr(self, "current_mood", 50),
             "current_activity": getattr(self, "current_activity", "None"),
             # Living situation
@@ -2983,14 +3054,10 @@ class Character:
             "control": getattr(self, "control", 0),
             "beauty": getattr(self, "beauty", 0),
             # Relationships
-            "friendship_count": (
-                len(self.friendship_grid) if self.friendship_grid else 0
-            ),
-            "relationship_status": (
-                "in_relationship"
-                if getattr(self, "exclusive_relationship", None)
-                else "single"
-            ),
+            "friendship_count": len(self.get_friendship_grid() or ()),
+            "relationship_status": "in_relationship" if partners else "single",
+            "partners": partners,
+            "exclusive_partner": exclusive,
             "romanceable": getattr(self, "romanceable", True),
             # Goals and aspirations
             "goals_count": len(self.goals) if self.goals else 0,
@@ -2999,7 +3066,7 @@ class Character:
             "item_count": self.inventory.count_total_items() if self.inventory else 0,
             "material_goods": getattr(self, "material_goods", 0),
             # Location
-            "current_location": self.location.name if self.location else "Unknown",
+            "current_location": getattr(getattr(self, 'site', None) or self.location, 'name', "Unknown"),
             "coordinates": (
                 self.coordinates_location
                 if hasattr(self, "coordinates_location")
@@ -3079,8 +3146,7 @@ class Character:
         return self.age
 
     def set_age(self, age):
-        self.age = age
-        return self.age
+        return self._mutate_scalar("age", lambda current: age)
 
     def get_pronouns(self):
         return self.pronouns
@@ -3096,40 +3162,42 @@ class Character:
         return self.graph_manager.unique_graph_id
 
     def set_job(self, job):
-        job_rules = JobRules()
-        if isinstance(job, JobRoles):
-            self.job = job
-        elif isinstance(job, str):
-            check = job_rules.check_job_name_validity(job)
-            if check not in [None, False]:
-                logging.info("Job valid")
-                for job_role in job_rules.ValidJobRoles:
-                    if (
-                        job_role.get_job_name().lower() == job.lower()
-                        or job_role.get_job_name().lower() in job.lower()
-                    ) or (
-                        job.lower() == job_role.get_job_name().lower()
-                        or job.lower() in job_role.get_job_name().lower()
-                    ):
-                        logging.info("Job role found")
-                        self.job = job_role
-                    elif (
-                        job_role.get_job_name().lower() == job.lower()
-                        or job_role.get_job_name().lower() in job.lower()
-                    ) or (
-                        job.lower() == job_role.get_job_name().lower()
-                        or job.lower() in job_role.get_job_name().lower()
-                    ):
-                        logging.info("Job role found")
-                        self.job = job_role
+        def calculate(current):
+            selected = current
+            job_rules = JobRules()
+            if isinstance(job, JobRoles):
+                selected = job
+            elif isinstance(job, str):
+                check = job_rules.check_job_name_validity(job)
+                if check not in [None, False]:
+                    logging.info("Job valid")
+                    for job_role in job_rules.ValidJobRoles:
+                        if (
+                            job_role.get_job_name().lower() == job.lower()
+                            or job_role.get_job_name().lower() in job.lower()
+                        ) or (
+                            job.lower() == job_role.get_job_name().lower()
+                            or job.lower() in job_role.get_job_name().lower()
+                        ):
+                            logging.info("Job role found")
+                            selected = job_role
+                        elif (
+                            job_role.get_job_name().lower() == job.lower()
+                            or job_role.get_job_name().lower() in job.lower()
+                        ) or (
+                            job.lower() == job_role.get_job_name().lower()
+                            or job.lower() in job_role.get_job_name().lower()
+                        ):
+                            logging.info("Job role found")
+                            selected = job_role
 
+                else:
+                    logging.info(f"Job role not found for job {job}")
+                    raise ValueError(f"Unsupported character job: {job}")
             else:
-                logging.info(f"Job role not found for job {job}")
-                exit(12)
-                self.job = random.choice(job_rules.ValidJobRoles)
-        else:
-            self.job = random.choice(job_rules.ValidJobRoles)
-        return self.job
+                selected = random.choice(job_rules.ValidJobRoles)
+            return selected
+        return self._mutate_scalar("job", calculate)
 
     def set_home(self, home=None):
         from tiny_buildings import House, CreateBuilding
@@ -3167,119 +3235,127 @@ class Character:
         else:
             raise TypeError(f"Invalid type {type(job)} for job role")
 
+    def _mutate_scalar(self, canonical_field, calculate):
+        """Keep registered scalar mutations coherent without intercepting fields."""
+        if not getattr(self, '_initialized', False):
+            value = calculate(getattr(self, canonical_field, 0))
+            if value is not None:
+                setattr(self, canonical_field, value)
+            return value
+        if self.graph_manager is None:
+            raise ValueError('An initialized Character requires its GraphManager')
+        from actions import apply_attribute_change
+        return apply_attribute_change(self, self.graph_manager, canonical_field, calculate)
+
     def get_health_status(self):
         return self.health_status
 
     def set_health_status(self, health_status):
-        self.health_status = health_status
-        return self.health_status
+        return self._mutate_scalar("health_status", lambda current: health_status)
 
     def get_hunger_level(self):
         return self.hunger_level
 
     def set_hunger_level(self, hunger_level):
-        self.hunger_level = hunger_level
-        return self.hunger_level
+        return self._mutate_scalar("hunger_level", lambda current: hunger_level)
 
     def get_wealth_money(self):
         return self.wealth_money
 
     def set_wealth_money(self, wealth_money):
-        self.wealth_money = wealth_money
-        return self.wealth_money
+        return self._mutate_scalar("wealth_money", lambda current: wealth_money)
 
     def get_mental_health(self):
         return self.mental_health
 
     def set_mental_health(self, mental_health):
-        self.mental_health = mental_health
-        return self.mental_health
+        return self._mutate_scalar("mental_health", lambda current: mental_health)
 
     def get_social_wellbeing(self):
         return self.social_wellbeing
 
     def set_social_wellbeing(self, social_wellbeing):
-        self.social_wellbeing = social_wellbeing
-        return self.social_wellbeing
+        return self._mutate_scalar("social_wellbeing", lambda current: social_wellbeing)
+
+    @property
+    def satisfaction(self):
+        """Compatibility spelling of the native current_satisfaction field."""
+        return self.current_satisfaction
+
+    @satisfaction.setter
+    def satisfaction(self, value):
+        self._mutate_scalar("current_satisfaction", lambda current: value)
 
     def get_happiness(self):
         return self.happiness
 
     def set_happiness(self, happiness):
-        self.happiness = happiness
-        return self.happiness
+        return self._mutate_scalar("happiness", lambda current: happiness)
 
     def get_shelter(self):
         return self.shelter
 
     def set_shelter(self, shelter):
-        self.shelter = shelter
-        return self.shelter
+        return self._mutate_scalar("shelter", lambda current: shelter)
 
     def get_stability(self):
         return self.stability
 
     def set_stability(self, stability):
-        self.stability = stability
-        return self.stability
+        return self._mutate_scalar("stability", lambda current: stability)
 
     def get_luxury(self):
         return self.luxury
 
     def set_luxury(self, luxury):
-        self.luxury = luxury
-        return self.luxury
+        return self._mutate_scalar("luxury", lambda current: luxury)
 
     def get_hope(self):
         return self.hope
 
     def set_hope(self, hope):
-        self.hope = hope
-        return self.hope
+        return self._mutate_scalar("hope", lambda current: hope)
 
     def get_success(self):
         return self.success
 
     def set_success(self, success):
-        self.success = success
-        return self.success
+        return self._mutate_scalar("success", lambda current: success)
 
     def get_control(self):
         return self.control
 
     def set_control(self, control):
-        self.control = control
-        return self.control
+        return self._mutate_scalar("control", lambda current: control)
 
     def get_job_performance(self):
         return self.job_performance
 
     def set_job_performance(self, job_performance):
-        self.job_performance = job_performance
-        return self.job_performance
+        return self._mutate_scalar("job_performance", lambda current: job_performance)
 
     def get_beauty(self):
         return self.beauty
 
     def set_beauty(self, beauty):
-        self.beauty = beauty
-        return self.beauty
+        return self._mutate_scalar("beauty", lambda current: beauty)
 
     def get_community(self):
         return self.community
 
     def set_community(self, community):
-        self.community = community
-        return self.community
+        return self._mutate_scalar("community", lambda current: community)
 
     def get_material_goods(self):
         return self.material_goods
 
     def set_material_goods(self, material_goods):
-        self.material_goods = material_goods
-        return self.material_goods
+        return self._mutate_scalar("material_goods", lambda current: material_goods)
 
     def get_friendship_grid(self):
+        manager = getattr(self, "graph_manager", None)
+        if manager is not None and self in manager.G:
+            return self.generate_friendship_grid()
         return self.friendship_grid
 
     def generate_friendship_grid(self):
@@ -3291,16 +3367,18 @@ class Character:
 
         try:
             # Get all character relationships from the graph manager
-            relationships = self.graph_manager.analyze_character_relationships(self)
+            from social_model import relationship_strength_points
+
+            relationships = dict(self.graph_manager._outgoing_relationships(self))
 
             for neighbor, relationship_data in relationships.items():
-                if hasattr(neighbor, "name"):  # Ensure it's a character node
+                if isinstance(neighbor, Character) and relationship_data:
                     friendship_entry = {
                         "character_name": neighbor.name,
                         "character_id": neighbor,
                         "emotional_impact": relationship_data.get("emotional", 0),
                         "trust_level": relationship_data.get("trust", 0),
-                        "relationship_strength": relationship_data.get("strength", 0),
+                        "relationship_strength": relationship_strength_points(relationship_data),
                         "historical_bond": relationship_data.get("historical", 0),
                         "interaction_frequency": relationship_data.get(
                             "interaction_frequency", 0
@@ -3395,13 +3473,13 @@ class Character:
 
         goal_queue = []
         # if len(self.goals) > 1:
-        if not self.goals or len(self.goals) == 0:
+        if not self.goals and not getattr(self, '_saved_goals_established', False):
             goal_generator = GoalGenerator(
                 self.motives, self.graph_manager, self.goap_planner, self.prompt_builder
             )
             self.goals = goal_generator.generate_goals(self)
         for _, goal in self.goals:
-            utility = goal.evaluate_utility_function(self, goal, self.graph_manager)
+            utility = goal.evaluate_utility()
             goal_queue.append((utility, goal))
         goal_queue.sort(reverse=True, key=lambda x: x[0])
         return goal_queue
@@ -3663,7 +3741,7 @@ class Character:
         hope += self.get_social_wellbeing()
         return cached_sigmoid_raw_approx_optimized(hope, 100.0)
 
-    def calculate_base_libido(self):
+    def calculate_base_libido(self, *, rng=None):
         """Calculate the base libido based on the character's personality traits"""
         base_libido = 0
         base_libido += self.personality_traits.get_openness()
@@ -3678,7 +3756,7 @@ class Character:
         base_libido += self.get_health_status() / 10
         base_libido += self.get_happiness() / 10
         base_libido += self.get_social_wellbeing() / 10
-        base_libido += random.randint(-4, 4)
+        base_libido += (random if rng is None else rng).randint(-4, 4)
         base_libido += self.get_control() / 10
         base_libido = max(0, base_libido)
         # Scale and normalize the base libido to a range of 0-100.0
@@ -3713,83 +3791,18 @@ class Character:
     #         return f"Character(An error occurred in __repr__: {e})"
 
     def has_job(self):
-        if isinstance(self.job, str):
-            if self.job == "unemployed":
-                return False
-        else:
-            return self.job is not None and self.job.job_name != "unemployed"
+        from tiny_utility_functions import job_is_employed
+        if not getattr(self, '_initialized', False):
+            return job_is_employed(self.job)
+        if self.graph_manager is None:
+            raise ValueError('Registered Character requires a GraphManager')
+        return job_is_employed(self.graph_manager.get_character_state(self)['job'])
 
     def has_investment(self):
         return len(self.investment_portfolio.get_stocks()) > 0
 
     def __hash__(self):
-        def make_hashable(obj):
-            if isinstance(obj, dict):
-                return tuple(sorted((k, make_hashable(v)) for k, v in obj.items()))
-            elif isinstance(obj, list):
-                return tuple(make_hashable(e) for e in obj)
-            elif isinstance(obj, set):
-                return frozenset(make_hashable(e) for e in obj)
-            elif isinstance(obj, tuple):
-                return tuple(make_hashable(e) for e in obj)
-            elif type(obj).__name__ == "Character":
-                Character = importlib.import_module("tiny_characters").Character
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-            elif type(obj).__name__ == "Location":
-                Location = importlib.import_module("tiny_locations").Location
-
-                return tuple(
-                    sorted((k, make_hashable(v)) for k, v in obj.to_dict().items())
-                )
-
-            return obj
-
-        return hash(
-            tuple(
-                [
-                    self.name,
-                    self.job,
-                    self.health_status,
-                    self.hunger_level,
-                    self.wealth_money,
-                    self.long_term_goal,
-                    self.recent_event,
-                    make_hashable(self.personality_traits.to_dict()),
-                    self.motives,
-                    self.inventory,
-                    self.home,
-                    self.community,
-                    self.beauty,
-                    self.control,
-                    self.success,
-                    self.hope,
-                    self.stability,
-                    self.luxury,
-                    self.romanceable,
-                    self.base_libido,
-                    self.monogamy,
-                    make_hashable(self.romantic_relationships),
-                    self.exclusive_relationship,
-                    self.skills,
-                    make_hashable(self.career_goals),
-                    make_hashable(self.short_term_goals),
-                    self.uuid,
-                    self.location,
-                    tuple(self.coordinates_location),
-                    make_hashable(self.goals),
-                    self.speed,
-                    self.energy,
-                    make_hashable(self.pronouns),
-                    self.age,
-                    self.destination,
-                    make_hashable(self.path),
-                    self.job_performance,
-                ]
-            )
-        )
+        return hash((type(self), self.uuid))
 
     def update_character(
         self,
@@ -3823,39 +3836,39 @@ class Character:
     ):
         if job:
             self.job = self.set_job(job)
-        if health_status:
+        if health_status is not None:
             self.health_status = self.set_health_status(health_status)
-        if hunger_level:
+        if hunger_level is not None:
             self.hunger_level = self.set_hunger_level(hunger_level)
-        if wealth_money:
+        if wealth_money is not None:
             self.wealth_money = self.set_wealth_money(wealth_money)
-        if mental_health:
+        if mental_health is not None:
             self.mental_health = self.set_mental_health(mental_health)
-        if social_wellbeing:
+        if social_wellbeing is not None:
             self.social_wellbeing = self.set_social_wellbeing(social_wellbeing)
 
-        if shelter:
+        if shelter is not None:
             self.shelter = self.set_shelter(shelter)
-        if stability:
+        if stability is not None:
             self.stability = self.set_stability(stability)
-        if luxury:
+        if luxury is not None:
             self.luxury = self.set_luxury(luxury)
-        if hope:
+        if hope is not None:
             self.hope = self.set_hope(hope)
-        if success:
+        if success is not None:
             self.success = self.set_success(success)
-        if control:
+        if control is not None:
             self.control = self.set_control(control)
-        if job_performance:
+        if job_performance is not None:
             self.job_performance = self.set_job_performance(job_performance)
-        if beauty:
+        if beauty is not None:
             self.beauty = self.set_beauty(beauty)
-        if community:
+        if community is not None:
             self.community = self.set_community(community)
-        if material_goods:
+        if material_goods is not None:
             self.material_goods = self.set_material_goods(material_goods)
         if friendship_grid:
-            self.friendship_grid = self.set_friendship_grid(friendship_grid)
+            self.set_friendship_grid(friendship_grid)
         if recent_event:
             self.recent_event = self.set_recent_event(recent_event)
         if long_term_goal:
@@ -3919,6 +3932,7 @@ class Character:
         return self.graph_manager.calculate_motives(self)
 
     def to_dict(self):
+        partners, exclusive = self._partner_names()
         return {
             "name": self.name,
             "age": self.age,
@@ -3949,9 +3963,11 @@ class Character:
             "motives": self.motives,
             "base_libido": self.base_libido,
             "monogamy": self.monogamy,
-            "romantic_relationships": self.romantic_relationships,
-            "exclusive_relationship": self.exclusive_relationship,
+            "romantic_relationships": partners,
+            "exclusive_relationship": exclusive,
             "skills": self.skills,
+            "education_credentials": self.education_credentials,
+            "job_experience_hours": self.job_experience_hours,
             "career_goals": self.career_goals,
             "short_term_goals": self.short_term_goals,
             "location": self.location,

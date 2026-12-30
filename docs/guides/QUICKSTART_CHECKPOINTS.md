@@ -2,6 +2,8 @@
 
 ## For Players
 
+Gameplay saves are currently partial checkpoints for the same running session. They do not restore the full village after a restart. See [snapshot scope and recovery](../testing/issue-755-snapshot-contract.md) before relying on a saved file.
+
 ### How to Use Checkpoints
 
 1. **Automatic Saving**: The game automatically creates checkpoints every 5 minutes
@@ -20,7 +22,7 @@
 
 ### When to Use What?
 
-- **Quick Save (S)**: Use before quitting the game
+- **Quick Save (S)**: Save the partial checkpoint while the session is running
 - **Checkpoint (C)**: Use before experimenting or risky decisions
 - **Auto-checkpoint**: Let it run in the background for safety
 

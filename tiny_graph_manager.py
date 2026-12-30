@@ -15,6 +15,7 @@ import math
 import operator
 import random
 import re
+import threading
 import uuid
 # Graceful fallback for networkx
 try:
@@ -91,13 +92,17 @@ except ImportError:
     np = MockNumpy()
 from tiny_time_manager import GameTimeManager as tiny_time_manager
 import importlib
-from social_model import SocialModel
+from social_model import (
+    PARTNER_EDGE_TYPE, SocialModel, relationship_strength_fraction, relationship_strength_points,
+    relationship_strength_scale,
+)
 
 # Import the new GOAP evaluator
 from goap_evaluator import GoapEvaluator, WorldState
 
 # Import the new WorldState class
-from world_state import WorldState
+from uuid import UUID
+from world_state import UnknownNodeError, WorldState
 
 # Import the new GraphAnalytics class
 from graph_analytics import GraphAnalytics
@@ -711,8 +716,66 @@ character_attributes = [
 ]
 
 
-class GraphManager:
+_graph_construction_lock = threading.Lock()
+_graph_construction_state = threading.local()
+
+
+class _GraphManagerSingleton(type):
+    """Serialize allocation and initialization, including direct constructor calls."""
+
+    def __call__(cls, *args, **kwargs):
+        if getattr(_graph_construction_state, "active", False):
+            raise RuntimeError("Recursive GraphManager initialization")
+        with _graph_construction_lock:
+            previous_instance = cls._instance
+            _graph_construction_state.active = True
+            try:
+                return super().__call__(*args, **kwargs)
+            except BaseException:
+                cls._instance = previous_instance
+                raise
+            finally:
+                _graph_construction_state.active = False
+
+
+class GraphManager(metaclass=_GraphManagerSingleton):
+    PARTNER_EDGE = PARTNER_EDGE_TYPE
     _instance = None
+
+    @classmethod
+    def create_isolated(cls):
+        """Build an explicitly supplied world without adopting or resetting the default graph."""
+        if cls._is_initializing_on_current_thread():
+            raise RuntimeError('Recursive GraphManager initialization')
+        with _graph_construction_lock:
+            _graph_construction_state.active = True
+            try:
+                instance = object.__new__(cls)
+                instance.__initialized = False
+                instance.__init__()
+                return instance
+            finally:
+                _graph_construction_state.active = False
+
+    @classmethod
+    def _is_initializing_on_current_thread(cls):
+        return getattr(_graph_construction_state, "active", False)
+
+    @classmethod
+    def _reset_singleton(cls):
+        if cls._is_initializing_on_current_thread():
+            raise RuntimeError("Recursive GraphManager initialization during reset")
+        with _graph_construction_lock:
+            cls._instance = None
+
+    @classmethod
+    def _adopt_singleton(cls, instance):
+        if cls._is_initializing_on_current_thread():
+            raise RuntimeError("Recursive GraphManager initialization during replacement")
+        with _graph_construction_lock:
+            if not getattr(instance, "_GraphManager__initialized", False):
+                raise ValueError("Cannot adopt an uninitialized GraphManager")
+            cls._instance = instance
 
     def __new__(cls, *args, **kwargs):
         if cls._instance is None:
@@ -795,7 +858,29 @@ class GraphManager:
         return self.locations.get(name, (0, 0))
 
     def update_location(self, name, location):
-        self.characters[name]["coordinates_location"] = location
+        actor = self.resolve_node(name, "character")
+        point = tuple(location)
+        if len(point) != 2 or any(type(axis) not in (int, float) or not math.isfinite(axis) for axis in point):
+            raise ValueError("Actor coordinates must be a finite point")
+        previous_point = self.G.nodes[actor].get("coordinates_location")
+        self.update_node_attribute(actor, "coordinates_location", point)
+        actor.coordinates_location = point
+        anchor = getattr(actor, '_movement_anchor', None)
+        if anchor is None or anchor is not actor.location:
+            return
+        anchor.set_coordinates(*point)
+        if point == previous_point:
+            return
+        containing = (location for location in self.locations.values() if location.contains_point(*point))
+        # Prefer the specific site inside a larger region. Keep the current site on equal area.
+        site = min(containing,
+                   key=lambda location: (location.get_area(), location is not actor.site, str(location.uuid)),
+                   default=None)
+        if site is not actor.site:
+            self.update_node_attribute(actor, "site", site)
+            actor.site = site
+            if site is None:
+                anchor.name = "Outdoors"
 
     def add_obstacle(self, obstacle_location):
         self.obstacles.append(obstacle_location)
@@ -836,7 +921,7 @@ class GraphManager:
             elif node["type"] == "event":
                 return self.events[node["name"]]
             elif node["type"] == "item" or node["type"] == "object":
-                return self.objects[node["name"]]
+                return self.objects[node.get("_registry_key", node["name"])]
             elif node["type"] == "activity":
                 return self.activities[node["name"]]
             elif node["type"] == "job":
@@ -885,7 +970,7 @@ class GraphManager:
         # Delegate to WorldState
         self.world_state.add_event_node(event)
 
-    def add_object_node(self, obj):
+    def add_object_node(self, obj, *, registry_key=None):
         try:
             if len(self.objects) == 0:
                 self.object_attributes = obj.to_dict().keys()
@@ -894,7 +979,14 @@ class GraphManager:
             pass
         
         # Delegate to WorldState
-        self.world_state.add_object_node(obj)
+        if registry_key is None:
+            self.world_state.add_object_node(obj)
+        else:
+            self.world_state.add_object_node(obj, registry_key=registry_key)
+
+    def remove_object_node(self, obj):
+        node = self.resolve_node(obj, 'object')
+        self.world_state.remove_node(node)
 
     def add_stock_node(self, stock):
         try:
@@ -941,13 +1033,13 @@ class GraphManager:
         char1,
         char2,
         relationship_type=0,
-        strength=0,
-        emotional_impact=0,
-        trust=0,
+        strength=None,
+        emotional_impact=None,
+        trust=None,
         impact_factor=1,
         impact_value=0.01,
         edge_type="character_character",
-        interaction_log={},
+        interaction_log=None,
         romance_compatibility=0,
         romanceable=True,
         romance_interest=False,
@@ -956,18 +1048,29 @@ class GraphManager:
         # Interaction log format: {timestamp: (interaction_weight, emotional_impact_before, emotional_impact_after, timestamp_end)}
         # Example: {1627680000: (3.1, 0.5215, 0.5915), 1627681000: (0.6, -0.2, -0.15)}
 
-        trust = update_trust()
+        if self._relationship_key(char1, char2, edge_type) is not None:
+            return self.update_character_character_edge(
+                char1, char2, impact_factor, impact_value,
+                relationship_type=relationship_type or None, strength=strength,
+                emotional_impact=emotional_impact, trust=trust, edge_type=edge_type,
+                interaction_log=interaction_log,
+            )
+        strength = 0 if strength is None else strength
+        scale = relationship_strength_scale({"strength": strength})
+        strength_fraction = relationship_strength_fraction({"strength": strength, "strength_scale": scale})
+        emotional_impact = 0 if emotional_impact is None else emotional_impact
+        trust = update_trust() if trust is None else trust
         emotional_impact_before = emotional_impact
         emotional_impact_after = update_emotional_impact(
-            impact_value,
-            "positive" if (impact_value > 0) else "negative",
+            abs(impact_value),
+            "positive" if impact_value > 0 else "negative",
             0,
             emotional_impact_before,
             trust,
             impact_factor,
         )
         historical = 0
-        if interaction_log == {}:
+        if not interaction_log:
             interaction_frequency = 0
             interaction_log = {
                 datetime.now().timestamp(): (
@@ -982,7 +1085,7 @@ class GraphManager:
                 char2,
                 emotional_impact_after,
                 interaction_frequency,
-                strength,
+                strength_fraction,
                 trust,
                 historical,
             )
@@ -996,23 +1099,6 @@ class GraphManager:
             days_known = (time.time() - earliest_timestamp) / (24 * 3600)
             historical = cached_sigmoid_relationship_scale_approx_optimized(days_known)
 
-        if self.G.has_edge(char1, char2):
-
-            self.update_character_character_edge(
-                char1,
-                char2,
-                impact_factor,
-                impact_value,
-                relationship_type,
-                strength,
-                historical,
-                emotional_impact_after,
-                interaction_frequency,
-                trust,
-                edge_type,
-                interaction_log,
-            )
-            return
         romance_compatibility = self.calculate_romance_compatibility(
             char1, char2, historical
         )
@@ -1022,7 +1108,7 @@ class GraphManager:
             romance_compatibility,
             romance_value,
             relationship_type,
-            strength,
+            strength_fraction,
             historical,
             trust,
             interaction_frequency,
@@ -1033,7 +1119,8 @@ class GraphManager:
             char2,
             type=edge_type,
             relationship_type=relationship_type,  # This is a string representing the type of relationship (e.g., friend, family, colleague, antagonist, rival, enemy).
-            strength=strength,  # This is a float between 0 and 1 representing the strength of the relationship. 0 is weak, 1 is strong.
+            strength=strength,
+            strength_scale=scale,
             historical=historical,  # This is a value representing the length of the relationship in time. It
             emotional=emotional_impact_after,  # This is a float between -1 and 1 representing the emotional impact of the relationship over time. -1 is negative, 0 is neutral, 1 is positive.
             interaction_frequency=interaction_frequency,  # This is a float representing how often the characters interact with each other.
@@ -1045,7 +1132,7 @@ class GraphManager:
                 char1,
                 char2,
                 relationship_type,
-                strength,
+                strength_fraction,
                 historical,
                 trust,
                 emotional_impact,
@@ -1059,66 +1146,75 @@ class GraphManager:
             interaction_log=interaction_log,
         )
 
+    def _relationship_key(self, source, target, edge_type="character_character"):
+        edges = self.G.get_edge_data(source, target, default={})
+        if edge_type in edges:
+            return edge_type
+        typed = next((key for key, values in edges.items() if values.get("type") == edge_type), None)
+        if typed is not None or edge_type != "character_character":
+            return typed
+        legacy = {key: values for key, values in edges.items()
+                  if key != self.PARTNER_EDGE and values.get("type") != self.PARTNER_EDGE
+                  and (key in ("friend", "friendship") or values.get("type") in ("friend", "friendship")
+                       or "relationship_type" in values
+                       or (values.get("type") is None and ({"trust", "emotional"} & values.keys())))}
+        key, _ = self.social_model._select_relationship_edge(legacy)
+        return key
+
     def update_character_character_edge(
-        self,
-        char1,
-        char2,
-        impact_factor,
-        impact_value,
-        relationship_type=None,
-        strength=None,
-        historical=None,
-        emotional_impact=None,
-        trust=None,
-        edge_type="character_character",
-        interaction_log=None,  # dict of interactions like: {day: (interaction_weight, emotional_impact)}
+        self, char1, char2, impact_factor, impact_value, relationship_type=None,
+        strength=None, historical=None, emotional_impact=None, trust=None,
+        edge_type="character_character", interaction_log=None, trust_delta=0,
     ):
-
-        interaction_frequency = calculate_interaction_frequency_combined(
-            interaction_log, time.time()
-        )  # find earliest timestamp in interaction_log
-        earliest_timestamp = min(interaction_log.keys())
-        # calculate how many days have passed since the earliest interaction
-        days_known = (time.time() - earliest_timestamp) / (24 * 3600)
-        historical = cached_sigmoid_relationship_scale_approx_optimized(days_known)
-        if not self.G.has_edge(char1, char2):
-
-            self.add_character_character_edge(
-                char1,
-                char2,
-                relationship_type,
-                strength,
-                historical,
-                emotional_impact,
-                trust,
-                impact_factor=impact_factor,
-                impact_value=impact_value,
+        key = self._relationship_key(char1, char2, edge_type)
+        if key is None:
+            return self.add_character_character_edge(
+                char1, char2, relationship_type=relationship_type or 0,
+                strength=strength, emotional_impact=emotional_impact, trust=trust,
+                impact_factor=impact_factor, impact_value=impact_value, edge_type=edge_type,
                 interaction_log=interaction_log,
             )
-            return
-        emotional_impact_before = emotional_impact
-        emotional_impact_after = update_emotional_impact(
-            impact_value,
-            "positive" if (impact_value > 0) else "negative",
-            emotional_impact,
-            trust,
-            impact_factor,
-        )
 
-        if relationship_type:
-            self.G[char1][char2]["relationship_type"] = relationship_type
-        if strength:
-            self.G[char1][char2]["strength"] = strength
-        if historical:
-            self.G[char1][char2]["historical"] = historical
-        if emotional_impact_after:
-            self.G[char1][char2]["emotional_impact"] = emotional_impact
-        if interaction_frequency:
-            self.G[char1][char2]["interaction_frequency"] = interaction_frequency
-        if trust:
-            self.G[char1][char2]["trust"] = trust
-        if interaction_log:
-            self.G[char1][char2]["interaction_log"] = interaction_log
+        edge = self.G[char1][char2][key]
+        now = datetime.now().timestamp()
+        history = dict(edge.get("interaction_log", {}) if interaction_log is None else interaction_log)
+        if historical is None:
+            days_known = max(0, now - min(history, default=now)) / 86400
+            historical = max(edge.get("historical", 0),
+                             cached_sigmoid_relationship_scale_approx_optimized(days_known))
+        interaction_count = max(edge.get("interaction_count", 0), len(history))
+        before = edge.get("emotional", 0) if emotional_impact is None else emotional_impact
+        if trust is None:
+            trust = edge.get("trust", .5)
+            if trust_delta:
+                trust = max(0, min(1, trust + trust_delta))
+            elif impact_value:
+                trust = update_trust(historical=historical, trust=trust, betrayal=impact_value < 0)
+        after = update_emotional_impact(
+            abs(impact_value), "positive" if impact_value > 0 else "negative",
+            historical, before, trust, impact_factor,
+        ) if impact_value else before
+        scale = relationship_strength_scale(edge)
+        if "strength" not in edge and "strength_scale" not in edge:
+            scale = 100
+        if strength is None:
+            standing = edge.get("strength", .5 * scale)
+            strength = max(0, min(scale, standing + scale * impact_value / 10))
+        else:
+            strength = max(0, min(scale, strength))
+        if interaction_log is None:
+            while now in history:
+                now = math.nextafter(now, math.inf)
+            history[now] = (impact_factor, before, after, now)
+            interaction_count += 1
+        frequency = calculate_interaction_frequency_combined(history, now)
+        edge.update(
+            relationship_type=edge.get("relationship_type", "acquaintance")
+            if relationship_type is None else relationship_type,
+            strength=strength, strength_scale=scale, historical=historical, emotional=after, trust=trust,
+            interaction_log=history, interaction_count=interaction_count, interaction_frequency=frequency,
+        )
+        return True
 
     def calculate_dynamic_weights(self, historical):
         """
@@ -1157,61 +1253,16 @@ class GraphManager:
         )
 
     def calc_distance_cost(self, distance, char1, char2):
-        # Distance cost calculation
-        # Distance cost is calculated as a function of the distance between two characters.
-        # The cost is higher for characters that are further apart.
-        # The cost is lower for characters that are closer together.
-        # The cost is also influenced by the characters' energy levels, with higher energy levels resulting in lower costs.
-        # The cost is also influenced by the characters' relationship strength, with stronger relationships resulting in lower costs.
-        # The cost is also influenced by the characters' trust levels, with higher trust levels resulting in lower costs.
-        # The cost is also influenced by the characters' emotional states, with more positive emotional states resulting in lower costs.
-        # The cost is also influenced by the characters' interaction frequencies, with higher interaction frequencies resulting in lower costs.
-        # The cost is also influenced by the characters' historical relationship lengths, with longer relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship types, with more positive relationship types resulting in lower costs.
-        # The cost is also influenced by the characters' relationship impact factors, with higher impact factors resulting in lower costs.
-        # The cost is also influenced by the characters' relationship emotional impacts, with more positive emotional impacts resulting in lower costs.
-        # The cost is also influenced by the characters' relationship trust levels, with higher trust levels resulting in lower costs.
-        # The cost is also influenced by the characters' relationship strengths, with stronger relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship historical lengths, with longer relationships resulting in lower costs.
-        # The cost is also influenced by the characters' relationship interaction frequencies, with higher interaction frequencies resulting in lower costs.
-        # The cost is also influenced by the characters' relationship interaction logs, with more positive interactions resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance interests, with more positive interests resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance values, with higher values resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance interests, with more positive interests resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance values, with higher values resulting in lower costs.
-        # The cost is also influenced by the characters' relationship romance compatibilities, with higher compatibilities resulting in lower costs.
-        assert self.G.has_node(char1) and self.G.has_node(char2)
-        if not self.G.has_edge(char1, char2):
-            return distance * 1.0
-        return (
-            distance
-            * (1 - char1.energy)
-            * (1 - char2.energy)
-            * (1 - self.G[char1][char2]["strength"])
-            * (1 - self.G[char1][char2]["trust"])
-            * (1 - self.G[char1][char2]["emotional"])
-            * (1 - self.G[char1][char2]["interaction_frequency"])
-            * (1 - self.G[char1][char2]["historical"])
-            * (1 - self.G[char1][char2]["relationship_type"])
-            * (1 - self.G[char1][char2]["impact_factor"])
-            * (1 - self.G[char1][char2]["emotional_impact"])
-            * (1 - self.G[char1][char2]["trust"])
-            * (1 - self.G[char1][char2]["strength"])
-            * (1 - self.G[char1][char2]["historical"])
-            * (1 - self.G[char1][char2]["interaction_frequency"])
-            * (1 - self.G[char1][char2]["interaction_log"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-            * (1 - self.G[char1][char2]["romance_compatibility"])
-            * (1 - self.G[char1][char2]["romance_interest"])
-            * (1 - self.G[char1][char2]["romance_value"])
-        )
+        """Adjust travel cost using the directed relationship, when it exists."""
+        key = self._relationship_key(char1, char2)
+        if key is None:
+            return distance
+        edge = self.G[char1][char2][key]
+        energy1 = self.G.nodes[char1].get("energy", char1.energy) / 100
+        energy2 = self.G.nodes[char2].get("energy", char2.energy) / 100
+        return (distance * (1 - energy1) * (1 - energy2)
+                * (1 - relationship_strength_fraction(edge)) * (1 - edge.get("trust", 0))
+                * (1 - edge.get("emotional", 0)))
 
     def calculate_locations_between_nodes(self, node1, node2):
         locs = [n for n in self.G.nodes if self.G.nodes[n]["type"] == "location"]
@@ -1758,11 +1809,9 @@ class GraphManager:
         edge_type="character_object",
     ):
         if ownership_status == True:
-            if (
-                len(self.get_item(obj.name).ownership_history) == 0
-                or self.get_item(obj.name).ownership_history[-1] != char.name
-            ):
-                self.get_item(obj.name).ownership_history.append(char.name)
+            item = self.get_item(obj)
+            if item is not None and (not item.ownership_history or item.ownership_history[-1] != char.name):
+                item.ownership_history.append(char.name)
         self.G.add_edge(
             char,
             obj,
@@ -1785,7 +1834,10 @@ class GraphManager:
         impact_on_character=0,
         emotional_outcome=0,
         edge_type="character_event",
+        *,
+        venue=None,
     ):
+        venue = event.location if venue is None else venue
         self.G.add_edge(
             char,
             event,
@@ -1795,8 +1847,9 @@ class GraphManager:
             impact_on_character=impact_on_character,
             emotional_outcome=emotional_outcome,
             key=edge_type,
-            distance=event.location.distance_to_point_from_center(
-                *event.coordinates_location
+            distance=(
+                venue.distance_to_point_from_center(*event.coordinates_location)
+                if venue is not None else None
             ),
         )
 
@@ -2696,17 +2749,18 @@ class GraphManager:
             status = graph_manager.check_friendship_status('char1', 'char2')
             print("Friendship status:", status)
         """
-        if self.G.has_edge(char1, char2):
-            emotional = self.G[char1][char2].get("emotional_impact", 0)
-            historical = self.G[char1][char2].get("historical", 0)
-            trust = self.G[char1][char2].get("trust", 0)
-            strength = self.G[char1][char2].get("strength", 0)
-            # Example logic to determine friendship status
+        key = self._relationship_key(char1, char2)
+        if key is not None:
+            edge = self.G[char1][char2][key]
+            emotional = 100 * edge.get("emotional", 0)
+            historical = edge.get("historical", 0)
+            trust = 100 * edge.get("trust", 0)
+            strength = relationship_strength_points(edge)
             if emotional > 50 and historical > 50 and trust > 50 and strength > 50:
                 return "friends"
-            elif emotional < 25 and historical < 25 and trust < 25 and strength < 25:
+            if emotional < 25 and historical < 25 and trust < 25 and strength < 25:
                 return "adversaries"
-            elif emotional > 35 or historical > 35 or trust > 35 or strength > 35:
+            if emotional > 35 or historical > 35 or trust > 35 or strength > 35:
                 return "acquaintances"
         return "neutral"
 
@@ -3183,123 +3237,80 @@ class GraphManager:
         )
 
     # Social Network Management Methods (Single Source of Truth)
+    def _outgoing_relationships(self, character):
+        for neighbor in self.G.successors(character):
+            key = self._relationship_key(character, neighbor)
+            if key is not None and self.G.nodes[neighbor].get("type") == "character":
+                yield neighbor, self.G[character][neighbor][key]
+
+    def _outgoing_partner_edges(self, character):
+        for other, edges in self.G[character].items():
+            if self.PARTNER_EDGE in edges:
+                yield other, edges[self.PARTNER_EDGE]
+
+    def get_character_partners(self, character):
+        """Return canonical outgoing partners with detached metadata."""
+        actor = self.resolve_node(character, "character")
+        return {other: copy.deepcopy(edge["state"])
+                for other, edge in self._outgoing_partner_edges(actor)}
+
+    def set_character_partner(self, source, target, *, state=None):
+        """Set a directed partnership without changing the pair's social standing."""
+        actor = self.resolve_node(source, "character")
+        other = self.resolve_node(target, "character")
+        if actor is other:
+            raise ValueError("A partner must be a distinct actor")
+        state = {} if state is None else state
+        if type(state) is not dict or type(state.get("exclusive", False)) is not bool:
+            raise ValueError("Partner state requires a boolean exclusive flag when supplied")
+        if state.get("exclusive") and any(
+            partner is not other and edge["state"].get("exclusive")
+            for partner, edge in self._outgoing_partner_edges(actor)
+        ):
+            raise ValueError("An actor can have only one outgoing exclusive partner")
+        self.G.add_edge(actor, other, key=self.PARTNER_EDGE, type=self.PARTNER_EDGE,
+                        state=copy.deepcopy(state))
+
+    def remove_character_partner(self, source, target):
+        actor = self.resolve_node(source, "character")
+        other = self.resolve_node(target, "character")
+        if self.G.has_edge(actor, other, key=self.PARTNER_EDGE):
+            self.G.remove_edge(actor, other, key=self.PARTNER_EDGE)
+
     def get_social_networks(self):
-        """
-        Get social network data in the format expected by GameplayController.
-        This ensures GraphManager is the single source of truth for social data.
-        
-        Returns:
-            dict: Social network data with relationships and metadata
-        """
-        try:
-            relationships = {}
-            
-            # Get all character nodes and their relationships
-            for char_node in self.characters.values():
-                char_id = getattr(char_node, 'uuid', getattr(char_node, 'name', str(char_node)))
-                relationships[char_id] = {}
-                
-                # Get relationships from graph edges
-                if char_node in self.G.nodes:
-                    for neighbor in self.G.neighbors(char_node):
-                        if self.G.nodes[neighbor].get('type') == 'character':
-                            neighbor_id = getattr(neighbor, 'uuid', getattr(neighbor, 'name', str(neighbor)))
-                            
-                            # Get relationship strength from edge attributes
-                            edge_data = self.G.get_edge_data(char_node, neighbor, {})
-                            strength = edge_data.get('strength', 50)  # Default to neutral
-                            emotional = edge_data.get('emotional', 0)
-                            trust = edge_data.get('trust', 0.5)
-                            
-                            # Convert to 0-100 scale expected by GameplayController
-                            # Scale factor: normalizes combined relationship metrics (strength + emotional + trust)
-                            # from their typical 0-3 combined range to a 0-100 score (100/3 ≈ 33.33)
-                            RELATIONSHIP_SCALE_FACTOR = 33.33
-                            relationship_score = int((strength + abs(emotional) + trust) * RELATIONSHIP_SCALE_FACTOR)
-                            relationship_score = max(0, min(100, relationship_score))
-                            
-                            relationships[char_id][neighbor_id] = relationship_score
-            
-            return {
-                "relationships": relationships,
-                "last_update": self._get_current_time()
-            }
-            
-        except Exception as e:
-            logging.error(f"Error getting social networks from GraphManager: {e}")
-            return {"relationships": {}, "last_update": self._get_current_time()}
+        """Project each registered villager's directed relationships."""
+        return {
+            "relationships": {
+                actor.uuid: {other.uuid: relationship_strength_points(edge)
+                             for other, edge in self._outgoing_relationships(actor)}
+                for actor in self.characters.values()
+            },
+            "last_update": self._get_current_time(),
+        }
 
     def update_social_relationships(self, dt):
-        """
-        Update social relationships over time using GraphManager's centralized state.
-        This replaces the separate social network updates in GameplayController.
-        
-        Args:
-            dt: Delta time for relationship decay calculations
-        """
-        try:
-            # Get all character-character edges and apply time-based decay
-            for char1 in self.characters.values():
-                if char1 not in self.G.nodes:
-                    continue
-                    
-                for char2 in self.G.neighbors(char1):
-                    if (char2 in self.characters.values() and 
-                        self.G.nodes[char2].get('type') == 'character' and
-                        self.G.has_edge(char1, char2)):
-                        
-                        edge_data = self.G[char1][char2]
-                        
-                        # Apply slow decay towards neutral values
-                        if 'emotional' in edge_data:
-                            current_emotional = edge_data['emotional']
-                            if current_emotional > 0:
-                                edge_data['emotional'] = max(0, current_emotional - 0.1 * dt)
-                            elif current_emotional < 0:
-                                edge_data['emotional'] = min(0, current_emotional + 0.1 * dt)
-                        
-                        # Update interaction frequency decay
-                        if 'interaction_frequency' in edge_data:
-                            current_freq = edge_data['interaction_frequency']
-                            edge_data['interaction_frequency'] = max(0, current_freq - 0.05 * dt)
-                            
-        except Exception as e:
-            logging.error(f"Error updating social relationships in GraphManager: {e}")
+        """Move standing toward neutral and fade recent recorded effects."""
+        for actor in self.characters.values():
+            for _, edge in self._outgoing_relationships(actor):
+                if "strength" in edge:
+                    scale = relationship_strength_scale(edge)
+                    edge["strength_scale"] = scale
+                    strength = edge["strength"]
+                    neutral, step = .5 * scale, .001 * dt * scale
+                    edge["strength"] = max(neutral, strength - step) if strength > neutral else min(neutral, strength + step)
+                if "emotional" in edge:
+                    emotional = edge["emotional"]
+                    edge["emotional"] = min(0, emotional + .1 * dt) if emotional < 0 else max(0, emotional - .1 * dt)
+                if "interaction_frequency" in edge:
+                    edge["interaction_frequency"] = max(0, edge["interaction_frequency"] - .05 * dt)
 
     def get_character_relationships(self, character):
-        """
-        Get all relationships for a specific character from GraphManager.
-        
-        Args:
-            character: Character object or identifier
-            
-        Returns:
-            dict: Dictionary of relationships with other characters
-        """
-        try:
-            char_id = getattr(character, 'uuid', getattr(character, 'name', str(character)))
-            relationships = {}
-            
-            if character in self.G.nodes:
-                for neighbor in self.G.neighbors(character):
-                    if self.G.nodes[neighbor].get('type') == 'character':
-                        neighbor_id = getattr(neighbor, 'uuid', getattr(neighbor, 'name', str(neighbor)))
-                        
-                        # Get relationship data from edge
-                        edge_data = self.G.get_edge_data(character, neighbor, {})
-                        relationships[neighbor_id] = {
-                            'strength': edge_data.get('strength', 50),
-                            'emotional': edge_data.get('emotional', 0),
-                            'trust': edge_data.get('trust', 0.5),
-                            'relationship_type': edge_data.get('relationship_type', 'acquaintance'),
-                            'interaction_frequency': edge_data.get('interaction_frequency', 0)
-                        }
-            
-            return relationships
-            
-        except Exception as e:
-            logging.error(f"Error getting character relationships from GraphManager: {e}")
-            return {}
+        actor = self.resolve_node(character, "character")
+        defaults = {"emotional": 0, "trust": 0, "relationship_type": "unknown",
+                    "interaction_frequency": 0}
+        return {other.uuid: {"strength": relationship_strength_points(values),
+                             **{name: values.get(name, default) for name, default in defaults.items()}}
+                for other, values in self._outgoing_relationships(actor)}
 
     def initialize_character_relationships(self, characters):
         """
@@ -3320,7 +3331,7 @@ class GraphManager:
                 for char2 in character_list[i+1:]:
                     if char1 != char2 and char1 in self.G.nodes and char2 in self.G.nodes:
                         # Only create edge if it doesn't exist
-                        if not self.G.has_edge(char1, char2):
+                        if self._relationship_key(char1, char2) is None:
                             # Create initial relationship with random values
                             import random
                             initial_strength = random.randint(30, 70)
@@ -3343,13 +3354,9 @@ class GraphManager:
             logging.error(traceback.format_exc())
 
     def _get_current_time(self):
-        """Helper method to get current time for social network metadata."""
-        try:
-            import pygame
-            return pygame.time.get_ticks()
-        except (ImportError, AttributeError):
-            import time
-            return int(time.time() * 1000)
+        """Renderer-independent monotonic time for runtime social metadata."""
+        import time
+        return int(time.monotonic() * 1000)
 
     # Including the provided decay functions here for completeness
     def time_based_decay(self, time_since):
@@ -3516,19 +3523,9 @@ class GraphManager:
                 graph.edges[character, target]["strength"] += 0.1
 
     def get_character_state(self, character_name):
-        """
-        Fetches the current state of the character from the graph.
-
-        Args:
-            character_name (str): The name of the character.
-
-        Returns:
-            dict: The state of the character.
-        """
-        if character_name in self.G.nodes:
-            return self.characters[self.G.nodes[character_name].get("name")].to_dict()
-        else:
-            raise ValueError(f"No character named {character_name} in the graph.")
+        """Return a shallow snapshot of the authoritative character node."""
+        node = self.resolve_node(character_name, 'character')
+        return dict(self.G.nodes[node])
 
     def calculate_utility(self, action, character_state):
         """
@@ -3552,110 +3549,36 @@ class GraphManager:
         return utility
 
     def get_possible_actions(self, character_name):
-        """
-        Analyzes the graph to determine possible actions for the character.
+        """Return executable interactions offered by adjacent entities."""
+        from actions import TalkAction
 
-        Args:
-            character_name (str): The name of the character.
-
-        Returns:
-            list: A list of possible actions and their utilities.
-        """
-        if character_name not in self.G.nodes:
-            raise ValueError(f"No character named {character_name} in the graph.")
-
+        character = self.resolve_node(character_name, 'character')
         possible_actions = []
-        character_state = self.get_character_state(character_name)
-
-        for neighbor in self.G.neighbors(character_name):
-            neighbor_data = self.G.nodes[neighbor]
-            neighbor_type = neighbor_data.get("type")
-
-            if neighbor_type == "Character":
-                character_actions = [
-                    action
-                    for action in self.characters[
-                        neighbor.get("name")
-                    ].get_possible_interactions()
-                ]
-                for action in character_actions:
-                    # does the approaching character meet the preconditions for the action
-                    if all(
-                        precondition(character_state)
-                        for precondition in action.preconditions
-                    ):
-                        possible_actions.append(
-                            {
-                                "name": action.name,
-                                "utility": self.calculate_utility(
-                                    action, character_state
-                                ),
-                            }
-                        )
-
-            elif neighbor_type == "Location":
-                location_actions = [
-                    action
-                    for action in self.locations[
-                        neighbor.get("name")
-                    ].get_possible_interactions()
-                ]
-                for action in location_actions:
-                    if all(
-                        precondition(character_state)
-                        for precondition in action.preconditions
-                    ):
-                        possible_actions.append(
-                            {
-                                "name": action.name,
-                                "utility": self.calculate_utility(
-                                    action, character_state
-                                ),
-                            }
-                        )
-
-            elif neighbor_type == "Item":
-                item_actions = [
-                    action
-                    for action in self.items[
-                        neighbor.get("name")
-                    ].get_possible_interactions()
-                ]
-                for action in item_actions:
-                    if all(
-                        precondition(character_state)
-                        for precondition in action.preconditions
-                    ):
-                        possible_actions.append(
-                            {
-                                "name": action.name,
-                                "utility": self.calculate_utility(
-                                    action, character_state
-                                ),
-                            }
-                        )
-
-            elif neighbor_type == "Event":
-                event_actions = [
-                    action
-                    for action in self.events[
-                        neighbor.get("name")
-                    ].get_possible_interactions()
-                ]
-                for action in event_actions:
-                    if all(
-                        precondition(character_state)
-                        for precondition in action.preconditions
-                    ):
-                        possible_actions.append(
-                            {
-                                "name": action.name,
-                                "utility": self.calculate_utility(
-                                    action, character_state
-                                ),
-                            }
-                        )
-
+        outgoing = {neighbor: None for neighbor, edges in self.G[character].items()
+                    if any(key != self.PARTNER_EDGE for key in edges)}
+        incoming_social = (actor for actor in self.G.predecessors(character)
+                           if actor not in outgoing and self.G.nodes[actor].get("type") == "character"
+                           and self._relationship_key(actor, character) is not None)
+        for neighbor in (*outgoing, *incoming_social):
+            node_type = self.G.nodes[neighbor].get("type")
+            if node_type not in {"character", "location", "object", "item", "event"}:
+                continue
+            interactions = getattr(neighbor, "get_possible_interactions", None)
+            if interactions is None:
+                continue
+            actions = interactions(character) if node_type == "location" else interactions()
+            for action in actions:
+                if neighbor not in outgoing and action.name != "Talk":
+                    continue  # An incoming relationship offers conversation in either direction.
+                if node_type == "character" and neighbor is not character and action.name == "Talk":
+                    effects = [dict(effect) for effect in action.effects if "attribute" in effect]
+                    action = TalkAction(character, neighbor, preconditions=action.preconditions,
+                                        effects=effects, cost=action.cost, graph_manager=self)
+                possible_actions.append({
+                    "action": action, "name": action.name, "cost": action.cost,
+                    "effects": action.effects, "preconditions": action.preconditions,
+                    "utility": getattr(action, "utility", 0.0),
+                })
         return possible_actions
 
     def get_strongest_relationships(graph, character):
@@ -3756,31 +3679,22 @@ class GraphManager:
         return career_benefit, past_experience_benefit
 
     def get_character(self, character_str):
-        """
-        Retrieve a character object from the graph based on the character's name.
+        return self._get_registered_entity(character_str, 'character')
 
-        Parameters:
-            character_str (str): The name of the character to retrieve.
-
-        Returns:
-            Character: The character object if found, or None if the character does not exist.
-        """
+    def _get_registered_entity(self, identifier, node_type):
         try:
-            for node, data in self.G.nodes(data="name"):
-                if node == character_str:
-                    logging.info(
-                        f"Exact character object found: '{character_str}' with data: {data}"
-                    )
-                    return node
-                elif data == character_str:
-                    logging.info(
-                        f"Character found with name '{character_str}' with data: {data}"
-                    )
-                    return self.characters[character_str]
-        except Exception as e:
-            logging.error(f"Error retrieving character {character_str}: {e}")
-        logging.warning(f"No character found with name '{character_str}'.")
-        return None
+            node = self.resolve_node(identifier, node_type)
+        except UnknownNodeError:
+            return None
+        return self.get_node_entity(node)
+
+    def get_node_entity(self, node):
+        """Read the domain object associated with a resolved graph key."""
+        if not isinstance(node, (str, UUID)):
+            return node
+        data = self.G.nodes[node]
+        registry = self.world_state.type_to_dict_map.get(data.get("type"), {})
+        return registry.get(node, registry.get(str(node), registry.get(data.get("name"), node)))
 
     def get_average_attribute_value(self, attribute):
         """
@@ -3832,28 +3746,21 @@ class GraphManager:
         Returns:
             Item: The item object if found, or None if the item does not exist.
         """
+        exact, named = [], []
         for node, data in self.G.nodes(data=True):
-            if (data.get("type") == "object" or data.get("type") == "item") and (
-                data.get("name") == item_str
-            ):
-                return self.objects[item_str]
-
-        return None
+            if data.get("type") not in {"object", "item"}:
+                continue
+            item = self.get_node_entity(node)
+            item_id = getattr(item, 'uuid', None)
+            if item is item_str or item_id is not None and str(item_id) == str(item_str):
+                exact.append(item)
+            elif data.get("name") == item_str:
+                named.append(item)
+        matches = exact or named
+        return matches[0] if len(matches) == 1 else None
 
     def get_location(self, location_str):
-        """
-        Retrieve a location object from the graph based on the location's name.
-
-        Parameters:
-            location_str (str): The name of the location to retrieve.
-
-        Returns:
-            Location: The location object if found, or None if the location does not exist.
-        """
-        for node, data in self.G.nodes(data=True):
-            if node == location_str or data.get("name") == location_str:
-                return self.locations[location_str]
-        return None
+        return self._get_registered_entity(location_str, 'location')
 
     def get_event(self, event_str):
         """
@@ -3900,25 +3807,15 @@ class GraphManager:
                 return self.jobs[job_str]
         return None
 
+    def resolve_node(self, identifier, node_type=None):
+        return self.world_state.resolve_node(identifier, node_type)
+
     def get_node(self, node_id):
-        """
-        Retrieve a node from the graph based on node_id, which can be a string, a character object, an item object, etc. If node_id is a dict with a string key, it will be treated as a node data dictionary.
-
-        Parameters:
-            node_id: The identifier of the node to retrieve. This can be a string, a character object, an item object, or a dictionary.
-
-        Returns:
-            dict: The node data if found, or an empty dictionary if the node does not exist.
-        """
-        if isinstance(node_id, str):
-            for node, data in self.G.nodes(data=True):
-                if node.name == node_id or data.get("name") == node_id:
-                    return data
-        elif isinstance(node_id, dict):
-            for node, data in self.G.nodes(data=True):
-                if data == node_id or data.get("name") == node_id.get("name"):
-                    return data
-        return {}
+        if isinstance(node_id, dict):
+            node_id = node_id.get("name")
+            if node_id is None:
+                return {}
+        return self.world_state.get_node_attributes(node_id)
 
     def get_filtered_nodes(self, **kwargs):
         """
@@ -4209,54 +4106,15 @@ class GraphManager:
         return self.goap_evaluator.evaluate_action_plan(plan, character, goal, world_state)
 
     def is_goal_achieved(self, character, goal: Goal):
-        """
-        Check if a goal is achieved by evaluating its completion conditions.
-
-        Args:
-            character: The character for whom to check goal achievement
-            goal (Goal): The goal to check for completion
-
-        Returns:
-            bool: True if goal is achieved, False otherwise
-        """
-        try:
-            Character = importlib.import_module("tiny_characters").Character
-            Goal = importlib.import_module("tiny_characters").Goal
-            State = importlib.import_module("actions").State
-
-            # Get character's current state
-            character_state = State(character)
-
-            # Check if all completion conditions are met
-            if hasattr(goal, "completion_conditions") and goal.completion_conditions:
-                for condition in goal.completion_conditions:
-                    if not condition.check_condition(character_state):
-                        return False
-                return True
-
-            # Fallback: check based on goal priority and description
-            if hasattr(goal, "priority") and goal.priority >= 10:
-                # High priority goals might be considered "achieved" if certain thresholds are met
-                if "wealth" in goal.description.lower():
-                    return character.wealth_money >= 500
-                elif "social" in goal.description.lower():
-                    return character.social_wellbeing >= 80
-                elif "health" in goal.description.lower():
-                    return character.health_status >= 90
-                elif "food" in goal.description.lower():
-                    return character.hunger_level <= 20
-                elif (
-                    "job" in goal.description.lower()
-                    or "career" in goal.description.lower()
-                ):
-                    return character.job_performance >= 80
-
-            # Default: goal not achieved
-            return False
-
-        except Exception as e:
-            logging.error(f"Error checking goal achievement for {character.name}: {e}")
-            return False
+        """Check explicit requirements against the registered actor's state."""
+        from actions import State, _resolve_action_entity
+        from tiny_utility_functions import native_character_state, is_goal_achieved
+        actor, _ = _resolve_action_entity(self, character, 'character')
+        if callable(getattr(goal, 'iter_completion_conditions', None)):
+            owner, _ = _resolve_action_entity(self, goal.character, 'character')
+            if owner is not actor:
+                raise ValueError(f"Goal {goal.name!r}, actor differs from achievement actor")
+        return is_goal_achieved(goal, State(native_character_state(actor, self)))
 
     def calculate_preconditions_difficulty(self, preconditions, initiator: Character):
         """

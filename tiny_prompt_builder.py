@@ -11,13 +11,43 @@ this module; it purely formats information for those other components.
 
 import random
 import logging
+from collections.abc import Mapping, Sequence
 from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
+from inspect import getattr_static
+from math import isfinite
+from numbers import Real
 
 import tiny_characters as tc
+from actions import economic_action_kind
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GoalContextFailure:
+    """One failed calculation with its original cause for in-process callers."""
+
+    operation: str
+    cause: Exception = field(repr=False)
+
+
+class GoalContextError(RuntimeError):
+    """Goal context is unavailable. The failures are ordered by calculation."""
+
+    def __init__(self, failures: list[GoalContextFailure]):
+        self.failures = tuple(failures)
+        operations = ", ".join(failure.operation for failure in self.failures)
+        super().__init__(f"Goal context unavailable ({operations})")
+
+
+def _require_finite_prompt_score(score):
+    if not isinstance(score, (Real, Decimal)):
+        raise TypeError("Prompt priority scores must be numeric")
+    if not isfinite(score):
+        raise ValueError("Prompt priority scores must be finite")
 
 
 class ContextManager:
@@ -37,12 +67,15 @@ class ContextManager:
         self.character = character
         self.memory_manager = memory_manager
         
-    def gather_character_context(self):
+    def gather_character_context(self, *, economic_view=None):
         """Gather comprehensive character context information.
         
         Returns:
             Dictionary containing organized character context
         """
+        economy = getattr(getattr(self.character, 'graph_manager', None), 'economic_simulation', None)
+        if economic_view is None and economy is not None:
+            economic_view = economy.decision_view(self.character)
         context = {
             'basic_info': {
                 'name': self.character.name,
@@ -66,6 +99,11 @@ class ContextManager:
             }
         }
         
+        if economic_view is not None:
+            context['current_state'].update({field: economic_view.state.get(field)
+                                             for field in context['current_state']})
+            context['inventory'] = economic_view.inventory_context()
+
         # Add motives if available
         if hasattr(self.character, 'motives') and self.character.motives:
             try:
@@ -125,36 +163,67 @@ class ContextManager:
             return []
             
     def gather_goal_context(self):
-        """Gather character goal and priority context.
-        
-        Returns:
-            Dictionary containing goal information and priorities
+        """Return the top three goals and needs priorities, which may be empty.
+
+        Goal evaluation is optional for legacy actors. If either calculation
+        fails, raise GoalContextError rather than returning a partial context.
         """
         context = {
             'active_goals': [],
             'goal_priorities': {},
             'needs_priorities': {}
         }
-        
-        # Get active goals if character has goal evaluation capability
+        failures = []
+
         try:
-            if hasattr(self.character, 'evaluate_goals'):
-                goal_queue = self.character.evaluate_goals()
-                context['active_goals'] = goal_queue[:3]  # Top 3 goals
-        except Exception:
-            pass
-            
-        # Calculate needs priorities
+            try:
+                evaluate_goals = self.character.evaluate_goals
+            except AttributeError:
+                # A present descriptor can fail lookup; only actual absence is optional.
+                missing = object()
+                if getattr_static(self.character, "evaluate_goals", missing) is not missing:
+                    raise
+            else:
+                goals = evaluate_goals()
+                if not isinstance(goals, Sequence) or isinstance(goals, (str, bytes, bytearray)):
+                    raise TypeError("evaluate_goals must return a non-text sequence")
+                active_goals = goals[:3]
+                for entry in active_goals:
+                    if not isinstance(entry, Sequence) or len(entry) != 2:
+                        raise TypeError("An active goal must be a (score, goal) pair")
+                    score, goal = entry
+                    _require_finite_prompt_score(score)
+                    # Read the fields the prompt renderer requires, preserving lookup failures.
+                    _ = goal.name, goal.description
+                context['active_goals'] = active_goals
+        except Exception as cause:
+            failures.append(GoalContextFailure("evaluate_goals", cause))
+
         try:
-            needs_calculator = NeedsPriorities()
-            context['needs_priorities'] = needs_calculator.calculate_needs_priorities(self.character)
-        except Exception:
-            pass
-            
+            needs = NeedsPriorities().calculate_needs_priorities(self.character)
+            if not isinstance(needs, Mapping):
+                raise TypeError("calculate_needs_priorities must return a mapping")
+            for name, score in needs.items():
+                if not isinstance(name, str):
+                    raise TypeError("Need priority names must be strings")
+                _require_finite_prompt_score(score)
+            context['needs_priorities'] = needs
+        except Exception as cause:
+            failures.append(GoalContextFailure("calculate_needs_priorities", cause))
+
+        if failures:
+            for failure in failures:
+                logger.warning(
+                    "prompt_goal_context_failed operation=%s exception_type=%s",
+                    failure.operation, type(failure.cause).__name__,
+                )
+            # Causes are available on the error, not in its standard traceback.
+            raise GoalContextError(failures) from None
+
         return context
         
     def assemble_complete_context(self, time: str, weather: str, 
-                                  memory_query=None):
+                                  memory_query=None, *, economic_view=None):
         """Assemble all context types into a comprehensive context object.
         
         Args:
@@ -166,7 +235,8 @@ class ContextManager:
             Complete context dictionary for prompt generation
         """
         context = {
-            'character': self.gather_character_context(),
+            'character': (self.gather_character_context(economic_view=economic_view)
+                          if economic_view is not None else self.gather_character_context()),
             'environment': self.gather_environmental_context(time, weather),
             'goals': self.gather_goal_context(),
             'memories': [],
@@ -266,27 +336,27 @@ class FewShotExampleManager:
         self._populate_default_examples()
         
     def _populate_default_examples(self):
-        """Add some default few-shot examples."""
+        """Add some default few-shot examples (native 0-100 need scale, #740)."""
         default_examples = [
             FewShotExample(
-                situation_context="Character was very hungry (8/10) with low money",
-                character_state={"hunger": 8, "money": 2, "energy": 6},
+                situation_context="Character was very hungry (80/100) with low money",
+                character_state={"hunger": 80, "money": 2, "energy": 60},
                 decision_made="buy_food",
-                outcome="Successfully bought bread, hunger reduced to 4/10",
+                outcome="Successfully bought bread, hunger reduced to 40/100",
                 success_rating=0.9
             ),
             FewShotExample(
-                situation_context="Character had low energy (2/10) but good health",
-                character_state={"energy": 2, "health": 8, "hunger": 4},
+                situation_context="Character had low energy (20/100) but good health",
+                character_state={"energy": 20, "health": 80, "hunger": 40},
                 decision_made="sleep",
-                outcome="Energy restored to 9/10, felt much better",
+                outcome="Energy restored to 90/100, felt much better",
                 success_rating=0.95
             ),
             FewShotExample(
                 situation_context="Character needed social interaction, low social wellbeing",
-                character_state={"social_wellbeing": 3, "energy": 7, "mental_health": 5},
+                character_state={"social_wellbeing": 30, "energy": 70, "mental_health": 50},
                 decision_made="social_visit",
-                outcome="Visited friend, social wellbeing increased to 7/10",
+                outcome="Visited friend, social wellbeing increased to 70/100",
                 success_rating=0.85
             )
         ]
@@ -304,7 +374,9 @@ class FewShotExampleManager:
         # Simple relevance scoring based on state similarity
         scored_examples = []
         for example in self.examples:
-            score = self._calculate_relevance_score(character_state, example.character_state)
+            from tiny_utility_functions import normalize_state_for_utility
+            score = self._calculate_relevance_score(
+                character_state, normalize_state_for_utility(example.character_state))
             scored_examples.append((score, example))
             
         # Sort by relevance and success rating
@@ -352,6 +424,13 @@ class FewShotExampleManager:
 
 class OutputSchema:
     """Defines structured output schemas for LLM responses."""
+
+    @staticmethod
+    def get_bound_choice_schema() -> str:
+        return ('Return exactly one JSON object. For a listed economic action use '
+                '{"action":"<action>","parameters":{"choice_id":"<choice_id>"}} '
+                'with its exact action and ID. For another listed action use '
+                '{"action":"<action>","parameters":{}}.')
     
     @staticmethod
     def get_decision_schema() -> str:
@@ -490,8 +569,10 @@ class NeedsPriorities:
         character needs medical attention."""
 
         health_status = character.get_health_status()
+        # #740: needs are native 0-100; the priority formula reads them directly
+        # instead of assuming a 0-10 scale.
         health_priority = (
-            100 - (health_status * 10)
+            100 - health_status
         ) + character.get_motives().get_health_motive().get_score()
         return health_priority
 
@@ -500,14 +581,13 @@ class NeedsPriorities:
 
         hunger_level = character.get_hunger_level()
         hunger_priority = (
-            hunger_level * 10 + character.get_motives().get_hunger_motive().get_score()
+            hunger_level + character.get_motives().get_hunger_motive().get_score()
         )
         return hunger_priority
 
     def calculate_wealth_priority(self, character: tc.Character) -> float:
         """Return a priority score based on the character's financial state."""
 
-        wealth = character.get_wealth()
         wealth_priority = character.get_motives().get_wealth_motive().get_score()
         return wealth_priority
 
@@ -700,7 +780,7 @@ class ActionOptions:
             "work_current_job",
         ]
 
-    def prioritize_actions(self, character: tc.Character) -> List[str]:
+    def prioritize_actions(self, character: tc.Character, *, include_economic=True) -> List[str]:
         """Return a list of plausible actions ordered by likelihood.
 
         The ordering is determined using a few heuristic checks on ``character``
@@ -710,42 +790,47 @@ class ActionOptions:
         # char_dict = character.to_dict()
         # inv_dict = character.inventory.to_dict()
 
-        # Sample criteria for prioritizing actions
+        # Sample criteria for prioritizing actions. Need thresholds use native
+        # 0-100 units (#740); happiness follows its 0-1 fraction scale; credits
+        # (wealth_money) thresholds are unscaled credits with labels.
+        friendship_grid = character.get_friendship_grid()
+        friendship_count = (friendship_grid if isinstance(friendship_grid, (int, float))
+                            else len(friendship_grid or ()))
         needs_goals = {
-            "buy_food": character.get_hunger_level() > 7
+            "buy_food": include_economic and character.get_hunger_level() > 70
             and character.get_wealth_money() > 1
             and (
                 character.get_inventory().count_food_items_total() < 5
                 or character.get_inventory().count_food_calories_total()
                 < character.get_hunger_level()
             ),
-            "eat_food": character.get_hunger_level() > 5
+            "eat_food": include_economic and character.get_hunger_level() > 50
             and character.get_inventory().count_food_items_total() > 0,
-            "visit_doctor": character.get_health_status() < 3
-            or character.get_mental_health() < 4,
-            "take_medicine": character.get_health_status() < 5,
-            "improve_shelter": character.get_shelter() < 4,
-            "attend_event": character.get_social_wellbeing() < 5
-            or character.get_community() < 5,
-            "pursue_hobby": character.get_happiness() < 5 or character.get_beauty() < 5,
-            "self_care": character.get_mental_health() < 5,
-            "social_visit": character.get_friendship_grid() < 5,
-            "volunteer_time": character.get_community() < 5,
-            "improve_job_performance": character.get_job_performance() < 5,
+            "visit_doctor": character.get_health_status() < 30
+            or character.get_mental_health() < 40,
+            "take_medicine": character.get_health_status() < 50,
+            "improve_shelter": character.get_shelter() < 4,  # shelter is not a 0-100 need (#818 review)
+            "attend_event": character.get_social_wellbeing() < 50
+            or character.get_community() < 50,
+            "pursue_hobby": character.get_happiness() < 0.5 or character.get_beauty() < 50,
+            "self_care": character.get_mental_health() < 50,
+            "social_visit": friendship_count < 5,
+            "volunteer_time": character.get_community() < 50,
+            "improve_job_performance": character.get_job_performance() < 50,
             "get_educated": character.get_long_term_goal() == "career_advancement",
-            "set_goal": character.get_hope() < 5,
+            "set_goal": character.get_hope() < 50,
             "start_business": character.get_long_term_goal() == "entrepreneurship",
-            "trade_goods": character.get_wealth_money() > 5
-            or character.get_material_goods() > 5,
-            "invest_wealth": character.get_wealth_money() > 8,
+            "trade_goods": include_economic and (
+                character.get_wealth_money() > 5 or character.get_material_goods() > 50),
+            "invest_wealth": character.get_wealth_money() > 8,  # credits stay unscaled (#818 review)
             # ... additional mappings ...
         }
 
         prioritized_actions = []
         prioritized_actions += [action for action, need in needs_goals.items() if need]
-        other_actions = [
-            action for action in self.actions if action not in prioritized_actions
-        ]
+        other_actions = [action for action in self.actions if action not in prioritized_actions
+                         and (include_economic or economic_action_kind(action) is None
+                              and action not in {'gather_resource', 'craft_item'})]
         if len(prioritized_actions) < 5:
             prioritized_actions += other_actions[: 5 - len(prioritized_actions)]
         return prioritized_actions
@@ -2204,10 +2289,26 @@ class PromptBuilder:
     NEEDS_PRIORITY_CRITICAL_THRESHOLD = 80.0
     NEEDS_PRIORITY_HIGH_THRESHOLD = 60.0
 
-    def __init__(self, character, memory_manager=None) -> None:
+    @staticmethod
+    def _inventory_prompt(inventory):
+        if 'choices' not in inventory:
+            return ''
+        counts = ', '.join(f'{kind}: {count}' for kind, count in sorted(inventory['counts_by_type'].items()))
+        result = f"\nInventory: {inventory['total_units']} units ({counts or 'empty'}).\n"
+        for row in inventory['items']:
+            result += f"- {row['name']} x{row['quantity']} ({row['category']}, stack {row['stack_id']})\n"
+        result += 'Available economic choices:\n'
+        for choice in inventory['choices']:
+            result += f"- {choice['label']} (action: {choice['kind']}, choice_id: {choice['choice_id']})\n"
+        if not inventory['choices']:
+            return result + '- None\n'
+        return result + 'Do not invent quantities or select an unlisted item.\n'
+
+    def __init__(self, character, memory_manager=None, graph_manager=None) -> None:
         """Initialize the builder for ``character``."""
 
         self.character = character
+        self.graph_manager = graph_manager
         self.action_options = ActionOptions()
         self.needs_priorities_func = NeedsPriorities()
         
@@ -2409,7 +2510,11 @@ class PromptBuilder:
 
         try:
             from tiny_strategy_manager import StrategyManager
-            from tiny_utility_functions import calculate_action_utility
+            from tiny_utility_functions import (
+                calculate_action_utility,
+                build_utility_action_view,
+                build_signed_remaining_goal,
+            )
         except ImportError:  # pragma: no cover - gracefully handle missing deps
             self.prioritized_actions = []
             self.action_choices = []
@@ -2429,7 +2534,13 @@ class PromptBuilder:
 
         for i, action in enumerate(actions[:5]):
             try:
-                util = calculate_action_utility(char_state, action, current_goal)
+                # #818 review: the normalized utility boundary applies here too —
+                # deltas normalize, targets become signed remaining changes.
+                util = calculate_action_utility(
+                    char_state,
+                    build_utility_action_view(action, self._get_native_effect_state()),
+                    build_signed_remaining_goal(current_goal, char_state),
+                )
             except (ValueError, TypeError) as e:
                 util = 0.0
                 logger.warning(f"Error calculating utility for action {action}: {e}")
@@ -2460,23 +2571,82 @@ class PromptBuilder:
 
         return f"{character.name} has failed to {DescriptorMatrices.get_action_descriptors(action)} {action}."
 
+    def _get_native_effect_state(self) -> Dict[str, float]:
+        """Return native-scale starting values for every projected effect
+        attribute (graph-first, no division) for the realizable-delta utility
+        view (#818 review). Covers resources and fractions as well as needs:
+        the effective-delta projection reads each effect's canonical starting
+        value from this snapshot, so omitted fields would silently project
+        from zero.
+        """
+        state = {
+            "energy": self._graph_value("energy", getattr(self.character, "energy", 50.0)),
+            "hunger_level": self._graph_value("hunger_level", getattr(self.character, "hunger_level", 30.0)),
+            "health_status": self._graph_value("health_status", getattr(self.character, "health_status", 50.0)),
+            "mental_health": self._graph_value("mental_health", getattr(self.character, "mental_health", 50.0)),
+            "social_wellbeing": self._graph_value("social_wellbeing", getattr(self.character, "social_wellbeing", 50.0)),
+            "job_performance": self._graph_value("job_performance", getattr(self.character, "job_performance", 50.0)),
+            "current_satisfaction": self._graph_value(
+                "current_satisfaction", getattr(self.character, "current_satisfaction", 0.0)
+            ),
+            "satisfaction": self._graph_value(
+                "satisfaction",
+                getattr(self.character, "satisfaction", getattr(self.character, "current_satisfaction", 0.0)),
+            ),
+            "happiness": self._graph_value("happiness", getattr(self.character, "happiness", 0.0)),
+            "wealth_money": self._graph_value("wealth_money", getattr(self.character, "wealth_money", 0.0)),
+            "money": self._graph_value("wealth_money", getattr(self.character, "wealth_money", 0.0)),
+        }
+        from tiny_utility_functions import native_character_state
+        state.update(native_character_state(self.character, self.graph_manager))
+        return native_character_state(state)
+
+    def _graph_value(self, attribute, default=None):
+        """Graph-first need read for the registered character (#740).
+
+        Returns the node value when the character is registered and the node
+        carries the attribute; otherwise the object value (standalone path).
+        """
+        graph_manager = getattr(self, "graph_manager", None)
+        if graph_manager is None or self.character is None:
+            return default
+        identifier = getattr(self.character, "name", None)
+        if not identifier:
+            return default
+        try:
+            node_state = graph_manager.get_character_state(identifier)
+        except Exception:
+            return default
+        if not isinstance(node_state, dict):
+            return default
+        return node_state.get(attribute, default)
+
     def _get_character_state_dict(self) -> Dict[str, float]:
-        """Return a simplified state dictionary for utility calculations."""
+        """Return a simplified state dictionary for utility calculations.
+
+        Needs normalize by 100 (native 0-100 scale, #740); money stays raw
+        credits; reads are graph-first with the object fallback (#740).
+        """
 
         state = {
-            "hunger": getattr(self.character, "hunger_level", 5.0) / 10.0,
-            "energy": getattr(self.character, "energy", 5.0) / 10.0,
-            "health": getattr(self.character, "health_status", 5.0) / 10.0,
-            "mental_health": getattr(self.character, "mental_health", 5.0) / 10.0,
-            "social_wellbeing": getattr(self.character, "social_wellbeing", 5.0)
-            / 10.0,
-            "money": float(getattr(self.character, "wealth_money", 0.0)),
+            "hunger": self._graph_value("hunger_level", getattr(self.character, "hunger_level", 50.0)) / 100.0,
+            "energy": self._graph_value("energy", getattr(self.character, "energy", 50.0)) / 100.0,
+            "health": self._graph_value("health_status", getattr(self.character, "health_status", 50.0)) / 100.0,
+            "mental_health": self._graph_value("mental_health", getattr(self.character, "mental_health", 50.0)) / 100.0,
+            "social_wellbeing": self._graph_value("social_wellbeing", getattr(self.character, "social_wellbeing", 50.0))
+            / 100.0,
+            "money": float(self._graph_value("wealth_money", getattr(self.character, "wealth_money", 0.0))),
         }
         return state
 
     def calculate_action_utility(self, current_goal: Optional[object] = None) -> Dict[str, float]:
         """Calculate and return utility values for the prioritized actions."""
-        from tiny_utility_functions import UtilityEvaluator, calculate_action_utility
+        from tiny_utility_functions import (
+            UtilityEvaluator,
+            calculate_action_utility,
+            build_utility_action_view,
+            build_signed_remaining_goal,
+        )
         from tiny_output_interpreter import OutputInterpreter
 
         self.action_utilities = {}
@@ -2496,16 +2666,21 @@ class PromptBuilder:
                 print(f"Warning: Unknown action {action_name}")
                 continue
 
+            # #818 review: normalize deltas and goal targets at the boundary so
+            # prompt-path scores match the strategy scoring contract.
+            action_view = build_utility_action_view(action_obj, self._get_native_effect_state())
+            goal_view = build_signed_remaining_goal(current_goal, char_state)
+
             try:
                 utility = evaluator.evaluate_action_utility(
                     self.character.name,
                     char_state,
-                    action_obj,
-                    current_goal,
+                    action_view,
+                    goal_view,
                 )
             except Exception:
                 try:
-                    utility = calculate_action_utility(char_state, action_obj, current_goal)
+                    utility = calculate_action_utility(char_state, action_view, goal_view)
                 except Exception as e:
                     print(f"Failed to evaluate utility for {action_name}: {e}")
                     continue
@@ -2525,24 +2700,27 @@ class PromptBuilder:
     ) -> str:
         """Generate a basic daily routine prompt using prioritized actions."""
 
+        context = self.context_manager.assemble_complete_context(
+            time, weather,
+            memory_query=f"daily routine for {self.character.name}" if include_memories else None
+        )
+        inventory = context['character'].get('inventory', {})
         # Determine which actions to use for this prompt.
         # If the caller supplied an explicit list, honor it; otherwise, fall back
         # to the default prioritized actions for this character.
         if actions is None:
             action_options = ActionOptions()
-            actions = action_options.prioritize_actions(self.character)
+            actions = (action_options.prioritize_actions(self.character, include_economic=False)
+                       if 'choices' in inventory else action_options.prioritize_actions(self.character))
+        if 'choices' in inventory:
+            actions = [action for action in actions if economic_action_kind(action) is None
+                       and action not in {'gather_resource', 'craft_item'}]
 
         # Expose the final action list to the rest of the prompt-building logic,
         # which relies on self.prioritized_actions when constructing the action
         # choices section of the prompt.
         self.prioritized_actions = actions
 
-        # Use ContextManager to gather comprehensive context
-        context = self.context_manager.assemble_complete_context(
-            time, weather, 
-            memory_query=f"daily routine for {self.character.name}" if include_memories else None
-        )
-        
         # Add prompt metadata for versioning
         metadata = self.add_prompt_metadata("daily_routine", {
             "time": time,
@@ -2588,8 +2766,13 @@ class PromptBuilder:
                 prompt += f"\n{examples_text}"
         
         prompt += f"<|user|>"
-        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(self.character.health_status)}, and {descriptors.get_feeling_hunger(self.character.hunger_level)}. "
-        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(self.character.wealth_money)}. {descriptors.get_motivation()} {getattr(self.character, 'long_term_goal', 'personal growth')}. {descriptors.get_routine_question_framing()}"
+        current = context['character'].get('current_state', {})
+        health = current.get('health_status', self.character.health_status)
+        hunger = current.get('hunger_level', self.character.hunger_level)
+        prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. You're feeling {descriptors.get_feeling_health(health)}, and {descriptors.get_feeling_hunger(hunger)}. "
+        money = current.get('wealth_money', self.character.wealth_money)
+        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. {descriptors.get_motivation()} {getattr(self.character, 'long_term_goal', 'personal growth')}. {descriptors.get_routine_question_framing()}"
+        prompt += self._inventory_prompt(inventory)
         
         # Generate action choices
         prompt += "Options:\n"
@@ -2603,7 +2786,9 @@ class PromptBuilder:
             action_name = action.replace("_", " ").title().replace(" ", "_")
             prompt += f"{i}. {descriptor} to {action_name}.\n"
         # Add structured output format instructions
-        if output_format == "json":
+        if 'choices' in inventory:
+            prompt += f"\n\n{OutputSchema.get_bound_choice_schema()}"
+        elif output_format == "json":
             prompt += f"\n\n{OutputSchema.get_decision_schema()}"
         else:
             prompt += f"\n\n{OutputSchema.get_routine_schema()}"
@@ -2628,13 +2813,17 @@ class PromptBuilder:
         include_few_shot_examples: bool = True,
         include_memory_integration: bool = True,
         output_format: str = "json",
+        *,
+        economic_view=None,
     ) -> str:
         """Create a decision prompt with enhanced context management and memory integration."""
         
         # Use ContextManager for comprehensive context gathering
+        options = {'economic_view': economic_view} if economic_view is not None else {}
         context = self.context_manager.assemble_complete_context(
             time, weather,
-            memory_query=f"decision making for {self.character.name}" if include_memory_integration else None
+            memory_query=f"decision making for {self.character.name}" if include_memory_integration else None,
+            **options,
         )
         
         # Add prompt metadata for versioning
@@ -2729,16 +2918,17 @@ class PromptBuilder:
         prompt += f"\n<|user|>"
         prompt += f"{self.character.name}, it's {time}, and {descriptors.get_weather_description(weather)}. "
 
-        # Enhanced status description
+        # Enhanced status description (native 0-100 need scale, graph-first reads, #740)
         prompt += f"Current state: "
-        prompt += f"Health {self.character.health_status}/10, "
-        prompt += f"Hunger {self.character.hunger_level}/10, "
-        prompt += f"Energy {getattr(self.character, 'energy', 5):.1f}/10, "
-        prompt += f"Mental Health {self.character.mental_health}/10, "
-        prompt += f"Social Wellbeing {self.character.social_wellbeing}/10. "
+        prompt += f"Health {self._graph_value('health_status', self.character.health_status)}/100, "
+        prompt += f"Hunger {self._graph_value('hunger_level', self.character.hunger_level)}/100, "
+        prompt += f"Energy {float(self._graph_value('energy', getattr(self.character, 'energy', 50))):.1f}/100, "
+        prompt += f"Mental Health {self._graph_value('mental_health', self.character.mental_health)}/100, "
+        prompt += f"Social Wellbeing {self._graph_value('social_wellbeing', self.character.social_wellbeing)}/100. "
 
         # Financial and life context
-        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(self.character.wealth_money)}. "
+        money = char_info.get('current_state', {}).get('wealth_money', self.character.wealth_money)
+        prompt += f"{descriptors.get_event_recent(self.character.recent_event)}, and {descriptors.get_financial_situation(money)}. "
 
         # Long-term aspiration context
         if hasattr(self.character, "long_term_goal") and self.character.long_term_goal:
@@ -2752,12 +2942,28 @@ class PromptBuilder:
                 desc = getattr(mem, "description", str(mem))
                 prompt += f"- {desc}\n"
 
-        # Include any additional character state provided
+        # Include any additional character state provided. The strategy snapshot
+        # carries normalized 0-1 needs plus raw credits, so render native-scale
+        # /100 labels and a credits unit (#740).
         if isinstance(character_state_dict, dict):
             prompt += "\nAdditional state:\n"
             for key, value in character_state_dict.items():
                 formatted_key = key.replace("_", " ").title()
-                prompt += f"- {formatted_key}: {value}\n"
+                if key == "money":
+                    try:
+                        prompt += f"- {formatted_key}: {float(value):.0f} credits\n"
+                    except (TypeError, ValueError):
+                        prompt += f"- {formatted_key}: {value} credits\n"
+                elif key in {
+                    "hunger", "energy", "health", "social_wellbeing",
+                    "mental_health", "satisfaction", "job_performance",
+                }:
+                    try:
+                        prompt += f"- {formatted_key}: {float(value) * 100:.0f}/100\n"
+                    except (TypeError, ValueError):
+                        prompt += f"- {formatted_key}: {value}\n"
+                else:
+                    prompt += f"- {formatted_key}: {value}\n"
         elif character_state_dict is not None:
             raise TypeError("character_state_dict must be a dictionary.")
  
@@ -2765,8 +2971,12 @@ class PromptBuilder:
         prompt += f"\n{descriptors.get_routine_question_framing()}"
 
         # Enhanced action choices with better formatting
+        inventory = char_info.get('inventory', {})
+        prompt += self._inventory_prompt(inventory)
         prompt += f"\nAvailable actions:\n"
         for action_choice in action_choices:
+            if 'choices' in inventory and economic_action_kind(action_choice) is not None:
+                continue
             prompt += f"{action_choice}\n"
 
         prompt += f"\nChoose the action that best addresses your ACTIVE GOALS and PRESSING NEEDS listed above. "
@@ -2775,7 +2985,9 @@ class PromptBuilder:
         prompt += f"Consider both immediate urgency and strategic value."
 
         # Add structured output format instructions
-        if output_format == "json":
+        if 'choices' in inventory:
+            prompt += f"\n\n{OutputSchema.get_bound_choice_schema()}"
+        elif output_format == "json":
             prompt += f"\n\n{OutputSchema.get_decision_schema()}"
         else:
             prompt += f"\n\n{OutputSchema.get_routine_schema()}"
@@ -2842,9 +3054,9 @@ class PromptBuilder:
         prompt += "<|user|>"
         prompt += scenario
         prompt += (
-            f" Current state: Health {self.character.health_status}/10,"
-            f" Hunger {self.character.hunger_level}/10,"
-            f" Energy {getattr(self.character, 'energy', 5):.1f}/10."
+            f" Current state: Health {self._graph_value('health_status', self.character.health_status)}/100,"
+            f" Hunger {self._graph_value('hunger_level', self.character.hunger_level)}/100,"
+            f" Energy {float(self._graph_value('energy', getattr(self.character, 'energy', 50))):.1f}/100."
         )
         prompt += "\nAvailable actions:\n"
         for action in actions:

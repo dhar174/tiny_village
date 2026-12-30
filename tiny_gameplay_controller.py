@@ -1,12 +1,58 @@
-import pygame
-import random
+from __future__ import annotations
+
+import math
+from decimal import Decimal
+import datetime  # Added for time-based achievement
+from copy import deepcopy
 import logging
-import traceback
 import json
 import os
+import random
 import threading
-import datetime # Added for time-based achievement
+import time
+import tempfile
+import traceback
+from collections import deque
+from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+from weakref import WeakSet
+
+from action_outcomes import (
+    ActionAttemptContext, ActionOutcome, EventOrigin, VerificationMismatch,
+    action_label, actor_identity, observation_status, observe_actor_fields, optional_label, pair_observations,
+)
+from actions import (Action, EatAction, TalkAction, WorkAction, apply_attribute_change, food_stock_key, invoke_action,
+                     owned_food_balances, resolve_registered_actor, _ATTRIBUTE_ALIASES)
+from runtime_recovery import (
+    RecoveryJournal, WorldIntegrityError, capture_attempt_failure, observation_conflict,
+)
+from tiny_achievements import (BADGES, award_settled_badges, saved_badge_ids,
+                               validate_badge_ids, validate_shift_count)
+
+from tiny_snapshot import (SnapshotFormatError, decode_save_document, has_snapshot_marker,
+                           validate_snapshot, write_json_atomically)
+
+DEFAULT_QUEST_REWARD = {"credits": 20, "satisfaction": 15}
+
+
+# Rendering providers are bound only by an explicit visual initialization.
+pygame = None
+MapController = None
+
+
+def _ticks_ms():
+    """A renderer-independent monotonic clock, shared by runtime bookkeeping."""
+    return int(time.monotonic() * 1000)
+
+
+def _personal_badge_rows(character):
+    earned = getattr(character, 'achievements', ())
+    labels = [label for identifier, label in BADGES if identifier in earned]
+    return [('Achievements: ' if index == 0 else '  ') + ', '.join(labels[index:index + 2])
+            for index in range(0, len(labels), 2)]
+
 
 # Constants for speed control
 MAX_SPEED = 5.0
@@ -41,11 +87,22 @@ WEATHER_UI_MESSAGES = {
     'rainy': ("Rainfall is tiring the villagers.", (180, 180, 220)),
     # 'snowy': ("Snow is exhausting the villagers.", (220, 220, 255)),
 }
+
+EVENT_CONSEQUENCE_DISPATCH = {
+    # Maps event_type -> (game_state_key, default_state_value, use_abs_impact)
+    "economic": ("economy_stability", 50, False),
+    "social": ("social_cohesion", 50, False),
+    "weather": ("environment_pressure", 0, True),
+    "environmental": ("environment_pressure", 0, True),
+    "work": ("job_market_activity", 50, False),
+    "career": ("job_market_activity", 50, False),
+}
+
 from typing import Dict, List, Any, Union, Optional
-from tiny_strategy_manager import StrategyManager
-from tiny_event_handler import EventHandler, Event
+from tiny_strategy_manager import StrategyManager, PlanRequest, PlanProposal
+from tiny_event_handler import DEFAULT_EVENT_TYPE, EventHandler, Event, event_priority_key, normalize_event
+from tiny_economic_simulation import EconomicSimulation, VILLAGE_START
 from tiny_types import GraphManager
-from tiny_map_controller import MapController
 
 class UIPanel:
     """Base class for UI panels in the modular UI system."""
@@ -59,7 +116,7 @@ class UIPanel:
         self.border_color = None
         self.padding = 5
         
-    def render(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def render(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         """
         Render the panel to the screen.
         
@@ -76,7 +133,7 @@ class UIPanel:
             
         return self._render_content(screen, controller, fonts)
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         """Override this method in subclasses to implement specific panel rendering."""
         return 0
     
@@ -88,7 +145,7 @@ class UIPanel:
 class CharacterInfoPanel(UIPanel):
     """Panel for displaying character count and basic info."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         font = fonts.get('normal', pygame.font.Font(None, 24))
         x, y = self.position
         
@@ -102,7 +159,7 @@ class CharacterInfoPanel(UIPanel):
 class GameStatusPanel(UIPanel):
     """Panel for displaying game status (pause, time, speed)."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         font = fonts.get('normal', pygame.font.Font(None, 24))
         small_font = fonts.get('small', pygame.font.Font(None, 18))
         x, y = self.position
@@ -145,7 +202,7 @@ class GameStatusPanel(UIPanel):
 class WeatherPanel(UIPanel):
     """Panel for displaying weather information."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         small_font = fonts.get('small', pygame.font.Font(None, 18))
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
@@ -175,7 +232,7 @@ class WeatherPanel(UIPanel):
 class StatsPanel(UIPanel):
     """Panel for displaying game statistics and analytics."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
         current_y = y
@@ -204,6 +261,20 @@ class StatsPanel(UIPanel):
             except Exception as e:
                 logging.error(f"Error in action analytics rendering: {e}")
                 logging.error(traceback.format_exc())
+
+        try:
+            performance_summary = controller.get_performance_summary()
+            if performance_summary.get("frames_observed", 0) > 0:
+                performance_text = tiny_font.render(
+                    f"FPS: {performance_summary.get('effective_fps', 0.0):.1f} | "
+                    f"Frame: {performance_summary.get('average_frame_ms', 0.0):.1f}ms | "
+                    f"Peak: {performance_summary.get('peak_frame_ms', 0.0):.1f}ms",
+                    True, (150, 190, 150)
+                )
+                screen.blit(performance_text, (x, current_y))
+                current_y += performance_text.get_height() + 2
+        except Exception as e:
+            logging.error(f"Error rendering performance analytics: {e}")
         
         # System health
         if hasattr(controller, "recovery_manager"):
@@ -233,7 +304,7 @@ class StatsPanel(UIPanel):
 class AchievementPanel(UIPanel):
     """Panel for displaying achievements."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
         current_y = y
@@ -273,7 +344,7 @@ class AchievementPanel(UIPanel):
 class SelectedCharacterPanel(UIPanel):
     """Panel for displaying selected character information with enhanced needs tracking."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         small_font = fonts.get('small', pygame.font.Font(None, 18))
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
@@ -283,11 +354,19 @@ class SelectedCharacterPanel(UIPanel):
             and controller.map_controller.selected_character):
             
             char = controller.map_controller.selected_character
+            from tiny_utility_functions import native_character_state
+            needs = native_character_state(char, controller.graph_manager)
             
             # Character basic info
             name_text = small_font.render(f"Selected: {char.name}", True, (255, 255, 0))
             screen.blit(name_text, (x, current_y))
             current_y += name_text.get_height() + 2
+
+            # Keep earned labels near the selected name, in a stable order.
+            for row in _personal_badge_rows(char):
+                badge_text = tiny_font.render(row, True, (200, 200, 150))
+                screen.blit(badge_text, (x, current_y))
+                current_y += badge_text.get_height() + 1
             
             job_text = small_font.render(f"Job: {getattr(char, 'job', 'Unknown')}", True, (255, 255, 255))
             screen.blit(job_text, (x, current_y))
@@ -300,21 +379,21 @@ class SelectedCharacterPanel(UIPanel):
             current_y += needs_header.get_height() + 2
             
             # Energy with color coding
-            energy = getattr(char, 'energy', 0)
+            energy = needs.get('energy', 0)
             energy_color = (0, 255, 0) if energy > 60 else (255, 255, 0) if energy > 30 else (255, 100, 100)
             energy_text = tiny_font.render(f"  Energy: {energy}/100", True, energy_color)
             screen.blit(energy_text, (x, current_y))
             current_y += energy_text.get_height() + 1
             
-            # Hunger (simulated based on energy for now)
-            hunger = max(0, 100 - energy - HUNGER_OFFSET)  # Simple hunger simulation
+            # Display the same native state used by planning and execution.
+            hunger = needs.get('hunger_level', 0)
             hunger_color = (0, 255, 0) if hunger < 30 else (255, 255, 0) if hunger < 60 else (255, 100, 100)
             hunger_text = tiny_font.render(f"  Hunger: {hunger}/100", True, hunger_color)
             screen.blit(hunger_text, (x, current_y))
             current_y += hunger_text.get_height() + 1
             
             # Health with color coding
-            health = getattr(char, 'health_status', 0)
+            health = needs.get('health_status', 0)
             health_color = (0, 255, 0) if health > 70 else (255, 255, 0) if health > 40 else (255, 100, 100)
             health_text = tiny_font.render(f"  Health: {health}/100", True, health_color)
             screen.blit(health_text, (x, current_y))
@@ -363,21 +442,14 @@ class SelectedCharacterPanel(UIPanel):
                 except Exception as e:
                     logging.error(f"Error loading quest system while rendering selected character panel: {e}")
             
-            # Character achievements (condensed)
-            try:
-                if hasattr(char, 'achievements') and char.achievements:
-                    ach_text = tiny_font.render(f"Achievements: {len(char.achievements)}", True, (200, 200, 150))
-                    screen.blit(ach_text, (x, current_y))
-                    current_y += ach_text.get_height() + 1
-
-            except Exception as e:
-                logging.error(f"Error loading achievements while rendering selected character panel: {e}")
-        
         return current_y - y
     
-    def _get_character_goal(self, char, controller):
+    def _get_character_goal(self, char, controller: "GameplayController"):
         """Get character's current primary goal."""
         try:
+            status = controller.get_plan_execution_state(char)
+            if status['goal'] is not None:
+                return status['goal'].name
             # Try to get goal from various sources
             if hasattr(char, 'current_goal'):
                 return str(char.current_goal)
@@ -400,9 +472,14 @@ class SelectedCharacterPanel(UIPanel):
         except Exception as e:
             return "Living peacefully"
     
-    def _get_character_action(self, char, controller):
+    def _get_character_action(self, char, controller: "GameplayController"):
         """Get character's current action."""
         try:
+            status = controller.get_plan_execution_state(char)
+            if status['phase'] != 'IDLE':
+                action = status['next_action']
+                label = action_label(action) if action is not None else status['reason'] or 'goal satisfied'
+                return f"{status['phase']}: {label}"
             # Try to get current action from various sources
             if hasattr(char, 'current_action'):
                 return str(char.current_action)
@@ -431,7 +508,7 @@ class SelectedCharacterPanel(UIPanel):
 class VillageOverviewPanel(UIPanel):
     """Panel for displaying village-wide information."""
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         small_font = fonts.get('small', pygame.font.Font(None, 18))
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
@@ -481,7 +558,7 @@ class VillageOverviewPanel(UIPanel):
         
         return current_y - y
     
-    def _calculate_homeless(self, controller):
+    def _calculate_homeless(self, controller: "GameplayController"):
         """Calculate number of homeless villagers."""
         try:
             # For now, simulate based on building capacity vs population
@@ -494,7 +571,7 @@ class VillageOverviewPanel(UIPanel):
         except:
             return 0
     
-    def _calculate_village_mood(self, controller):
+    def _calculate_village_mood(self, controller: "GameplayController"):
         """Calculate overall village mood."""
         try:
             if not controller.characters:
@@ -529,7 +606,7 @@ class VillageOverviewPanel(UIPanel):
         except:
             return 50
     
-    def _get_active_events(self, controller):
+    def _get_active_events(self, controller: "GameplayController"):
         """Get list of active major events."""
         try:
             events = []
@@ -577,11 +654,10 @@ class EventNotificationPanel(UIPanel):
     DEFAULT_NOTIFICATION_TIMEOUT = 5000  # 5 seconds in milliseconds
     def add_notification(self, message: str, priority: str = "normal"):
         """Add a notification to the queue."""
-        import pygame
         notification = {
             'message': message,
             'priority': priority,
-            'timestamp': pygame.time.get_ticks(),
+            'timestamp': _ticks_ms(),
             'color': self._get_priority_color(priority)
         }
         
@@ -600,15 +676,45 @@ class EventNotificationPanel(UIPanel):
             'low': (150, 150, 150)      # Gray
         }
         return colors.get(priority, colors['normal'])
+
+    @staticmethod
+    def _fitting_prefix(font, text, max_width):
+        """Find a fitting prefix in font pixels, even for a single long word."""
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if font.size(text[:mid])[0] <= max_width:
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def _message_lines(self, font, message, width):
+        text = '• ' + ' '.join(str(message).split())
+        if font.size(text)[0] <= width:
+            return (text,)
+        cut = self._fitting_prefix(font, text, width)
+        space = text.rfind(' ', 0, cut + 1)
+        if space > 2:
+            cut = space
+        first, rest = text[:cut].rstrip(), text[cut:].lstrip()
+        if font.size(rest)[0] <= width:
+            return first, rest
+
+        marker = '…'
+        cut = self._fitting_prefix(font, rest, width - font.size(marker)[0])
+        tail = rest[:cut].rstrip()
+        while tail and font.size(tail + marker)[0] > width:
+            tail = tail[:-1].rstrip()
+        return first, tail + marker
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         import pygame
-        tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
+        font = fonts.get('small') or pygame.font.Font(None, 18)
         x, y = self.position
-        current_y = y
         
         # Remove expired notifications
-        current_time = pygame.time.get_ticks()
+        current_time = _ticks_ms()
         self.notification_queue = [
             notif for notif in self.notification_queue
             if current_time - notif['timestamp'] < self.notification_timeout
@@ -616,27 +722,26 @@ class EventNotificationPanel(UIPanel):
         
         if not self.notification_queue:
             return 0
-        
-        # Header
-        header_text = tiny_font.render("Events", True, (255, 200, 100))
-        screen.blit(header_text, (x, current_y))
-        current_y += header_text.get_height() + 2
-        
-        # Render notifications
-        for notification in self.notification_queue:
-            # Calculate fade based on age
-            age = current_time - notification['timestamp']
-            alpha = max(100, 255 - int((age / self.notification_timeout) * 155))
-            
-            # Create surface with alpha for fade effect
-            notif_surface = pygame.Surface((300, 15), pygame.SRCALPHA)
-            color = (*notification['color'], alpha)
-            
-            notif_text = tiny_font.render(f"• {notification['message']}", True, notification['color'])
-            screen.blit(notif_text, (x, current_y))
-            current_y += notif_text.get_height() + 1
-        
-        return current_y - y
+
+        # Keep a two-line budget per notice inside its assigned lane.
+        x = max(0, x)
+        content_width = screen.get_width() - x - 16
+        if content_width < font.size("Events")[0]:
+            return 0
+        lines = [font.render("Events", True, (255, 205, 127))]
+        for row in self.notification_queue:
+            lines.extend(font.render(text, True, row['color'])
+                         for text in self._message_lines(font, row['message'], content_width))
+        width = max(line.get_width() for line in lines) + 16
+        height = 12 + sum(line.get_height() + 2 for line in lines)
+        panel = pygame.Rect(x, y, width, height)
+        pygame.draw.rect(screen, '#1b2b25', panel)
+        pygame.draw.rect(screen, '#7b967a', panel, 1)
+        current_y = y + 6
+        for line in lines:
+            screen.blit(line, (x + 8, current_y))
+            current_y += line.get_height() + 2
+        return height
 
 
 class TimeControlPanel(UIPanel):
@@ -648,7 +753,7 @@ class TimeControlPanel(UIPanel):
         self.button_height = 20
         self.button_spacing = 5
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
         current_y = y
@@ -694,7 +799,7 @@ class TimeControlPanel(UIPanel):
         
         return current_y - y
     
-    def handle_click(self, position, controller):
+    def handle_click(self, position, controller: "GameplayController"):
         """Handle clicks on time control buttons."""
         x, y = self.position
         button_y = y + 18  # Adjust for header
@@ -722,7 +827,7 @@ class InstructionsPanel(UIPanel):
         self.help_mode = 'basic'  # 'basic', 'advanced', 'tutorial'
         self.tutorial_step = 0
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         x, y = self.position
         current_y = y
@@ -734,7 +839,7 @@ class InstructionsPanel(UIPanel):
         else:
             return self._render_basic_help(screen, controller, fonts, x, current_y)
     
-    def _render_basic_help(self, screen, controller, fonts, x, y):
+    def _render_basic_help(self, screen, controller: "GameplayController", fonts, x, y):
         """Render basic help instructions."""
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         current_y = y
@@ -776,7 +881,7 @@ class InstructionsPanel(UIPanel):
         
         return current_y - y
     
-    def _render_advanced_help(self, screen, controller, fonts, x, y):
+    def _render_advanced_help(self, screen, controller: "GameplayController", fonts, x, y):
         """Render advanced help information."""
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         current_y = y
@@ -819,7 +924,7 @@ class InstructionsPanel(UIPanel):
         
         return current_y - y
     
-    def _render_tutorial(self, screen, controller, fonts, x, y):
+    def _render_tutorial(self, screen, controller: "GameplayController", fonts, x, y):
         """Render interactive tutorial."""
         tiny_font = fonts.get('tiny', pygame.font.Font(None, 16))
         current_y = y
@@ -911,11 +1016,11 @@ class BuildingInteractionPanel(UIPanel):
         self.selected_building = building
         self.position = (mouse_pos[0] + 10, mouse_pos[1] - 50)  # Position near cursor
         self.visible = True
-        self.interaction_timeout = pygame.time.get_ticks() + 5000  # 5 second timeout
+        self.interaction_timeout = _ticks_ms() + 5000  # 5 second timeout
     
-    def _render_content(self, screen: pygame.Surface, controller, fonts: Dict[str, pygame.font.Font]) -> int:
+    def _render_content(self, screen: pygame.Surface, controller: "GameplayController", fonts: Dict[str, pygame.font.Font]) -> int:
         import pygame
-        if not self.selected_building or pygame.time.get_ticks() > self.interaction_timeout:
+        if not self.selected_building or _ticks_ms() > self.interaction_timeout:
             self.visible = False
             return 0
         
@@ -1053,7 +1158,16 @@ class ActionResolver:
     ) -> Optional[Any]:
         """Convert action data to executable action object with validation and caching."""
         try:
-            # Create cache key for performance
+            # Action owns live validation. Preserve the supplied instance, even
+            # when another action has the same name.
+            if isinstance(action_data, Action):
+                return action_data
+
+            name = action_data.get("name") if isinstance(action_data, dict) else action_data
+            if self.graph_manager is not None and isinstance(name, str) and name.strip().casefold() == "talk":
+                target = action_data.get("target") if isinstance(action_data, dict) else None
+                return self._resolve_talk(character, target)
+
             cache_key = self._generate_cache_key(action_data, character)
             if cache_key in self.action_cache:
                 logger.debug(f"Using cached action for {cache_key}")
@@ -1089,6 +1203,23 @@ class ActionResolver:
             logger.error(f"Error resolving action {action_data}: {e}")
             return self.get_fallback_action(character)
 
+    def _resolve_talk(self, character, target):
+        """Bind a normal Talk choice to a distinct live villager on each request."""
+        try:
+            actor = resolve_registered_actor(self.graph_manager, character)
+            if target is not None:
+                neighbor = resolve_registered_actor(self.graph_manager, target)
+                if neighbor is actor:
+                    return None
+                return TalkAction(actor, neighbor, graph_manager=self.graph_manager)
+            offers = self.graph_manager.get_possible_actions(actor)
+            talks = (offer["action"] for offer in offers if isinstance(offer["action"], TalkAction))
+            # Graph adjacency order can change when a saved world is rebuilt.
+            return min(talks, key=lambda action: action.target.uuid, default=None)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            logger.warning("Could not bind Talk: %s", error)
+            return None
+
     def _generate_cache_key(self, action_data, character):
         """Generate a cache key for action data."""
         try:
@@ -1104,12 +1235,13 @@ class ActionResolver:
         except:
             return f"fallback_{id(action_data)}_{id(character)}"
 
-    def track_action_execution(self, action, character, success: bool):
+    def track_action_execution(self, action, character, success: bool, *,
+                               outcome: ActionOutcome | None = None):
         """Track action execution for analytics and improvement."""
         try:
-            execution_record = {
-                "timestamp": pygame.time.get_ticks(),
-                "action_name": getattr(action, "name", str(action)),
+            execution_record = dict(outcome) if outcome is not None else {
+                "timestamp": _ticks_ms(),
+                "action_name": action_label(action),
                 "character_id": (
                     getattr(character, "uuid", "unknown") if character else None
                 ),
@@ -1117,19 +1249,18 @@ class ActionResolver:
                     getattr(character, "name", "unknown") if character else None
                 ),
                 "success": success,
-                "character_energy_before": (
-                    getattr(character, "energy", None) if character else None
-                ),
+                "character_energy_before": None,
             }
 
             self.execution_history.append(execution_record)
 
             # Keep history limited to last 1000 actions
             if len(self.execution_history) > 1000:
-                self.execution_history = self.execution_history[-1000:]
+                del self.execution_history[:-1000]
 
         except Exception as e:
             logger.warning(f"Error tracking action execution: {e}")
+            return False
 
     def get_action_analytics(self) -> Dict[str, Any]:
         """Get analytics about action execution performance."""
@@ -1170,8 +1301,6 @@ class ActionResolver:
     def _dict_to_action(self, action_dict: Dict, character=None):
         """Convert dictionary action to Action object."""
         try:
-            from actions import Action
-
             # Extract action information
             name = action_dict.get("name", "Unknown Action")
             energy_cost = action_dict.get("energy_cost", 0)
@@ -1245,11 +1374,11 @@ class ActionResolver:
 class CheckpointManager:
     """Manages automatic game state checkpointing and restoration."""
     
-    def __init__(self, gameplay_controller, checkpoint_dir: str = "saves/checkpoints"):
+    def __init__(self, gameplay_controller: "GameplayController", checkpoint_dir: str = "saves/checkpoints"):
         self.gameplay_controller = gameplay_controller
         self.checkpoint_dir = checkpoint_dir
         self.checkpoint_interval = 300000  # 5 minutes in milliseconds by default
-        self.last_checkpoint_time = 0
+        self.last_checkpoint_time = _ticks_ms()
         self.max_checkpoints = 10  # Keep last 10 checkpoints
         self.checkpoint_history = []
         self.auto_checkpoint_enabled = True
@@ -1270,7 +1399,7 @@ class CheckpointManager:
             return False
         
         time_since_last = current_time - self.last_checkpoint_time
-        return time_since_last >= self.checkpoint_interval
+        return time_since_last >= self.checkpoint_interval and self._world_allows_checkpoint()
     
     def create_checkpoint(self, checkpoint_name: str = None) -> bool:
         """
@@ -1282,13 +1411,15 @@ class CheckpointManager:
         Returns:
             bool: True if checkpoint was created successfully
         """
+        if not self._world_allows_checkpoint():
+            return False
         # Prevent concurrent checkpoint operations using thread-safe lock
         if not self._checkpoint_lock.acquire(blocking=False):
             logger.debug("Checkpoint operation already in progress, skipping")
             return False
         
         try:
-            current_time = pygame.time.get_ticks()
+            current_time = _ticks_ms()
             
             # Generate checkpoint filename with timestamp to ensure uniqueness
             if checkpoint_name is None:
@@ -1302,12 +1433,13 @@ class CheckpointManager:
             # Check if checkpoint already exists in history and warn
             existing = [cp for cp in self.checkpoint_history if cp["path"] == checkpoint_path]
             if existing:
-                logger.warning(f"Checkpoint {checkpoint_name} already exists, updating entry")
-                # Remove the old entry to be replaced
-                self.checkpoint_history = [cp for cp in self.checkpoint_history if cp["path"] != checkpoint_path]
+                logger.warning(f"Checkpoint {checkpoint_name} already exists, attempting replacement")
             
             # Create the checkpoint using the gameplay controller's save method
             if self.gameplay_controller.save_game_state(checkpoint_path):
+                # Keep the previous entry and retention set until the disk commit succeeds.
+                if existing:
+                    self.checkpoint_history = [cp for cp in self.checkpoint_history if cp["path"] != checkpoint_path]
                 # Add to checkpoint history
                 checkpoint_info = {
                     "filename": checkpoint_name,
@@ -1382,6 +1514,8 @@ class CheckpointManager:
         Returns:
             bool: True if restoration was successful
         """
+        if not self._world_allows_checkpoint():
+            return False
         # Prevent concurrent checkpoint operations using thread-safe lock
         if not self._checkpoint_lock.acquire(blocking=False):
             logger.debug("Checkpoint operation already in progress, skipping restore")
@@ -1422,6 +1556,11 @@ class CheckpointManager:
         finally:
             self._checkpoint_lock.release()
     
+    def _world_allows_checkpoint(self):
+        controller = self.gameplay_controller
+        validate = getattr(type(controller), '_validate_live_world', None)
+        return validate is None or validate(controller, actors=True)
+
     def _cleanup_old_checkpoints(self):
         """Remove old checkpoints beyond the maximum limit."""
         try:
@@ -1502,209 +1641,140 @@ class CheckpointManager:
 
 
 class SystemRecoveryManager:
-    """Manages system recovery and fallback strategies."""
+    """Separate clean bootstrap from explicitly safe runtime retry."""
 
-    def __init__(self, gameplay_controller):
+    max_recovery_attempts = 3
+
+    def __init__(self, gameplay_controller: "GameplayController"):
         self.gameplay_controller = gameplay_controller
-        self.recovery_strategies = {}
         self.recovery_attempts = {}
-        self.max_recovery_attempts = 3
-        self.setup_recovery_strategies()
 
-    def setup_recovery_strategies(self):
-        """Define recovery strategies for different system failures."""
-        self.recovery_strategies = {
-            "strategy_manager": self._recover_strategy_manager,
-            "graph_manager": self._recover_graph_manager,
-            "event_handler": self._recover_event_handler,
-            "action_system": self._recover_action_system,
-            "map_controller": self._recover_map_controller,
-            "character_system": self._recover_character_system,
-            "storytelling_system": self._recover_storytelling_system,
-        }
+    def retry_bootstrap(self, system_name):
+        controller = self.gameplay_controller
+        if getattr(controller, '_runtime_graph', None) is not None:
+            return False
+        try:
+            if system_name == 'graph_manager':
+                from tiny_globals import get_global_graph_manager
+                controller.graph_manager = get_global_graph_manager()
+            elif system_name == 'strategy_manager' and controller.graph_manager is not None:
+                controller.strategy_manager = StrategyManager(
+                    graph_manager=controller.graph_manager,
+                    use_llm=controller.config.get('characters', {}).get('use_llm', False),
+                )
+            elif system_name == 'event_handler' and controller.graph_manager is not None:
+                from tiny_storytelling_engine import StorytellingEventHandler
+                controller.event_handler = StorytellingEventHandler(controller.graph_manager)
+            else:
+                return False
+            return getattr(controller, system_name, None) is not None
+        except Exception as error:
+            logger.error("Bootstrap retry for %s failed: %s", system_name, error)
+            return False
 
     def attempt_recovery(self, system_name: str) -> bool:
-        """Attempt to recover a failed system with intelligent retry logic."""
-        try:
-            if system_name not in self.recovery_strategies:
-                logger.error(f"No recovery strategy for system: {system_name}")
-                return False
-
-            # Check recovery attempt limits
-            attempts = self.recovery_attempts.get(system_name, 0)
-            if attempts >= self.max_recovery_attempts:
-                logger.error(f"Max recovery attempts reached for {system_name}")
-                return False
-
-            logger.info(
-                f"Attempting recovery for {system_name} (attempt {attempts + 1})"
-            )
-
-            # Increment attempt counter
-            self.recovery_attempts[system_name] = attempts + 1
-
-            # Execute recovery strategy
-            success = self.recovery_strategies[system_name]()
-
-            if success:
-                logger.info(f"Successfully recovered {system_name}")
-                # Reset attempt counter on success
-                self.recovery_attempts[system_name] = 0
-                return True
-            else:
-                logger.warning(f"Recovery attempt failed for {system_name}")
-                return False
-
-        except Exception as e:
-            logger.error(f"Error during recovery attempt for {system_name}: {e}")
+        """Retry a known-safe draw. Healthy or unavailable systems are not recoveries."""
+        if system_name != 'map_controller':
             return False
-
-    def _recover_strategy_manager(self) -> bool:
-        """Recover the strategy manager system."""
-        try:
-            if not self.gameplay_controller.strategy_manager:
-                self.gameplay_controller.strategy_manager = StrategyManager()
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Strategy manager recovery failed: {e}")
-            return False
-
-    def _recover_graph_manager(self) -> bool:
-        """Recover the graph manager system."""
-        try:
-            if not self.gameplay_controller.graph_manager:
-                from tiny_globals import get_global_graph_manager
-                self.gameplay_controller.graph_manager = get_global_graph_manager()
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Graph manager recovery failed: {e}")
-            return False
-
-    def _recover_event_handler(self) -> bool:
-        """Recover the event handler system."""
-        try:
-            if (
-                not self.gameplay_controller.event_handler
-                and self.gameplay_controller.graph_manager
-            ):
-                from tiny_storytelling_engine import StorytellingEventHandler
-                self.gameplay_controller.event_handler = StorytellingEventHandler(
-                    self.gameplay_controller.graph_manager
-                )
-                
-                # Wire to storytelling system if available
-                if hasattr(self.gameplay_controller, 'storytelling_system') and self.gameplay_controller.storytelling_system:
-                    self.gameplay_controller.event_handler.storytelling_system = self.gameplay_controller.storytelling_system
-                
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Event handler recovery failed: {e}")
-            return False
-
-    def _recover_action_system(self) -> bool:
-        """Recover the action system."""
-        try:
-            if not getattr(self.gameplay_controller, "action_system", None):
-                from actions import ActionSystem
-
-                self.gameplay_controller.action_system = ActionSystem()
-                self.gameplay_controller.action_system.setup_actions()
-                self.gameplay_controller.action_resolver = ActionResolver(
-                    self.gameplay_controller.action_system
-                )
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Action system recovery failed: {e}")
-            # Fallback to basic action resolver
-            self.gameplay_controller.action_resolver = ActionResolver()
-            return False
-
-    def _recover_map_controller(self) -> bool:
-        """Recover the map controller system."""
-        try:
-            if not self.gameplay_controller.map_controller:
-                map_config = self.gameplay_controller.config.get("map", {})
-                self.gameplay_controller.map_controller = MapController(
-                    map_config.get("image_path", "assets/default_map.png"),
-                    map_data={
-                        "width": map_config.get("width", 100),
-                        "height": map_config.get("height", 100),
-                        "buildings": self.gameplay_controller._get_default_buildings(
-                            map_config
-                        ),
-                    },
-                )
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Map controller recovery failed: {e}")
-            return False
-
-    def _recover_character_system(self) -> bool:
-        """Recover the character system."""
-        try:
-            if not self.gameplay_controller.characters:
-                self.gameplay_controller._create_fallback_characters()
-                return len(self.gameplay_controller.characters) > 0
-            return True
-        except Exception as e:
-            logger.error(f"Character system recovery failed: {e}")
-            return False
-
-    def _recover_storytelling_system(self) -> bool:
-        """Recover the storytelling system."""
-        try:
-            if not self.gameplay_controller.storytelling_system and self.gameplay_controller.event_handler:
-                from tiny_storytelling_system import StorytellingSystem
-                self.gameplay_controller.storytelling_system = StorytellingSystem(
-                    self.gameplay_controller.event_handler
-                )
-                
-                # Wire the event handler to forward events to storytelling system
-                if hasattr(self.gameplay_controller.event_handler, 'storytelling_system'):
-                    self.gameplay_controller.event_handler.storytelling_system = self.gameplay_controller.storytelling_system
-                
-                return True
-            return True
-        except Exception as e:
-            logger.error(f"Storytelling system recovery failed: {e}")
-            return False
+        return self.gameplay_controller._retry_recovery_draw()
 
     def get_system_status(self) -> Dict[str, str]:
-        """Get current status of all systems."""
-        status = {}
-        gc = self.gameplay_controller
-
-        status["strategy_manager"] = "healthy" if gc.strategy_manager else "failed"
-        status["graph_manager"] = "healthy" if gc.graph_manager else "failed"
-        status["event_handler"] = "healthy" if gc.event_handler else "failed"
-        status["action_system"] = (
-            "healthy" if getattr(gc, "action_system", None) else "failed"
-        )
-        status["map_controller"] = "healthy" if gc.map_controller else "failed"
-        status["characters"] = "healthy" if gc.characters else "failed"
-        status["storytelling_system"] = "healthy" if getattr(gc, "storytelling_system", None) else "failed"
-
-        return status
-
+        controller = self.gameplay_controller
+        result = {name: 'healthy' if getattr(controller, name, None) is not None else 'failed'
+                  for name in ('strategy_manager', 'graph_manager', 'event_handler', 'action_system',
+                               'map_controller', 'storytelling_system')}
+        result['characters'] = 'healthy' if getattr(controller, 'characters', None) is not None else 'failed'
+        journal = getattr(controller, '_recovery', None)
+        if controller.headless:
+            result['map_controller'] = 'disabled'
+        elif journal is not None and journal.render_incident is not None:
+            result['map_controller'] = 'degraded'
+        return result
 
 
 class GameplayController:
+    _visual_sessions = WeakSet()
+
+    @classmethod
+    def from_actor_snapshot(cls, document, *, time_manager, config=None, memory_mode='basic'):
+        """Build a paused controller for the actor/world stage of portable restoration."""
+        from tiny_actor_restore import restore_actors
+
+        restored = restore_actors(document, time_manager=time_manager, memory_mode=memory_mode)
+        return cls(graph_manager=restored.world.graph, config=config, _restored=restored)
+
+    def capture_actor_snapshot(self, document):
+        """Fill the live actor, relationship and plan sections of a detached v1 document."""
+        from tiny_actor_restore import capture_actors
+
+        return capture_actors(document, self)
+
     def __init__(
-        self, graph_manager: GraphManager = None, config: Dict[str, Any] = None
+        self, graph_manager: GraphManager = None, config: Dict[str, Any] = None, *, _restored=None
     ):
         """Initialize the gameplay controller with improved error handling and configuration."""
-        self.config = config or {}
+        self.config = deepcopy(config or {})
+        planning = self.config.get('planning', {})
+        for key, default in (('action_interval_seconds', 1.), ('retry_cooldown_seconds', 5.)):
+            value = planning.get(key, default)
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f'planning.{key} must be positive and finite')
+        self._action_interval = planning.get('action_interval_seconds', 1.)
+        self._retry_cooldown = planning.get('retry_cooldown_seconds', 5.)
+        for key in ('max_recovery_attempts', 'max_pending_requests'):
+            if type(planning.get(key, 3 if key == 'max_recovery_attempts' else 16)) is not int or planning.get(key, 3 if key == 'max_recovery_attempts' else 16) <= 0:
+                raise ValueError(f'planning.{key} must be a positive integer')
+        self._max_recovery_attempts = planning.get('max_recovery_attempts', 3)
+        self._max_pending_requests = planning.get('max_pending_requests', 16)
+        if _restored is not None and any(
+                len(record['pending']) > self._max_pending_requests for record in _restored.plans.values()):
+            raise SnapshotFormatError('plans: saved queue exceeds controller capacity')
+        self._plan_records = {}
+        self._execution_bindings = None
+        self._planning_time = 0. if _restored is None else _restored.elapsed_seconds
+        self._recovery = RecoveryJournal()
+        self._runtime_graph = None
+        self._legacy_handlerless_events = False
+        self._recovery_export_notice = ''
+        self._request_counter = 0
+        self.plan_request_receipts = deque(maxlen=100)
+        self.headless = bool(self.config.get("headless", False))
+        self._owns_display = self._owns_font = False
+        self._owns_display_surface = False
+        self._temporary_checkpoint_directory = None
+        self.screen = self.clock = self.map_controller = None
+        self.ui_panels = {}
+        self.ui_fonts = {}
         self.initialization_errors = []
         self.running = True
-        self.paused = False
+        self.paused = _restored is not None
         self.time_scale_factor = 1.0 # Added for time scaling
         self._cached_speed_text = None
         self._last_time_scale_factor = None
+        self._minimap_scaled_surface = None
+        self._minimap_cache_key = None
+        self._overview_scaled_surface = None
+        self._overview_cache_key = None
+        performance_config = self.config.get("performance_monitoring", {})
+        history_size = max(10, int(performance_config.get("history_size", 120)))
+        self._frame_time_history = deque(maxlen=history_size)
+        self._stage_timing_history = deque(maxlen=history_size)
+        self._frames_since_performance_log = 0
+        self.performance_metrics = {
+            "enabled": performance_config.get("enabled", True),
+            "history_size": history_size,
+            "log_interval_frames": max(
+                1, int(performance_config.get("log_interval_frames", 120))
+            ),
+            "frames_observed": 0,
+            "last_frame_ms": 0.0,
+            "average_frame_ms": 0.0,
+            "peak_frame_ms": 0.0,
+            "effective_fps": 0.0,
+            "target_frame_time_ms": 0.0,
+            "stage_timings_ms": {},
+            "optimization_suggestions": [],
+        }
 
 
         # Initialize recovery manager
@@ -1712,7 +1782,11 @@ class GameplayController:
         
         # Initialize checkpoint manager for game state persistence
         checkpoint_config = self.config.get("checkpoint", {})
-        checkpoint_dir = checkpoint_config.get("directory", "saves/checkpoints")
+        if (self.headless or _restored is not None) and "directory" not in checkpoint_config:
+            self._temporary_checkpoint_directory = tempfile.TemporaryDirectory(prefix="tiny-village-")
+            checkpoint_dir = self._temporary_checkpoint_directory.name
+        else:
+            checkpoint_dir = checkpoint_config.get("directory", "saves/checkpoints")
         self.checkpoint_manager = CheckpointManager(self, checkpoint_dir)
         
         # Configure checkpointing
@@ -1726,16 +1800,6 @@ class GameplayController:
 
         # Initialize core systems with error handling and recovery
 
-        try:
-            self.strategy_manager = StrategyManager()
-        except Exception as e:
-            logger.error(f"Failed to initialize StrategyManager: {e}")
-            self.strategy_manager = None
-            self.initialization_errors.append("StrategyManager initialization failed")
-            # Attempt immediate recovery
-            self.recovery_manager.attempt_recovery("strategy_manager")
-
-
         # Initialize graph manager if not provided
         if graph_manager is None:
             try:
@@ -1745,10 +1809,23 @@ class GameplayController:
                 logger.error(f"Failed to initialize GraphManager: {e}")
                 self.graph_manager = None
                 self.initialization_errors.append("GraphManager initialization failed")
-                self.recovery_manager.attempt_recovery("graph_manager")
+                self.recovery_manager.retry_bootstrap("graph_manager")
 
         else:
             self.graph_manager = graph_manager
+
+        try:
+            self.strategy_manager = (_restored.strategy_manager if _restored is not None else StrategyManager(
+                graph_manager=self.graph_manager,
+                use_llm=self.config.get("characters", {}).get("use_llm", False),
+            ))
+        except Exception as e:
+            logger.error(f"Failed to initialize StrategyManager: {e}")
+            self.strategy_manager = None
+            self.initialization_errors.append("StrategyManager initialization failed")
+            # Attempt immediate recovery
+            self.recovery_manager.retry_bootstrap("strategy_manager")
+
 
         # Initialize event handler (using narrative-aware handler)
         try:
@@ -1760,7 +1837,7 @@ class GameplayController:
             logger.error(f"Failed to initialize StorytellingEventHandler: {e}")
             self.event_handler = None
             self.initialization_errors.append("StorytellingEventHandler initialization failed")
-            self.recovery_manager.attempt_recovery("event_handler")
+            self.recovery_manager.retry_bootstrap("event_handler")
 
         # Initialize storytelling system and wire to event handler
         try:
@@ -1777,35 +1854,9 @@ class GameplayController:
             self.storytelling_system = None
             self.initialization_errors.append("StorytellingSystem initialization failed")
 
-        # Initialize pygame with error handling
-        try:
-            pygame.init()
-            screen_width = self.config.get("screen_width", 800)
-            screen_height = self.config.get("screen_height", 600)
-            self.screen = pygame.display.set_mode((screen_width, screen_height))
-            pygame.display.set_caption("Tiny Village")
-            self.clock = pygame.time.Clock()
-        except Exception as e:
-            logger.error(f"Failed to initialize pygame: {e}")
-            self.screen = None
-            self.clock = None
-            self.initialization_errors.append("Pygame initialization failed")
-
-        # Initialize the Map Controller with dynamic configuration
-        try:
-            map_config = self.config.get("map", {})
-            self.map_controller = MapController(
-                map_config.get("image_path", "assets/default_map.png"),
-                map_data={
-                    "width": map_config.get("width", 100),
-                    "height": map_config.get("height", 100),
-                    "buildings": self._get_default_buildings(map_config),
-                },
-            )
-        except Exception as e:
-            logger.error(f"Failed to initialize MapController: {e}")
-            self.map_controller = None
-            self.initialization_errors.append("MapController initialization failed")
+        if not self.headless:
+            self._initialize_rendering(None if _restored is None else _restored.world)
+            self._visual_sessions.add(self)
 
         # Initialize ActionResolver
         self.action_resolver = None
@@ -1841,11 +1892,24 @@ class GameplayController:
             },
         }
 
-        # Initialize all game systems
-        self.initialize_game_systems()
+        # Required simulation failures propagate; no substitute Characters.
+        try:
+            if _restored is None:
+                self.initialize_game_systems()
+            else:
+                self._bind_restored_actor_systems(_restored)
+            required = (self.graph_manager, self.strategy_manager, self.event_handler,
+                        self.action_system, self.gametime_manager)
+            if any(service is None for service in required):
+                raise RuntimeError("Required simulation service initialization failed")
+        except Exception:
+            self.close()
+            raise
 
-        # Setup user-driven configuration
-        self.setup_user_driven_configuration()
+        # A bounded headless check must not generate config files or read implicit
+        # user preferences that could re-enable rendering or model services.
+        if not self.headless and _restored is None:
+            self.setup_user_driven_configuration()
 
         # Initialize feature systems (delegate social networks to GraphManager)
         self.implement_achievement_system()
@@ -1857,6 +1921,20 @@ class GameplayController:
         self.initialize_world_events()
         # Initialize modular UI system
         self._init_ui_system()
+        self._runtime_graph = self.graph_manager
+        self._runtime_world_graph = self.graph_manager.G
+        self._runtime_strategy = self.strategy_manager
+        self._runtime_handler = self.event_handler
+        self._runtime_resolver = self.action_resolver
+        self._runtime_actors = {character.uuid: character for character in self.characters.values()}
+        self._runtime_map = self.map_controller
+        self._runtime_time_manager = self.gametime_manager
+        if _restored is None:
+            self.graph_manager.economic_simulation = EconomicSimulation(self.graph_manager)
+        self.economic_simulation = self.graph_manager.economic_simulation
+        self._runtime_economy = self.economic_simulation
+        if _restored is not None:
+            self._install_restored_plans(_restored.plans, _restored.request_counter)
 
         # Log initialization status
         if self.initialization_errors:
@@ -1866,8 +1944,105 @@ class GameplayController:
         else:
             logger.info("GameplayController initialized successfully")
 
+    def _bind_restored_actor_systems(self, restored):
+        from tiny_animation_system import AnimationSystem
+
+        self.action_system = restored.action_system
+        self.action_resolver = ActionResolver(action_system=self.action_system, graph_manager=self.graph_manager)
+        self.gametime_manager = restored.time_manager
+        self.animation_system = AnimationSystem()
+        self.building_manager = restored.world.building_manager
+        self.characters = {actor.uuid: actor for actor in restored.active_actors}
+        self._restored_world = restored.world
+        # Supported relationships are already installed on the candidate graph.
+        self._restored_relationships = restored.relationships
+        self._restored_economy = restored.economy
+        if self.map_controller is not None:
+            for actor in restored.active_actors:
+                actor.position = pygame.Vector2(actor.position)
+            self.map_controller.characters.update(self.characters)
+
+    def _install_restored_plans(self, records, request_counter):
+        for identity, saved in records.items():
+            self._plan_records[identity] = {
+                'actor': saved['actor'], 'accumulator': saved['interval_fraction'] * self._action_interval,
+                'active': saved['active'], 'pending': saved['pending'],
+            }
+        self._request_counter = request_counter
+        self._execution_bindings = (self.graph_manager, self.strategy_manager)
+
+    def _initialize_rendering(self, restored_world=None):
+        """Initialize actual Pygame resources only for visual use."""
+        global pygame, MapController
+        import pygame
+        from tiny_map_controller import MapController
+        try:
+            # Initialize only the subsystems this renderer needs. Top-level
+            # get_init() does not identify independently initialized resources.
+            self._owns_display = not pygame.display.get_init()
+            if self._owns_display:
+                pygame.display.init()
+            self._owns_font = not pygame.font.get_init()
+            if self._owns_font:
+                pygame.font.init()
+            self.screen = pygame.display.get_surface()
+            if self.screen is None:
+                self.screen = pygame.display.set_mode((
+                    self.config.get("screen_width", 800), self.config.get("screen_height", 600)
+                ))
+                self._owns_display_surface = True
+                pygame.display.set_caption("Tiny Village")
+            self.clock = pygame.time.Clock()
+            if restored_world is not None:
+                self.map_controller = MapController.from_restored_world(restored_world)
+                return
+            map_config = self.config.get("map", {})
+            self.map_controller = MapController(
+                map_config.get("image_path"),
+                map_data={"width": map_config.get("width", 100),
+                          "height": map_config.get("height", 100),
+                          "buildings": self._get_default_buildings(map_config)},
+                canvas_size=self.screen.get_size(),
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        """Release owned resources; safe for headless, failed and repeated cleanup."""
+        self.running = False
+        self._clear_plan_execution()
+        self._visual_sessions.discard(self)
+        if pygame is not None:
+            successor = next((session for session in self._visual_sessions
+                              if self.screen is not None and session.screen is self.screen), None)
+            if successor is not None:
+                # The candidate and source hold the same process-wide display and fonts.
+                successor._owns_display |= self._owns_display
+                successor._owns_display_surface |= self._owns_display_surface
+                successor._owns_font |= self._owns_font
+            else:
+                if self._owns_display:
+                    pygame.display.quit()
+                elif self._owns_display_surface and pygame.display.get_surface() is self.screen:
+                    # Restore a host display subsystem that began without a window.
+                    pygame.display.quit()
+                    pygame.display.init()
+                if self._owns_font:
+                    pygame.font.quit()
+        self._owns_display = self._owns_font = False
+        self._owns_display_surface = False
+        self.screen = self.clock = self.map_controller = None
+        self.ui_panels = {}
+        self.ui_fonts = {}
+        if self._temporary_checkpoint_directory is not None:
+            self._temporary_checkpoint_directory.cleanup()
+            self._temporary_checkpoint_directory = None
+
     def _init_ui_system(self):
-        """Initialize the modular UI panel system."""
+        """Initialize UI only for an enabled real renderer."""
+        if self.headless:
+            return
         try:
             # Create UI panels with positions
             self.ui_panels = {
@@ -1969,7 +2144,20 @@ class GameplayController:
         return default_buildings
 
     def _load_buildings_from_file(self, filepath: str) -> List[Dict]:
-        """Load building configuration from external file."""
+        """
+        Load building configuration from external file with comprehensive validation.
+        
+        Supports all building properties including:
+        - Required: name, x, y
+        - Optional: width (default 40), height (default 40), type, length, stories, num_rooms, address, owner, description, door
+        - Additional custom properties are preserved
+        
+        Args:
+            filepath: Path to JSON file containing building definitions
+            
+        Returns:
+            List of building dictionaries ready for instantiation
+        """
         try:
             import json
             import os
@@ -1981,31 +2169,124 @@ class GameplayController:
             with open(filepath, "r") as f:
                 data = json.load(f)
 
+            # Validate JSON structure
+            if not isinstance(data, dict):
+                logger.error(f"Invalid JSON structure in {filepath}: expected object with 'buildings' array")
+                return []
+                
+            if "buildings" not in data:
+                logger.error(f"No 'buildings' array found in {filepath}")
+                return []
+
             buildings = []
-            for building_data in data.get("buildings", []):
-                # Convert to required format
-                building = {
-                    "name": building_data.get("name", "Unknown Building"),
-                    "type": building_data.get("type", "generic"),
-                    "rect": pygame.Rect(
-                        building_data.get("x", 0),
-                        building_data.get("y", 0),
-                        building_data.get("width", 40),
-                        building_data.get("height", 40),
-                    ),
-                }
+            for idx, building_data in enumerate(data.get("buildings", [])):
+                try:
+                    # Validate required fields
+                    required_fields = ["name", "x", "y"]
+                    missing_fields = [f for f in required_fields if f not in building_data]
+                    if missing_fields:
+                        logger.warning(
+                            f"Building at index {idx} missing required fields: {missing_fields}. Skipping."
+                        )
+                        continue
+                    
+                    # Extract and validate coordinates
+                    x = building_data.get("x", 0)
+                    y = building_data.get("y", 0)
+                    width = building_data.get("width", 40)
+                    height = building_data.get("height", 40)
+                    
+                    # Validate numeric values individually so valid fields are preserved
+                    def safe_int(value, default, field_name):
+                        try:
+                            return int(value)
+                        except (ValueError, TypeError) as e:
+                            logger.warning(
+                                f"Invalid value for '{field_name}' in building '{building_data.get('name')}': {e}. "
+                                f"Using default {default}."
+                            )
+                            return default
 
-                # Add any additional properties
-                for key, value in building_data.items():
-                    if key not in ["x", "y", "width", "height"]:
-                        building[key] = value
+                    x = safe_int(x, 0, "x")
+                    y = safe_int(y, 0, "y")
+                    width = safe_int(width, 40, "width")
+                    height = safe_int(height, 40, "height")
+                    
+                    # Validate building type
+                    building_type = building_data.get("type", "building")
+                    valid_types = [
+                        "residential", "house", "commercial", "shop", "social", "tavern",
+                        "crafting", "workshop", "agricultural", "farm", "educational",
+                        "school", "library", "civic", "office", "building"
+                    ]
+                    if building_type not in valid_types:
+                        logger.info(
+                            f"Building '{building_data.get('name')}' has unrecognized type '{building_type}'. "
+                            f"It will use default 'building' interactions."
+                        )
+                    
+                    # Build the building dict
+                    building = {
+                        "name": building_data.get("name", "Unknown Building"),
+                        "type": building_type,
+                        "rect": pygame.Rect(x, y, width, height),
+                    }
 
-                buildings.append(building)
+                    # Add optional properties with validation
+                    optional_properties = {
+                        "length": (int, height),  # Default length to height if not provided
+                        "stories": (int, 1),
+                        "num_rooms": (int, 1),
+                        "address": (str, ""),
+                        "owner": (str, None),
+                        "description": (str, ""),
+                        "door": (dict, None),
+                    }
+                    
+                    for prop, (prop_type, default) in optional_properties.items():
+                        if prop in building_data:
+                            try:
+                                if prop_type == int:
+                                    building[prop] = int(building_data[prop])
+                                elif prop_type == str:
+                                    building[prop] = str(building_data[prop])
+                                else:
+                                    building[prop] = building_data[prop]
+                            except (ValueError, TypeError) as e:
+                                logger.warning(
+                                    f"Invalid value for property '{prop}' in building '{building['name']}': {e}. Using default."
+                                )
+                                building[prop] = default
+                        elif default is not None:
+                            building[prop] = default
+                    
+                    # Preserve any additional custom properties not explicitly handled
+                    excluded_keys = set(
+                        ["x", "y", "width", "height", "name", "type"]
+                        + list(optional_properties.keys())
+                    )
+                    for key, value in building_data.items():
+                        if key not in excluded_keys and key not in building:
+                            building[key] = value
 
+                    buildings.append(building)
+                    logger.debug(f"Successfully loaded building: {building['name']}")
+                    
+                except Exception as e:
+                    logger.warning(
+                        f"Error processing building at index {idx}: {e}. Skipping this building."
+                    )
+                    continue
+
+            logger.info(f"Successfully loaded {len(buildings)} buildings from {filepath}")
             return buildings
 
+        except json.JSONDecodeError as e:
+            logger.error(f"Invalid JSON in file {filepath}: {e}")
+            return []
         except Exception as e:
             logger.error(f"Error loading buildings from file {filepath}: {e}")
+            logger.debug(traceback.format_exc())
             return []
 
     def initialize_game_systems(self):
@@ -2087,7 +2368,7 @@ class GameplayController:
             try:
                 from tiny_building_manager import BuildingManager
                 
-                self.building_manager = BuildingManager()
+                self.building_manager = BuildingManager(live_economy=True)
                 logger.info("Building management system initialized")
                 
                 # Register existing buildings with the manager
@@ -2096,21 +2377,12 @@ class GameplayController:
                         try:
                             # Support both dict-based and instance-based buildings
                             if isinstance(building, dict):
-                                building_id = str(
-                                    building.get("uuid")
-                                    or building.get("name")
-                                    or "unknown"
-                                )
                                 building_type = building.get("type") or "building"
                             else:
-                                uuid_val = getattr(building, "uuid", None)
-                                name_val = getattr(building, "name", None)
-                                type_val = getattr(building, "type", None)
-                                building_id = str(uuid_val or name_val or "unknown")
-                                building_type = type_val or "building"
+                                building_type = getattr(building, "type", None) or "building"
 
                             self.building_manager.register_building(
-                                building_id, building_type
+                                self._production_building_id(building), building_type
                             )
                         except Exception as e:
                             logger.warning(
@@ -2150,10 +2422,7 @@ class GameplayController:
 
             # Log system initialization results
             if system_init_errors:
-                logger.warning(
-                    f"Game systems initialized with {len(system_init_errors)} errors: {system_init_errors}"
-                )
-                self.game_statistics["errors_recovered"] = len(system_init_errors)
+                raise RuntimeError("Required system initialization failed: " + "; ".join(system_init_errors))
             else:
                 logger.info("All game systems initialized successfully")
 
@@ -2165,6 +2434,7 @@ class GameplayController:
             self.events = []
             if not hasattr(self, "action_resolver"):
                 self.action_resolver = ActionResolver()
+            raise RuntimeError("Required character/system initialization failed") from e
 
     def _can_create_characters(self, imported_modules: Dict) -> bool:
         """Check if we have the minimum required modules to create characters."""
@@ -2172,33 +2442,7 @@ class GameplayController:
         return all(module in imported_modules for module in required_for_characters)
 
     def _create_fallback_characters(self):
-        """Create minimal fallback characters when full character creation fails."""
-        try:
-            logger.info("Creating fallback characters")
-            # Create simple character data without complex dependencies
-            fallback_character_data = {
-                "name": "Fallback Villager",
-                "position": pygame.math.Vector2(400, 300),
-                "color": (100, 150, 200),
-                "uuid": "fallback_001",
-                "energy": 80,
-                "health_status": 90,
-                "path": [],
-            }
-
-            # Create a simple character dict (not a full Character object)
-            fallback_char = type("FallbackCharacter", (), fallback_character_data)()
-
-            # Add to systems if they exist
-            if self.map_controller:
-                self.map_controller.characters[fallback_char.uuid] = fallback_char
-            self.characters[fallback_char.uuid] = fallback_char
-
-            logger.info("Fallback character created successfully")
-        except Exception as e:
-            logger.error(f"Even fallback character creation failed: {e}")
-            # Ensure characters dict exists even if empty
-            self.characters = {}
+        raise RuntimeError("Required real character initialization failed; no substitute is installed")
 
     def _create_sample_characters(self, imported_modules: Dict, config: Dict):
         """Create sample characters with dynamic configuration and external file support."""
@@ -2211,6 +2455,9 @@ class GameplayController:
 
         # Get character configuration
         character_count = config.get("count", 4)
+        if not isinstance(character_count, int) or character_count < 0:
+            raise ValueError("Character count must be a nonnegative integer")
+        default_templates = False
         use_custom_data = config.get("use_custom", False)
         characters_file = config.get("characters_file")
 
@@ -2232,6 +2479,7 @@ class GameplayController:
                 character_data_list = config["character_data"]
             else:
                 # Enhanced default character data with more variety
+                default_templates = True
                 character_data_list = [
                     {
                         "name": "Alice Cooper",
@@ -2247,7 +2495,7 @@ class GameplayController:
                         "name": "Bob Wilson",
                         "age": 35,
                         "pronouns": "he/him",
-                        "job": "Blacksmith",
+                        "job": "Craftsman",
                         "recent_event": "Crafted special sword for mayor",
                         "long_term_goal": "Master legendary crafting techniques",
                         "personality": {"conscientiousness": 90, "openness": 60},
@@ -2277,7 +2525,7 @@ class GameplayController:
                         "name": "Erik Thornfield",
                         "age": 27,
                         "pronouns": "he/him",
-                        "job": "Guard",
+                        "job": "Security Guard",
                         "recent_event": "Prevented bandit attack",
                         "long_term_goal": "Establish village militia",
                         "personality": {"conscientiousness": 85, "neuroticism": 30},
@@ -2287,7 +2535,7 @@ class GameplayController:
                         "name": "Fiona Rivers",
                         "age": 39,
                         "pronouns": "she/her",
-                        "job": "Healer",
+                        "job": "Doctor",
                         "recent_event": "Cured mysterious illness",
                         "long_term_goal": "Open medical school",
                         "personality": {"agreeableness": 90, "conscientiousness": 80},
@@ -2295,7 +2543,15 @@ class GameplayController:
                     },
                 ]
 
-        # Limit character creation to requested count
+        if default_templates:
+            templates = character_data_list[:]
+            while len(character_data_list) < character_count:
+                i = len(character_data_list)
+                template = dict(templates[i % len(templates)])
+                template["name"] += f" {i + 1}"
+                character_data_list.append(template)
+        if len(character_data_list) < character_count:
+            raise ValueError("Character data contains fewer entries than the requested count")
         character_data_list = character_data_list[:character_count]
 
         for char_data in character_data_list:
@@ -2310,6 +2566,8 @@ class GameplayController:
                 )
                 continue
 
+        if len(characters) != character_count:
+            raise RuntimeError(f"Required character creation incomplete: {len(characters)}/{character_count}")
         return characters
 
     def _load_characters_from_file(self, filepath: str) -> List[Dict]:
@@ -2555,7 +2813,11 @@ class GameplayController:
                 "name": char_data["name"],
                 "age": char_data.get("age", random.randint(18, 65)),
                 "pronouns": char_data.get("pronouns", "they/them"),
-                "job": char_data.get("job", "Villager"),
+                "physical_appearance": char_data.get("physical_appearance", ""),
+                "physical_beauty": char_data.get("physical_beauty"),
+                "job": char_data.get("job", "Unemployed"),
+                "education_credentials": char_data.get("education_credentials", ()),
+                "job_experience_hours": char_data.get("job_experience_hours"),
                 "health_status": char_data.get(
                     "health_status", random.randint(80, 100)
                 ),
@@ -2581,34 +2843,42 @@ class GameplayController:
                 "gametime_manager": self.gametime_manager,
                 "location": location,
                 "graph_manager": self.graph_manager,
+                "memory_mode": self.config.get("memory", {}).get("mode", "full"),
                 "energy": char_data.get("energy", random.randint(60, 100)),
             }
 
             character = Character(**character_kwargs)
+            character.use_llm_decisions = self.config.get("characters", {}).get("use_llm", False)
             return character
 
         except Exception as e:
             logger.error(
                 f"Failed to create character {char_data.get('name', 'Unknown')}: {e}"
             )
-            logger.error(traceback.format_exc())
-            return None
+            raise RuntimeError(f"Required character {char_data.get('name', 'Unknown')} construction failed") from e
 
     def _register_characters(self, characters: List):
         """Register characters with game systems."""
         for character in characters:
             try:
                 # Add character as a node in the graph
-                if self.graph_manager:
-                    self.graph_manager.add_character_node(character)
-
                 # Add character to map controller with random starting position
                 screen_width = self.config.get("screen_width", 800)
                 screen_height = self.config.get("screen_height", 600)
 
                 start_x = random.randint(50, screen_width - 50)
                 start_y = random.randint(50, screen_height - 50)
-                character.position = pygame.math.Vector2(start_x, start_y)
+                character.position = (
+                    character.location.get_coordinates() if self.headless
+                    else pygame.math.Vector2(start_x, start_y)
+                )
+                if self.graph_manager:
+                    # The private spawn region is registered once, at the same point the renderer starts from.
+                    if not self.headless:
+                        character.location.set_coordinates(*character.position)
+                    self.graph_manager.add_location_node(character.location)
+                    self.graph_manager.add_character_node(character)
+                    self.graph_manager.update_location(character, character.position)
                 character.color = (
                     random.randint(100, 255),
                     random.randint(100, 255),
@@ -2622,8 +2892,7 @@ class GameplayController:
                 self.characters[character.uuid] = character
 
             except Exception as e:
-                logger.error(f"Error registering character {character.name}: {e}")
-                continue
+                raise RuntimeError(f"Required character {character.name} registration failed") from e
         
         # Initialize relationships through GraphManager (single source of truth)
         if self.graph_manager and len(self.characters) > 1:
@@ -2632,27 +2901,31 @@ class GameplayController:
 
     def game_loop(self):
         """Main game loop with configurable frame rate and performance monitoring."""
-        # TODO: Add performance profiling and optimization
+        if self.headless:
+            raise RuntimeError("Headless startup checks use the minimal runner, not the visual game loop")
         # TODO: Add frame rate adjustment based on performance
         # TODO: Add network synchronization for multiplayer
         # TODO: Add mod system integration
         # TODO: Add automated testing hooks
         # TODO: Add real-time configuration updates
 
-        target_fps = self.config.get("target_fps", 60)
+        target_fps = max(1, int(self.config.get("target_fps", 60)))
 
         while self.running:
+            frame_cycle_start = time.perf_counter()
             dt = self.clock.tick(target_fps) / 1000.0 * self.time_scale_factor  # Frame time in seconds with time scale factor
-            # TODO: Add performance monitoring
-            # frame_start_time = time.time()
+            after_tick_time = time.perf_counter()
 
             self.handle_events()
+            after_events_time = time.perf_counter()
             self.update_game_state(dt)
+            after_update_time = time.perf_counter()
             self.render()
+            after_render_time = time.perf_counter()
             
             # Automatic checkpointing
             try:
-                current_time = pygame.time.get_ticks()
+                current_time = _ticks_ms()
                 if self.checkpoint_manager.should_checkpoint(current_time):
                     if self.checkpoint_manager.create_checkpoint():
                         # Only notify on success with low priority
@@ -2661,13 +2934,149 @@ class GameplayController:
                     # Failure notification is handled by CheckpointManager._check_failure_threshold
             except Exception as e:
                 logger.warning(f"Error during automatic checkpointing: {e}")
+            after_checkpoint_time = time.perf_counter()
 
-            # TODO: Add frame time analysis and optimization suggestions
-            # frame_end_time = time.time()
-            # self._analyze_frame_performance(frame_end_time - frame_start_time)
+            stage_timings_ms = {
+                "tick": (after_tick_time - frame_cycle_start) * 1000.0,
+                "events": (after_events_time - after_tick_time) * 1000.0,
+                "update": (after_update_time - after_events_time) * 1000.0,
+                "render": (after_render_time - after_update_time) * 1000.0,
+                "checkpoint": (after_checkpoint_time - after_render_time) * 1000.0,
+            }
+            self._record_performance_sample(
+                (after_checkpoint_time - frame_cycle_start) * 1000.0,
+                stage_timings_ms,
+                target_fps,
+            )
+
+    def _record_performance_sample(
+        self, frame_duration_ms: float, stage_timings_ms: Dict[str, float], target_fps: int
+    ) -> None:
+        """Track rolling frame timings and surface suggestions when performance dips."""
+        if not self.performance_metrics.get("enabled", True):
+            return
+
+        self._frame_time_history.append(frame_duration_ms)
+        self._stage_timing_history.append(stage_timings_ms.copy())
+
+        average_frame_ms = sum(self._frame_time_history) / len(self._frame_time_history)
+        peak_frame_ms = max(self._frame_time_history)
+        averaged_stage_timings = {}
+        if self._stage_timing_history:
+            for stage_name in stage_timings_ms:
+                averaged_stage_timings[stage_name] = sum(
+                    sample.get(stage_name, 0.0) for sample in self._stage_timing_history
+                ) / len(self._stage_timing_history)
+
+        target_frame_time_ms = 1000.0 / max(1, target_fps)
+        self.performance_metrics.update(
+            {
+                "frames_observed": len(self._frame_time_history),
+                "last_frame_ms": frame_duration_ms,
+                "average_frame_ms": average_frame_ms,
+                "peak_frame_ms": peak_frame_ms,
+                "effective_fps": 1000.0 / frame_duration_ms if frame_duration_ms > 0 else 0.0,
+                "target_frame_time_ms": target_frame_time_ms,
+                "stage_timings_ms": averaged_stage_timings,
+                "optimization_suggestions": self._analyze_frame_performance(
+                    average_frame_ms, averaged_stage_timings, target_frame_time_ms
+                ),
+            }
+        )
+        self._frames_since_performance_log += 1
+
+        should_log = (
+            frame_duration_ms > target_frame_time_ms * 1.15
+            and self._frames_since_performance_log
+            >= self.performance_metrics["log_interval_frames"]
+        )
+        if should_log:
+            suggestions = self.performance_metrics["optimization_suggestions"]
+            suggestion_suffix = (
+                f" Suggestions: {'; '.join(suggestions)}" if suggestions else ""
+            )
+            logger.info(
+                "Performance sample: frame %.2fms (avg %.2fms, target %.2fms, fps %.1f).%s",
+                frame_duration_ms,
+                average_frame_ms,
+                target_frame_time_ms,
+                self.performance_metrics["effective_fps"],
+                suggestion_suffix,
+            )
+            self._frames_since_performance_log = 0
+
+    def _analyze_frame_performance(
+        self,
+        average_frame_ms: float,
+        stage_timings_ms: Dict[str, float],
+        target_frame_time_ms: float,
+    ) -> List[str]:
+        suggestions: List[str] = []
+        if average_frame_ms <= 0:
+            return suggestions
+
+        if average_frame_ms > target_frame_time_ms * 1.05:
+            suggestions.append(
+                "Average frame time is above the target budget; profile the dominant stage first."
+            )
+
+        tracked_stage_total = sum(
+            duration for stage, duration in stage_timings_ms.items() if stage != "tick"
+        )
+        if tracked_stage_total <= 0:
+            return suggestions
+
+        dominant_stage = max(
+            (stage for stage in stage_timings_ms if stage != "tick"),
+            key=lambda stage_name: stage_timings_ms.get(stage_name, 0.0),
+            default=None,
+        )
+        if not dominant_stage:
+            return suggestions
+
+        dominant_ratio = stage_timings_ms.get(dominant_stage, 0.0) / tracked_stage_total
+        if dominant_stage == "render" and dominant_ratio >= 0.45:
+            suggestions.append(
+                "Rendering dominates frame time; reduce expensive draw work or visual effects."
+            )
+        elif dominant_stage == "update" and dominant_ratio >= 0.4:
+            suggestions.append(
+                "Game-state updates dominate frame time; profile AI, events, or world updates."
+            )
+        elif dominant_stage == "events" and dominant_ratio >= 0.3:
+            suggestions.append(
+                "Event/input handling is unusually expensive; inspect per-frame event processing."
+            )
+        elif dominant_stage == "checkpoint" and dominant_ratio >= 0.25:
+            suggestions.append(
+                "Checkpoint work is spiking frame cost; consider less frequent or deferred saves."
+            )
+
+        return suggestions
+
+    def get_performance_summary(self) -> Dict[str, Any]:
+        """Expose the latest rolling frame metrics for UI and analytics output."""
+        return {
+            "frames_observed": self.performance_metrics.get("frames_observed", 0),
+            "last_frame_ms": self.performance_metrics.get("last_frame_ms", 0.0),
+            "average_frame_ms": self.performance_metrics.get("average_frame_ms", 0.0),
+            "peak_frame_ms": self.performance_metrics.get("peak_frame_ms", 0.0),
+            "effective_fps": self.performance_metrics.get("effective_fps", 0.0),
+            "target_frame_time_ms": self.performance_metrics.get(
+                "target_frame_time_ms", 0.0
+            ),
+            "stage_timings_ms": dict(
+                self.performance_metrics.get("stage_timings_ms", {})
+            ),
+            "optimization_suggestions": list(
+                self.performance_metrics.get("optimization_suggestions", [])
+            ),
+        }
 
     def handle_events(self):
         """Handle pygame events and user input with improved interaction support."""
+        if self.headless:
+            return
         # TODO: Implement more sophisticated input handling
         # TODO: Add keyboard shortcuts configuration
         # TODO: Add mouse gesture recognition
@@ -2677,9 +3086,15 @@ class GameplayController:
         # TODO: Add customizable key bindings
         # TODO: Add input recording and playback for testing
 
-        for event in pygame.event.get():
+        events = pygame.event.get()
+        if events:
+            self._validate_live_world(actors=True)
+        for event in events:
             if event.type == pygame.QUIT:
                 self.running = False
+            elif self._runtime_halted():
+                if event.type == pygame.KEYDOWN:
+                    self._handle_recovery_key(event)
             elif event.type == pygame.KEYDOWN:
                 self._handle_keydown(event)
             elif event.type == pygame.MOUSEBUTTONDOWN:
@@ -2696,6 +3111,8 @@ class GameplayController:
     
     def _handle_mouse_click(self, event):
         """Enhanced mouse click handling for UI and game interactions."""
+        if self._runtime_halted():
+            return
         try:
             mouse_pos = event.pos
             
@@ -2757,6 +3174,8 @@ class GameplayController:
 
     def _handle_keydown(self, event):
         """Handle keyboard input with configurable key bindings and new features."""
+        if not self._validate_live_world():
+            return self._handle_recovery_key(event)
         # Load key bindings from configuration
         key_bindings = self.config.get(
             "key_bindings",
@@ -2795,7 +3214,7 @@ class GameplayController:
             save_path = "saves/quicksave.json"
             if self.save_game_state(save_path):
                 logger.info(f"Game saved to {save_path}")
-                self.add_event_notification("Game saved", "normal")
+                self.add_event_notification("Partial checkpoint saved", "normal")
             else:
                 logger.error("Failed to save game")
                 self.add_event_notification("Save failed", "high")
@@ -2804,7 +3223,7 @@ class GameplayController:
             save_path = "saves/quicksave.json"
             if self.load_game_state(save_path):
                 logger.info(f"Game loaded from {save_path}")
-                self.add_event_notification("Game loaded", "normal")
+                self.add_event_notification("Partial checkpoint restored", "normal")
             else:
                 logger.error("Failed to load game")
                 self.add_event_notification("Load failed", "high")
@@ -2812,7 +3231,7 @@ class GameplayController:
             # Manual checkpoint
             if self.checkpoint_manager.create_checkpoint("manual_checkpoint"):
                 logger.info("Manual checkpoint created")
-                self.add_event_notification("Checkpoint created", "normal")
+                self.add_event_notification("Partial checkpoint created", "normal")
             else:
                 logger.error("Failed to create checkpoint")
                 self.add_event_notification("Checkpoint failed", "high")
@@ -2820,7 +3239,7 @@ class GameplayController:
             # Restore last checkpoint
             if self.checkpoint_manager.restore_checkpoint(-1):
                 logger.info("Checkpoint restored")
-                self.add_event_notification("Checkpoint restored", "normal")
+                self.add_event_notification("Partial checkpoint restored", "normal")
             else:
                 logger.error("Failed to restore checkpoint")
                 self.add_event_notification("Restore failed", "high")
@@ -2876,7 +3295,7 @@ class GameplayController:
             logger.info("  C - Create checkpoint")
             logger.info("  V - Restore last checkpoint")
             logger.info("  F - Show feature status")
-            logger.info("  F5 - Force system recovery")
+            logger.info("  F5 - Retry a failed map draw when available")
             logger.info("  A - Show analytics")
             logger.info("  M - Toggle mini-map")
             logger.info("  O - Toggle overview mode")
@@ -2924,34 +3343,50 @@ class GameplayController:
         except Exception as e:
             logger.error(f"Error toggling fullscreen: {e}")
 
+    def _handle_recovery_key(self, event):
+        if event.key == pygame.K_ESCAPE:
+            self.running = False
+        elif event.key == pygame.K_d:
+            self.export_recovery_diagnostics()
+
     def _force_system_recovery(self):
-        """Force system recovery attempt for all failed systems."""
+        """F5 is never a world reset and cannot clear a fatal latch."""
+        return self.recovery_manager.attempt_recovery('map_controller')
+
+    def _retry_recovery_draw(self):
+        journal = self._recovery
+        incident = journal.render_incident
+        if (incident is None or self.headless or not self._validate_live_world()
+                or self.screen is None or self.map_controller is None):
+            return False
+        attempts = self.recovery_manager.recovery_attempts
+        count = attempts.get('map_controller', 0)
+        limit = self.recovery_manager.max_recovery_attempts
+        if count >= limit:
+            return False
+        count += 1
+        attempts['map_controller'] = count
         try:
-            logger.info("Forcing system recovery for all systems...")
-            if hasattr(self, "recovery_manager"):
-                system_status = self.recovery_manager.get_system_status()
-                failed_systems = [
-                    name for name, status in system_status.items() if status == "failed"
-                ]
-
-                if failed_systems:
-                    logger.info(
-                        f"Attempting recovery for failed systems: {failed_systems}"
-                    )
-                    recovery_results = {}
-                    for system_name in failed_systems:
-                        success = self.recovery_manager.attempt_recovery(system_name)
-                        recovery_results[system_name] = (
-                            "SUCCESS" if success else "FAILED"
-                        )
-
-                    logger.info(f"Recovery results: {recovery_results}")
-                else:
-                    logger.info("No failed systems detected")
-            else:
-                logger.warning("Recovery manager not available")
-        except Exception as e:
-            logger.error(f"Error during forced system recovery: {e}")
+            self.map_controller.render(self.screen)
+            pygame.display.flip()
+        except WorldIntegrityError as error:
+            self._halt_runtime('presentation', str(error), cause=error)
+            return False
+        except Exception as error:
+            journal.render_incident = self._record_runtime_fault(
+                'presentation', 'optional', 'Map redraw failed', cause=error,
+                incident_id=incident['incident_id'], retry=count,
+                disposition='exhausted' if count >= limit else 'retry_failed',
+            )
+            return False
+        self._record_runtime_fault(
+            'presentation', 'optional', 'Map redraw verified',
+            incident_id=incident['incident_id'], retry=count, disposition='recovered',
+        )
+        journal.render_incident = None
+        attempts.pop('map_controller')
+        self.game_statistics['errors_recovered'] += 1
+        return True
 
     def _show_analytics_info(self):
         """Display analytics information."""
@@ -3011,13 +3446,40 @@ class GameplayController:
                 f"Features: {implemented_features}/{len(feature_status)} implemented"
             )
 
+            performance_summary = self.get_performance_summary()
+            if performance_summary["frames_observed"] > 0:
+                logger.info("Performance:")
+                logger.info(
+                    "  Frame time: %.2fms avg / %.2fms last / %.2fms peak",
+                    performance_summary["average_frame_ms"],
+                    performance_summary["last_frame_ms"],
+                    performance_summary["peak_frame_ms"],
+                )
+                logger.info(
+                    "  Effective FPS: %.1f (target frame budget %.2fms)",
+                    performance_summary["effective_fps"],
+                    performance_summary["target_frame_time_ms"],
+                )
+                if performance_summary["stage_timings_ms"]:
+                    logger.info("  Average stage timings:")
+                    for stage_name, duration_ms in performance_summary[
+                        "stage_timings_ms"
+                    ].items():
+                        logger.info(f"    {stage_name}: {duration_ms:.2f}ms")
+                for suggestion in performance_summary["optimization_suggestions"]:
+                    logger.info(f"  Suggestion: {suggestion}")
+
         except Exception as e:
             logger.error(f"Error showing analytics: {e}")
 
     def _reset_characters(self):
-        """Reset and regenerate characters with improved error handling."""
+        """Explicit legacy reset, never used for automatic recovery."""
+        if not self._validate_live_world(actors=True):
+            return
         try:
             logger.info("Starting character reset...")
+
+            self._clear_plan_execution()
 
             # Clear existing characters safely
             if self.map_controller and hasattr(self.map_controller, "characters"):
@@ -3040,11 +3502,8 @@ class GameplayController:
                         "tiny_items", fromlist=["FoodItem"]
                     ).FoodItem,
                 }
-            except Exception as e:
-                logger.error(
-                    f"Failed to import required modules for character reset: {e}"
-                )
-                self._create_fallback_characters()
+            except Exception as error:
+                self._halt_runtime('reset', 'Character reset could not import its dependencies', cause=error)
                 return
 
             # Create new characters
@@ -3055,28 +3514,314 @@ class GameplayController:
                         required_modules, character_config
                     )
                     self._register_characters(sample_characters)
+                    self._runtime_actors = {actor.uuid: actor for actor in self.characters.values()}
 
                     logger.info(
                         f"Reset complete - {len(self.characters)} new characters created"
                     )
                     self.game_statistics["characters_created"] += len(self.characters)
 
-                except Exception as e:
-                    logger.error(f"Error during character creation in reset: {e}")
-                    self._create_fallback_characters()
+                except Exception as error:
+                    self._halt_runtime('reset', 'Character reset did not complete', cause=error)
             else:
-                logger.warning(
-                    "Cannot create full characters during reset, using fallback"
-                )
-                self._create_fallback_characters()
+                self._halt_runtime('reset', 'Character reset cannot construct real Characters')
 
-        except Exception as e:
-            logger.error(f"Critical error resetting characters: {e}")
-            logger.error(traceback.format_exc())
-            # Ensure we have at least empty character dict
-            self.characters = {}
+        except Exception as error:
+            self._halt_runtime('reset', 'Character reset did not complete', cause=error)
             if self.map_controller and hasattr(self.map_controller, "characters"):
                 self.map_controller.characters = {}
+
+    def _runtime_halted(self):
+        journal = getattr(self, '_recovery', None)
+        return journal is not None and journal.fatal is not None
+
+    def _record_runtime_fault(self, phase, scope, reason, **context):
+        journal = getattr(self, '_recovery', None)
+        if journal is None or journal.fatal is not None:
+            return None
+        if scope == 'world':
+            context.setdefault('disposition', 'halted')
+        incident = journal.record(phase, scope, reason, self._planning_time, **context)
+        logger.log(logging.ERROR if scope == 'world' else logging.WARNING,
+                   'Recovery %s (%s): %s', incident['incident_id'], phase, reason)
+        return incident
+
+    def _halt_runtime(self, phase, reason, *, cause=None, **context):
+        if isinstance(cause, WorldIntegrityError):
+            context.setdefault('event_id', cause.event_id)
+            context.setdefault('event_name', cause.event_name)
+            context.setdefault('settled_events', cause.settled_events)
+        return self._record_runtime_fault(phase, 'world', reason, cause=cause, **context)
+
+    def get_recovery_status(self):
+        """Return detached diagnostic history and the currently safe recovery actions."""
+        journal = self._recovery
+        state = 'trusted'
+        safe_actions = ()
+        if journal.fatal is not None:
+            state, safe_actions = 'halted', ('export_diagnostics', 'quit')
+        elif journal.render_incident is not None:
+            state = 'degraded'
+            if self.recovery_manager.recovery_attempts.get('map_controller', 0) < self.recovery_manager.max_recovery_attempts:
+                safe_actions = ('retry_draw',)
+        return deepcopy({'state': state, 'safe_actions': safe_actions, 'fatal': journal.fatal,
+                         'presentation': journal.render_incident, 'actor': journal.actor_incident,
+                         'history': tuple(journal.history)})
+
+    def get_system_health_report(self) -> Dict[str, Any]:
+        """Return a shareable snapshot of initialization and recovery status.
+
+        A healthy subsystem here means it is initialized, not that its behavior
+        or performance has been independently qualified.
+        """
+        systems = self.recovery_manager.get_system_status()
+        for name in ('gametime_manager', 'animation_system'):
+            systems[name] = 'healthy' if getattr(self, name, None) is not None else 'failed'
+        recovery = self.get_recovery_status()
+        required = ('graph_manager', 'strategy_manager', 'event_handler', 'action_system',
+                    'gametime_manager', 'characters')
+        actor_incident = recovery['actor']
+        actor_unresolved = (actor_incident is not None
+                            and actor_incident['disposition'] not in ('recovered', 'complete'))
+        if recovery['state'] == 'halted' or any(systems[name] == 'failed' for name in required):
+            overall = 'critical'
+        elif (actor_unresolved
+              or any(status in ('failed', 'degraded') for status in systems.values())):
+            overall = 'degraded'
+        else:
+            overall = 'healthy'
+
+        counters = ('actions_executed', 'actions_failed', 'characters_created', 'errors_recovered')
+        statistics = {}
+        for name in counters:
+            value = self.game_statistics.get(name)
+            statistics[name] = value if type(value) is int and value >= 0 else None
+        return {
+            'systems': systems,
+            'overall_health': overall,
+            'character_count': len(self.characters) if self.characters is not None else None,
+            'game_statistics': statistics,
+            'initialization_error_count': len(self.initialization_errors),
+            'recovery': {
+                'state': recovery['state'],
+                'safe_actions': list(recovery['safe_actions']),
+                'actor_incident': actor_incident is not None,
+                'presentation_incident': recovery['presentation'] is not None,
+                'history_count': len(recovery['history']),
+            },
+        }
+
+    @staticmethod
+    def _shareable_configuration_values(config, *, legacy=False):
+        """Validate and copy only values supported by the settings exchange."""
+        if type(config) is not dict or any(type(key) is not str for key in config):
+            raise ValueError('config must be a JSON object')
+        if not legacy:
+            if set(config) - {'target_fps', 'render'}:
+                raise ValueError('config contains unsupported fields')
+            if set(config) != {'target_fps', 'render'}:
+                raise ValueError('config must contain target_fps and render')
+
+        values = {}
+        if 'target_fps' in config:
+            fps = config['target_fps']
+            if type(fps) is not int or fps <= 0:
+                raise ValueError('config.target_fps must be a positive integer')
+            try:
+                float(fps)  # pygame's clock converts this value to a C double.
+            except OverflowError:
+                raise ValueError('config.target_fps is too large for frame timing') from None
+            values['target_fps'] = fps
+
+        if 'render' in config:
+            render = config['render']
+            if type(render) is not dict or any(type(key) is not str for key in render):
+                raise ValueError('config.render must be a JSON object')
+            if not legacy:
+                if set(render) - {'background_color'}:
+                    raise ValueError('config.render contains unsupported fields')
+                if 'background_color' not in render:
+                    raise ValueError('config.render must contain background_color')
+            if 'background_color' in render:
+                color = render['background_color']
+                if (type(color) is not list or len(color) != 3
+                        or any(type(channel) is not int or not 0 <= channel <= 255
+                               for channel in color)):
+                    raise ValueError('config.render.background_color must be an array of three integers from 0 to 255')
+                values['background_color'] = color.copy()
+
+        if not values:
+            raise ValueError('config must contain a supported setting')
+        return values
+
+    def export_configuration(self) -> Dict[str, Any]:
+        """Export detached, validated settings without runtime or environment data."""
+        render = self.config.get('render', {})
+        if type(render) is not dict:
+            raise ValueError('config.render must be a JSON object')
+        color = render.get('background_color', [20, 50, 80])
+        # Python callers may have configured pygame with a tuple; JSON uses arrays.
+        if type(color) is tuple:
+            color = list(color)
+        values = self._shareable_configuration_values({
+            'target_fps': self.config.get('target_fps', 60),
+            'render': {'background_color': color},
+        })
+        return {'version': 1, 'config': {
+            'target_fps': values['target_fps'],
+            'render': {'background_color': values['background_color']},
+        }}
+
+    def import_configuration(self, document: Dict[str, Any]) -> bool:
+        """Apply validated shareable settings, or leave the controller unchanged.
+
+        Version 1 is a strict envelope. Archived version '1.0' may contain
+        other historical fields; only supported fields present there are used.
+        Rejections are logged without including supplied keys or values.
+        """
+        try:
+            if type(document) is not dict or any(type(key) is not str for key in document):
+                raise ValueError('document must be a JSON object')
+            version = document.get('version')
+            if type(version) is int and version == 1:
+                legacy = False
+                if set(document) - {'version', 'config'}:
+                    raise ValueError('document contains unsupported fields')
+            elif type(version) is str and version == '1.0':
+                legacy = True
+            else:
+                raise ValueError('version must be 1 or the archived version 1.0')
+            if 'config' not in document:
+                raise ValueError('document must contain config')
+            values = self._shareable_configuration_values(document['config'], legacy=legacy)
+            if type(self.config) is not dict:
+                raise ValueError('current config must be an object')
+            if ('background_color' in values and 'render' in self.config
+                    and type(self.config['render']) is not dict):
+                raise ValueError('current config.render must be an object')
+        except ValueError as error:
+            logger.warning('Configuration import rejected: %s', error)
+            return False
+
+        if 'target_fps' in values:
+            self.config['target_fps'] = values['target_fps']
+        if 'background_color' in values:
+            self.config.setdefault('render', {})['background_color'] = values['background_color']
+        return True
+
+    def export_recovery_diagnostics(self, filepath=None):
+        """Export failure metadata, never a save or raw prompt/exception contents."""
+        temporary_path = None
+        try:
+            if filepath is None:
+                directory = Path('diagnostics')
+                directory.mkdir(exist_ok=True)
+                filepath = directory / f'recovery-{uuid4()}.json'
+            filepath = Path(filepath)
+            status = self.get_recovery_status()
+            records = [*status['history'], status['fatal'], status['presentation'], status['actor']]
+            for record in {id(record): record for record in records}.values():
+                if record is not None:
+                    record['cause'] = [cause['type'] for cause in record['cause']
+                                       if isinstance(cause, dict)]
+                    if record['scope'] == 'actor':
+                        record['reason'] = 'See affected phase and attempt identifiers'
+            with tempfile.NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=filepath.parent, prefix='.recovery-',
+                delete=False,
+            ) as handle:
+                temporary_path = handle.name
+                json.dump(status, handle, indent=2)
+                handle.write('\n')
+            os.link(temporary_path, filepath)  # Publish the complete file without overwriting.
+            self._recovery_export_notice = f'Diagnostics exported to {filepath}'
+            logger.info('%s', self._recovery_export_notice)
+            return True
+        except (OSError, ValueError, TypeError) as error:
+            self._recovery_export_notice = f'Diagnostics export failed ({type(error).__name__})'
+            logger.warning('%s', self._recovery_export_notice)
+            return False
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    logger.warning('Could not remove temporary recovery report')
+
+    def _assert_live_world(self, *, actors=False):
+        """Check ownership without clearing queues or choosing a replacement."""
+        if self._runtime_halted():
+            raise WorldIntegrityError('The simulation is halted')
+        graph = getattr(self, '_runtime_graph', None)
+        if graph is None:  # Legacy standalone adapters are not initialized sessions.
+            return
+        if (self.graph_manager is not graph or graph.G is not self._runtime_world_graph
+                or graph.world_state.graph is not graph.G):
+            raise WorldIntegrityError('Authoritative graph binding changed')
+        if (self.strategy_manager is not self._runtime_strategy
+                or self.strategy_manager.graph_manager is not graph
+                or self.strategy_manager.goap_planner.graph_manager is not graph):
+            raise WorldIntegrityError('Strategy or GOAP planner binding changed')
+        generator = getattr(self.action_system, 'action_generator', None)
+        if (getattr(generator, 'graph_manager', None) is not graph
+                or self.action_resolver is not self._runtime_resolver
+                or self.action_resolver.graph_manager is not graph
+                or self.action_resolver.action_system is not self.action_system):
+            raise WorldIntegrityError('Action system or resolver binding changed')
+        if self.event_handler is not None:
+            if (self.event_handler is not self._runtime_handler
+                    or self.event_handler.graph_manager is not graph
+                    or self.event_handler.effect_dispatcher.graph_manager is not graph):
+                raise WorldIntegrityError('Event handler binding changed')
+        elif not self._legacy_handlerless_events:
+            raise WorldIntegrityError('Live event handler is unavailable')
+        if (self.gametime_manager is not self._runtime_time_manager
+                or (not self.headless and self.map_controller is not self._runtime_map)):
+            raise WorldIntegrityError('A required live simulation service binding changed')
+        if (self.economic_simulation is not self._runtime_economy
+                or graph.economic_simulation is not self._runtime_economy):
+            raise WorldIntegrityError('Live economy binding changed')
+        if self.characters is None:
+            raise WorldIntegrityError('Live Character registry is unavailable')
+        if actors:
+            present = {}
+            for character in self.characters.values():
+                identity = character.uuid
+                if present.setdefault(identity, character) is not character:
+                    raise WorldIntegrityError('Conflicting registered Character identities')
+                try:
+                    registered = resolve_registered_actor(graph, identity)
+                except (KeyError, ValueError, TypeError, AttributeError) as error:
+                    raise WorldIntegrityError('Registered Character no longer resolves') from error
+                if (self._runtime_actors.get(identity, character) is not character
+                        or character.graph_manager is not graph or registered is not character):
+                    raise WorldIntegrityError('Registered Character binding changed')
+            if (self._runtime_actors.keys() | self._plan_records.keys()) - present.keys():
+                raise WorldIntegrityError('A registered Character was lost from the live registry')
+            self._runtime_actors.update(present)
+
+    def _validate_live_world(self, *, actors=False):
+        if self._runtime_halted():
+            return False
+        try:
+            self._assert_live_world(actors=actors)
+        except Exception as error:
+            reason = str(error) if isinstance(error, WorldIntegrityError) else 'Cannot verify the live world'
+            self._halt_runtime('bindings', reason, cause=error)
+            return False
+        return True
+
+    def _production_buildings(self):
+        if self.map_controller is not None:
+            return getattr(self.map_controller, 'buildings', ())
+        world = getattr(self, '_restored_world', None)
+        return world.buildings.values() if world is not None else ()
+
+    @staticmethod
+    def _production_building_id(building):
+        if isinstance(building, dict):
+            return str(building.get('uuid') or building.get('name') or 'unknown')
+        return str(getattr(building, 'uuid', None) or getattr(building, 'name', None) or 'unknown')
 
     def update_game_state(self, dt):
         """
@@ -3101,26 +3846,42 @@ class GameplayController:
         Args:
             dt (float): Delta time in seconds since last update
         """
+        if self._runtime_halted():
+            return
         # Check if game is paused
         if getattr(self, "paused", False):
             return  # Skip all updates when paused
 
+        if type(dt) not in (int, float) or not math.isfinite(dt) or dt < 0:
+            raise ValueError('Simulation dt must be finite and nonnegative')
+        if not self._validate_live_world(actors=True):
+            return
+        self._sync_execution_bindings()
+        self._planning_time += dt
+        try:
+            self.economic_simulation.advance(self.economic_simulation.elapsed + dt)
+        except WorldIntegrityError as error:
+            self._halt_runtime('economy', str(error), cause=error)
+            return
         update_errors = []
-        systems_to_recover = []
 
         # Robust event-driven strategy update using EventHandler
-        self._process_events_and_drive_strategy(update_errors)
+        try:
+            self._process_events_and_drive_strategy(update_errors)
+        except WorldIntegrityError as error:
+            self._halt_runtime('events', str(error), cause=error)
+        if not self._validate_live_world(actors=True):
+            return
 
         # Update the map controller (handles character movement and pathfinding)
         if self.map_controller:
             try:
                 self.map_controller.update(dt)
             except Exception as e:
-                logger.error(f"Error updating map controller: {e}")
-                update_errors.append("Map controller update failed")
-                systems_to_recover.append("map_controller")
-        elif not self.map_controller:
-            systems_to_recover.append("map_controller")
+                self._halt_runtime('map_update', 'Map movement update failed', cause=e)
+                return
+            if not self._validate_live_world(actors=True):
+                return
 
         # Update character AI and decision making
         for character_id, character in list(self.characters.items()):
@@ -3130,14 +3891,15 @@ class GameplayController:
                     update_errors.append(
                         f"Character {character.name if hasattr(character, 'name') else character_id} update failed"
                     )
-            except Exception as e:
-                logger.error(f"Error updating character {character_id}: {e}")
-                update_errors.append(f"Character {character_id} update failed")
-                continue
-
-        # Check if we have no characters and attempt recovery
-        if not self.characters:
-            systems_to_recover.append("character_system")
+            except WorldIntegrityError as error:
+                self._halt_runtime('actor_update', str(error), cause=error,
+                                   actor_id=str(character.uuid))
+            except Exception as error:
+                self._record_runtime_fault('actor_update', 'actor', 'Character update failed',
+                                           cause=error, actor_id=str(character.uuid))
+                update_errors.append("Character update failed")
+            if not self._validate_live_world(actors=True):
+                return
 
         # Update time manager
         if hasattr(self, "gametime_manager") and self.gametime_manager:
@@ -3145,47 +3907,52 @@ class GameplayController:
                 # Process any scheduled behaviors
                 behaviors = self.gametime_manager.get_scheduled_behaviors()
                 for behavior in behaviors:
-                    try:
-                        behavior.check_calendar()
-                    except Exception as e:
-                        logger.warning(f"Error processing scheduled behavior: {e}")
-            except Exception as e:
-                logger.error(f"Error updating time manager: {e}")
-                update_errors.append("Time manager update failed")
+                    behavior.check_calendar()
+                    # A callback can latch a fatal fault without raising.
+                    if not self._validate_live_world(actors=True):
+                        return
+            except Exception as error:
+                self._halt_runtime('time', 'Scheduled updates did not reach a safe boundary', cause=error)
+                return
 
         # Update animation system
         if hasattr(self, "animation_system") and self.animation_system:
             try:
                 self.animation_system.update(dt)
-            except Exception as e:
-                logger.warning(f"Error updating animation system: {e}")
-                # Animation errors are not critical
+            except WorldIntegrityError as error:
+                self._halt_runtime('animation', 'Animation reported a world integrity fault', cause=error)
+                return
+            except Exception as error:
+                self._record_runtime_fault('animation', 'optional', 'Animation update failed', cause=error)
+            if not self._validate_live_world(actors=True):
+                return
         
         # Update building production and resource management
         if hasattr(self, "building_manager") and self.building_manager:
             try:
-                current_tick = pygame.time.get_ticks()
-                
-                # Process production for all buildings
-                if self.map_controller and hasattr(self.map_controller, 'buildings'):
-                    for building in self.map_controller.buildings:
-                        if isinstance(building, dict):
-                            building_id = str(building.get('uuid', building.get('name', 'unknown')))
-                            building_type = building.get('type', 'building')
-                        else:
-                            # Support Building instances or other objects without .get()
-                            b_uuid = getattr(building, "uuid", None)
-                            b_name = getattr(building, "name", "unknown")
-                            building_id = str(b_uuid or b_name)
-                            building_type = getattr(
-                                building,
-                                "building_type",
-                                getattr(building, "type", "building"),
-                            )
-                        self.building_manager.process_production(building_id, building_type, current_tick)
-            except Exception as e:
-                logger.warning(f"Error updating building manager: {e}")
-                # Building management errors are not critical
+                for building in self._production_buildings():
+                    if isinstance(building, dict):
+                        building_type = building.get('type', 'building')
+                    else:
+                        building_type = getattr(building, 'building_type', getattr(building, 'type', 'building'))
+                    self.building_manager.process_production(
+                        self._production_building_id(building), building_type, self._planning_time)
+                    if not self._validate_live_world(actors=True):
+                        return
+            except Exception as error:
+                self._halt_runtime('production', 'Production update did not reach a safe boundary', cause=error)
+                return
+
+        try:
+            for character in self.characters.values():
+                meal = self.economic_simulation.due_meal(character)
+                if meal is not None:
+                    self._run_selected_action(meal, character, context=ActionAttemptContext('economy:meal'))
+                    if not self._validate_live_world(actors=True):
+                        return
+        except WorldIntegrityError as error:
+            self._halt_runtime('economy', str(error), cause=error)
+            return
 
         # Note: Event processing and strategy update is now handled above in _process_events_and_drive_strategy
         # No need for separate event processing calls
@@ -3193,60 +3960,36 @@ class GameplayController:
         # Update feature systems
         try:
             self._update_feature_systems(dt)
-        except Exception as e:
-            logger.warning(f"Error updating feature systems: {e}")
-
-        # Attempt automatic recovery for failed systems
-        if systems_to_recover:
-            logger.info(
-                f"Attempting automatic recovery for systems: {systems_to_recover}"
-            )
-            for system_name in systems_to_recover:
-                try:
-                    if self.recovery_manager.attempt_recovery(system_name):
-                        logger.info(f"Successfully recovered {system_name}")
-                        if update_errors and system_name in str(update_errors):
-                            self.game_statistics["errors_recovered"] += 1
-                except Exception as e:
-                    logger.error(f"Recovery failed for {system_name}: {e}")
+        except Exception as error:
+            self._halt_runtime('features', 'A shared feature update failed', cause=error)
+            return
+        if not self._validate_live_world(actors=True):
+            return
 
         # Log update errors if any occurred
         if update_errors:
             logger.warning(
                 f"Game state update completed with {len(update_errors)} errors"
             )
-            self.game_statistics["errors_recovered"] += len(
-                [e for e in update_errors if "recovered" in e]
-            )
 
     def _update_feature_systems(self, dt):
         """Update all implemented feature systems."""
-        try:
-            # Update weather system
-            if hasattr(self, "weather_system"):
-                self.implement_weather_system()  # This updates weather state
-
-            # Update social networks (relationship decay/growth)
-            if hasattr(self, "social_networks"):
-                self._update_social_relationships(dt)
-
-            # Update quest system (time-based quest events)
-            if hasattr(self, "quest_system"):
-                self._update_quest_timers(dt)
-
-        except Exception as e:
-            logger.warning(f"Error updating feature systems: {e}")
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return  # No ambient weather, social or quest mutations in the episode.
+        if hasattr(self, "weather_system"):
+            self.implement_weather_system()
+            if not self._validate_live_world(actors=True):
+                return
+        if hasattr(self, "social_networks"):
+            self._update_social_relationships(dt)
+            if not self._validate_live_world(actors=True):
+                return
+        if hasattr(self, "quest_system"):
+            self._update_quest_timers(dt)
 
     def _update_social_relationships(self, dt):
         """Update social relationships over time using GraphManager."""
-        try:
-            if self.graph_manager:
-                # Delegate to GraphManager for social relationship updates
-                self.graph_manager.update_social_relationships(dt)
-            else:
-                logger.warning("GraphManager not available for social relationship updates")
-        except Exception as e:
-            logger.warning(f"Error updating social relationships: {e}")
+        self.graph_manager.update_social_relationships(dt)
 
     def _update_quest_timers(self, dt):
         """Update quest-related timers and generate new quests."""
@@ -3254,7 +3997,11 @@ class GameplayController:
             if not hasattr(self, "quest_system"):
                 return
 
-            current_time = pygame.time.get_ticks()
+            current_time = _ticks_ms()
+            # Collection has no funded gather action in the live economy.
+            playable_types = ("social", "skill") if len(self.characters) > 1 else ("skill",)
+            templates = [template for template in self.quest_system.get("quest_templates", [])
+                         if template.get("type") in playable_types]
 
             # Generate new quests for characters with no active quests
             for char_id in self.characters.keys():
@@ -3268,27 +4015,29 @@ class GameplayController:
                         if current_time - q.get("assigned_time", 0) < 300000
                     ]
 
-                    # Assign new quest if character has none
-                    if (
-                        len(active_quests) == 0 and random.random() < 0.1
-                    ):  # 10% chance per update
-                        template = random.choice(self.quest_system["quest_templates"])
+                    # Preserve unfinished collection data until expiry and keep the
+                    # assignment slot open for a quest that can still be played.
+                    has_playable_quest = any(quest.get("type") in playable_types for quest in active_quests)
+                    if templates and not has_playable_quest and random.random() < 0.1:
+                        template = random.choice(templates)
                         quest = {
-                            "id": f"{char_id}_{current_time}",
+                            "id": str(uuid4()),
                             "name": template["name"],
                             "description": template["description"],
                             "type": template["type"],
                             "progress": 0,
                             "target": 100,
                             "assigned_time": current_time,
+                            "reward": dict(template.get("reward", DEFAULT_QUEST_REWARD)),
                         }
                         active_quests.append(quest)
                         logger.debug(
                             f"Assigned new quest to {self.characters[char_id].name}: {quest['name']}"
                         )
 
-        except Exception as e:
-            logger.warning(f"Error updating quest timers: {e}")
+        except (KeyError, TypeError, ValueError) as error:
+            self._record_runtime_fault('quests', 'optional', 'Quest timer rejected invalid quest data',
+                                       cause=error)
 
     def _update_character(self, character, dt) -> bool:
         """Update a single character with comprehensive error handling."""
@@ -3301,7 +4050,6 @@ class GameplayController:
             # Update character's memory and decision making
             memory_success = self._update_character_memory(character)
             goals_success = self._update_character_goals(character)
-            actions_success = self._execute_character_actions(character)
 
             # Apply weather effects
             weather = getattr(self, "weather_system", None)
@@ -3309,18 +4057,23 @@ class GameplayController:
                 current_weather = weather.get('current_weather')
                 energy_decrease = WEATHER_ENERGY_EFFECTS.get(current_weather, 0) * dt
                 if energy_decrease and hasattr(character, 'energy'):
-                    original_energy = character.energy
-                    character.energy = max(0, character.energy - energy_decrease)
-                    if original_energy > character.energy:
-                        logger.debug(f"{current_weather.title()} weather decreased {character.name}'s energy by {energy_decrease:.2f} to {character.energy:.2f}.")
+                    energy = apply_attribute_change(
+                        character, self.graph_manager, "energy",
+                        lambda current: max(0, current - energy_decrease),
+                    )
+                    logger.debug("%s weather left %s with %.2f energy",
+                                 current_weather.title(), character.name, energy)
+
+            actions_success = self._advance_character_plan(character, dt)
 
             # Character update is successful if at least one component works
             return memory_success or goals_success or actions_success
 
-        except Exception as e:
-            logger.error(
-                f"Critical error updating character {getattr(character, 'name', 'Unknown')}: {e}"
-            )
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            self._record_runtime_fault('actor_update', 'actor', 'Character update failed',
+                                       cause=error, actor_id=str(character.uuid))
             return False
 
     def _update_character_memory(self, character) -> bool:
@@ -3329,8 +4082,11 @@ class GameplayController:
             if hasattr(character, "recall_recent_memories"):
                 character.recall_recent_memories()
                 return True
-        except Exception as e:
-            logger.warning(f"Error updating memory for {character.name}: {e}")
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            self._record_runtime_fault('memory_read', 'optional', 'Character memory read failed',
+                                       cause=error, actor_id=str(character.uuid))
         return False
 
     def _update_character_goals(self, character) -> bool:
@@ -3339,251 +4095,735 @@ class GameplayController:
             if hasattr(character, "evaluate_goals"):
                 goals = character.evaluate_goals()
                 return goals is not None
-        except Exception as e:
-            logger.warning(f"Error evaluating goals for {character.name}: {e}")
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            self._record_runtime_fault('goal_refresh', 'actor', 'Character goal refresh failed',
+                                       cause=error, actor_id=str(character.uuid))
         return False
 
-    def _execute_character_actions(self, character) -> bool:
-        """Execute character actions with error handling and optional LLM decision-making."""
-        try:
-            if not self.strategy_manager:
-                return False
+    def _clear_plan_execution(self):
+        self._plan_records.clear()
+        self._execution_bindings = None
 
-            # Check if character should use LLM decision-making
-            use_llm_decisions = getattr(character, 'use_llm_decisions', False)
-            
-            if use_llm_decisions:
-                # Use comprehensive LLM-based decision making via process_character_turn
-                return self.process_character_turn(character)
+    def _sync_execution_bindings(self):
+        if getattr(self, '_runtime_graph', None) is not None or self._runtime_halted():
+            return  # Live mismatches are evidence, not permission to prune records.
+        bindings = (self.graph_manager, self.strategy_manager)
+        if self._execution_bindings is not None and any(
+                old is not new for old, new in zip(self._execution_bindings, bindings)):
+            self._clear_plan_execution()
+        self._execution_bindings = bindings
+        current = {actor.uuid: actor for actor in self.characters.values()}
+        for identity, record in list(self._plan_records.items()):
+            try:
+                registered = (self.strategy_manager.graph_manager is self.graph_manager and
+                              self.strategy_manager.resolve_actor(identity) is record['actor'])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                registered = False
+            if current.get(identity) is not record['actor'] or not registered:
+                del self._plan_records[identity]
+
+    def _actor_execution_record(self, identifier):
+        if not self._validate_live_world(actors=True):
+            raise WorldIntegrityError('The scheduler is not accepting work')
+        self._sync_execution_bindings()
+        if self.strategy_manager.graph_manager is not self.graph_manager:
+            raise ValueError('Strategy and controller refer to different worlds')
+        actor = self.strategy_manager.resolve_actor(identifier)
+        if getattr(actor, 'graph_manager', None) is not self.graph_manager:
+            raise ValueError('Actor refers to an obsolete world')
+        if not any(registered is actor for registered in self.characters.values()):
+            raise ValueError('Execution actor is not registered with this controller')
+        if actor.uuid not in self._plan_records:
+            self._plan_records[actor.uuid] = {'actor': actor, 'accumulator': 0.,
+                                             'active': None, 'pending': []}
+        return self._plan_records[actor.uuid]
+
+    def _new_execution(self, request=None, *, actions=(), source='sequence', event_origin=None):
+        self._request_counter += 1
+        return {'request': request, 'actions': tuple(actions), 'cursor': 0,
+                'phase': 'READY', 'reason': '', 'arrival': self._request_counter,
+                'event_origin': event_origin, 'revision': 0 if request else 1,
+                'priority': request.priority if request else (1, 0),
+                'source': request.source if request else source, 'excluded': set(),
+                'recoveries': 0, 'failed_action': None, 'blocked_at': 0.,
+                'fingerprint': None}
+
+    def _admit_execution(self, record, execution):
+        request = execution['request']
+        if request is not None:
+            key = self.strategy_manager.request_key(request)
+            for old in [record['active'], *record['pending']]:
+                if old is not None and old['request'] is not None and self.strategy_manager.request_key(old['request']) == key:
+                    # Repeated notifications do not reset failures or grow queues.
+                    old['priority'] = max(old['priority'], execution['priority'])
+                    return False
+        pending = record['pending']
+        if len(pending) >= self._max_pending_requests:
+            lowest = min(item['priority'] for item in pending)
+            if execution['priority'] <= lowest:
+                rejected = execution
             else:
-                # Use traditional strategy manager approach
-                try:
-                    actions = self.strategy_manager.get_daily_actions(character)
-                    if actions:
-                        # Execute first action (simplified approach)
-                        action = actions[0]
-                        
-                        if hasattr(action, 'execute'):
-                            result = action.execute(character=character, graph_manager=self.graph_manager)
-                            if result:
-                                # Update character state after successful action
-                                self._update_character_state_after_action(character, action)
+                rejected = max((item for item in pending if item['priority'] == lowest),
+                               key=lambda item: item['arrival'])
+                pending.remove(rejected)
+            self.plan_request_receipts.append({'request_id': getattr(rejected['request'], 'request_id', None),
+                                              'phase': 'REJECTED_CAPACITY', 'source': rejected['source']})
+            if rejected is execution:
+                return False
+        pending.append(execution)
+        return True
 
-                                # Track successful execution
-                                self.action_resolver.track_action_execution(
-                                    action, character, True
-                                )
-
-                                # Update quest progress if applicable
-                                self._update_quest_progress(character, action)
-                                
-                                # Provide feedback for successful action
-                                action_name = getattr(action, 'name', str(action))
-                                character_name = getattr(character, 'name', 'Character')
-                                self.provide_action_feedback(action_name, True, character_name)
-
-                                return True
-                            else:
-                                logger.warning(f"Action {action.name} execution returned False")
-                                self.action_resolver.track_action_execution(
-                                    action, character, False
-                                )
-                                
-                                # Provide feedback for failed action
-                                action_name = getattr(action, 'name', str(action))
-                                character_name = getattr(character, 'name', 'Character')
-                                self.provide_action_feedback(action_name, False, character_name)
-                                return False
-                        else:
-                            logger.warning(f"Action {action} has no execute method")
-                            self.action_resolver.track_action_execution(action, character, False)
-                            return False
-                    else:
-                        logger.warning(f"No actions available for {character.name}")
-                        return False
-                except Exception as e:
-                    logger.error(f"Error executing action: {e}")
-                    # Try fallback action
-                    fallback_success = self._execute_fallback_action(character)
-                    if hasattr(locals(), 'action'):
-                        self.action_resolver.track_action_execution(
-                            action, character, fallback_success
-                        )
-                    return fallback_success
-
-        except Exception as e:
-            logger.error(f"Critical error executing character actions: {e}")
-            fallback_success = self._execute_fallback_action(character)
-            return fallback_success
-
-    def _execute_fallback_action(self, character) -> bool:
-        """Execute a safe fallback action when normal actions fail."""
-        try:
-            fallback_action = self.action_resolver.get_fallback_action(character)
-            if fallback_action and hasattr(fallback_action, "execute"):
-                result = fallback_action.execute(character=character, graph_manager=self.graph_manager)
-                if result:
-                    logger.info(f"Fallback action executed for {character.name}")
-                    return True
-
-            # If even fallback fails, just update character energy minimally
-            if hasattr(character, "energy"):
-                character.energy = max(
-                    0, character.energy - 1
-                )  # Minimal energy cost for existing
-            return True
-
-        except Exception as e:
-            logger.error(f"Even fallback action failed for {character.name}: {e}")
+    def queue_plan_request(self, request, *, event_origin: EventOrigin | None = None) -> bool:
+        if not self._validate_live_world(actors=True):
             return False
+        if not isinstance(request, PlanRequest):
+            raise TypeError('Expected a goal-bearing PlanRequest')
+        record = self._actor_execution_record(request.actor_uuid)
+        accepted = self._admit_execution(record, self._new_execution(request, event_origin=event_origin))
+        if accepted:
+            record.pop('autonomous_failure', None)
+        return accepted
+
+    def _stage_action_sequence(self, character, actions, *, executable_only=False):
+        if not self._validate_live_world(actors=True):
+            return False
+        record = self._actor_execution_record(character)
+        resolved = []
+        for action in actions:
+            if executable_only:
+                if not callable(getattr(action, 'execute', None)):
+                    raise ValueError('Cannot stage a non-executable action')
+            elif not isinstance(action, Action):
+                action = self.action_resolver.resolve_action(action, record['actor'])
+            if action is None:
+                raise ValueError('Cannot stage an unresolved action')
+            resolved.append(action)
+        if not resolved:
+            return False
+        return self._admit_execution(record, self._new_execution(actions=resolved))
+
+    def get_plan_execution_state(self, character):
+        """Return inspection metadata; never expose mutable scheduler containers."""
+        if not self._validate_live_world(actors=True):
+            identity = str(getattr(character, 'uuid', character))
+            record = next((record for key, record in self._plan_records.items()
+                           if str(key) == identity), None)
+            if record is None:
+                raise ValueError('No retained scheduler state for this actor')
+        else:
+            record = self._actor_execution_record(character)
+        active = record['active']
+        return {'actor_uuid': record['actor'].uuid, 'accumulator': record['accumulator'],
+                'phase': active['phase'] if active else 'IDLE',
+                'goal': active['request'].goal if active and active['request'] else None,
+                'source': active['source'] if active else None,
+                'cursor': active['cursor'] if active else 0,
+                'actions': active['actions'] if active else (),
+                'next_action': (active['actions'][active['cursor']]
+                                if active and active['cursor'] < len(active['actions']) else None),
+                'reason': active['reason'] if active else '',
+                'pending': tuple(item['source'] for item in record['pending'])}
+
+    def _goal_is_satisfied(self, execution, actor):
+        planner = self.strategy_manager.goap_planner
+        return planner._goal_satisfied(execution['request'].goal,
+            planner._planning_snapshot(self.strategy_manager._get_current_state_for_character(actor)))
+
+    def _install_proposal(self, execution):
+        proposal = self.strategy_manager.plan_request(execution['request'],
+            excluded_action_keys=execution['excluded'], failed_action=execution['failed_action'])
+        execution['failed_action'] = None
+        execution['reason'] = proposal.reason
+        if proposal.outcome == 'PLAN':
+            execution.update(actions=proposal.actions, cursor=0, phase='RUNNING',
+                             revision=execution['revision'] + 1)
+        elif proposal.outcome == 'SATISFIED':
+            execution.update(actions=(), cursor=0, phase='COMPLETE')
+        elif proposal.outcome == 'NO_PLAN':
+            self._block_execution(execution)
+        else:
+            execution['phase'] = 'ERROR'
+            self._record_runtime_fault('planning', 'actor', proposal.reason or 'Planning failed',
+                                       actor_id=str(execution['request'].actor_uuid))
+
+    def _block_execution(self, execution):
+        execution['phase'] = 'BLOCKED'
+        execution['blocked_at'] = self._planning_time
+        execution['fingerprint'] = self.strategy_manager.request_fingerprint(execution['request'])
+
+    def _recover_execution(self, execution, *, failed_action=None, failed_key=None, can_search=True):
+        execution['phase'] = 'RECOVERING'
+        execution['recoveries'] += 1
+        if failed_key is not None:
+            execution['excluded'].add(failed_key)
+        execution['failed_action'] = failed_action
+        if execution['recoveries'] >= self._max_recovery_attempts:
+            execution['reason'] = 'Recovery limit reached without verified progress'
+            self._block_execution(execution)
+        elif can_search:
+            self._install_proposal(execution)
+
+    def _social_quest_action(self, character):
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return None
+        quests = getattr(self, "quest_system", {}).get("active_quests", {}).get(character.uuid, [])
+        if not any(isinstance(quest, dict) and quest.get("type") == "social" for quest in quests):
+            return None
+        offer = self.action_resolver.resolve_action("Talk", character)
+        if offer is None:
+            return None
+        return TalkAction(character, offer.target, graph_manager=self.graph_manager)
+
+    def _advance_character_plan(self, character, dt):
+        record = self._actor_execution_record(character)
+        record['accumulator'] += dt
+        interval = self._action_interval
+        if record['accumulator'] < interval and not math.isclose(
+                record['accumulator'], interval, rel_tol=1e-9, abs_tol=0.):
+            return True
+        remainder = record['accumulator'] % interval
+        record['accumulator'] = 0. if math.isclose(remainder, interval, rel_tol=1e-9, abs_tol=0.) else remainder
+        active = record['active']
+        pending = record['pending']
+        if pending:
+            candidate = min(pending, key=lambda item: (tuple(-v for v in item['priority']), item['arrival']))
+            if active is None or active['phase'] in ('COMPLETE', 'ERROR') or candidate['priority'] > active['priority']:
+                pending.remove(candidate)
+                if active is not None and active['phase'] not in ('COMPLETE', 'ERROR'):
+                    # Preserve the goal request and failure epoch, not its stale tail.
+                    if active['request'] is not None:
+                        active.update(actions=(), cursor=0)
+                        if active['phase'] not in ('BLOCKED', 'RECOVERING'):
+                            active['phase'] = 'READY'
+                        pending.append(active)
+                    else:
+                        self.plan_request_receipts.append({
+                            'phase': 'CANCELLED_PREEMPTED', 'source': active['source'],
+                            'actor_uuid': str(character.uuid), 'cursor': active['cursor'],
+                            'remaining_actions': tuple(action_label(action) for action in active['actions'][active['cursor']:])})
+                active = record['active'] = candidate
+        if (active is not None and active['phase'] == 'COMPLETE' and
+                (active['source'] != 'daily' or getattr(character, 'use_llm_decisions', False))):
+            active = record['active'] = None
+        if active is None:
+            if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+                return True
+            if getattr(character, 'use_llm_decisions', False):
+                if record.get('autonomous_failure'):
+                    return True
+                choices = self.strategy_manager.decide_action_with_llm(character)
+                if choices:
+                    success = self._run_selected_action(
+                        choices[0], character, context=ActionAttemptContext('llm'),
+                    )
+                    if not success and not self._runtime_halted():
+                        record['autonomous_failure'] = True
+                    return success
+                return True
+            active = record['active'] = self._new_execution(self.strategy_manager.create_daily_request(character))
+        try:
+            request = active['request']
+            searched = False
+            if request is not None:
+                if self._goal_is_satisfied(active, character):
+                    active['phase'] = 'COMPLETE'
+                    if active['source'] == 'daily' and not pending:
+                        # A conversation commits two actors and an edge through its
+                        # own settlement after the actor-local daily goal is met.
+                        talk = self._social_quest_action(character)
+                        if talk is not None:
+                            return self._run_selected_action(
+                                talk, character, context=ActionAttemptContext('quest:social'),
+                            )
+                    return True
+                if active['phase'] == 'ERROR':
+                    return True
+                if active['phase'] == 'BLOCKED':
+                    if (self._planning_time - active['blocked_at'] < self._retry_cooldown or
+                            self.strategy_manager.request_fingerprint(request) == active['fingerprint']):
+                        return True
+                    active.update(excluded=set(), recoveries=0, phase='RECOVERING', failed_action=None)
+                if active['phase'] == 'COMPLETE':
+                    active.update(actions=(), cursor=0, phase='READY', excluded=set(), recoveries=0)
+                recovering = active['phase'] == 'RECOVERING'
+                if active['phase'] in ('READY', 'RECOVERING'):
+                    self._install_proposal(active)
+                    searched = True
+                    if recovering or active['phase'] != 'RUNNING':
+                        return True
+                keys = self.strategy_manager.candidate_keys(request)
+                tail = active['actions'][active['cursor']:]
+                if (any(self.strategy_manager.action_key(action, character) not in keys for action in tail) or
+                        not self.strategy_manager.goap_planner.validate_plan(character, request.goal, tail)):
+                    self._recover_execution(active, can_search=not searched)
+                    return True
+            if active['phase'] in ('COMPLETE', 'ERROR'):
+                return True
+            if active['cursor'] >= len(active['actions']):
+                if request is None:
+                    active['phase'] = 'COMPLETE'
+                else:
+                    self._recover_execution(active, can_search=not searched)
+                return True
+            action = active['actions'][active['cursor']]
+            verify = None
+            failed_key = None
+            effects = ()
+            if request is not None:
+                strategy = self.strategy_manager
+                planner = strategy.goap_planner
+                failed_key = strategy.action_key(action, character)
+                state = planner._planning_snapshot(strategy._get_current_state_for_character(character))
+                expected = planner._apply_action_effects(action, state, character)
+                _, effects = planner._model_action(action, character, character)
+                attributes = {effect.attribute for effect in effects}
+                food_stock = food_stock_key(action.food_id) if type(action) is EatAction else None
+                def verify():
+                    current_actor = strategy.resolve_actor(character)
+                    actual = planner._planning_snapshot(strategy._get_current_state_for_character(current_actor))
+                    values = self.graph_manager.G.nodes[current_actor]
+                    def compare(value, key, source):
+                        prediction = expected.get(key)
+                        if key == 'coordinates_location' and type(value) is tuple and value == prediction:
+                            return None
+                        if type(value) in (int, float) and math.isclose(
+                            value, prediction, rel_tol=1e-9, abs_tol=1e-9,
+                        ):
+                            return None
+                        return VerificationMismatch(f'{source}: expected {prediction!r}, observed {value!r}')
+
+                    for key in sorted(attributes):
+                        if key == food_stock:
+                            if values.get('inventory') is not current_actor.inventory:
+                                return VerificationMismatch('Graph and Character inventory bindings differ')
+                            mismatch = compare(owned_food_balances(current_actor.inventory).get(key, 0),
+                                               key, 'owned food stock')
+                            if mismatch is not None:
+                                return mismatch
+                            continue
+                        mismatch = compare(actual.get(key), key, f'graph snapshot {key}')
+                        if mismatch is None:
+                            mismatch = compare(getattr(current_actor, key), key, f'object {key}')
+                        if mismatch is not None:
+                            return mismatch
+                        for alias, canonical in _ATTRIBUTE_ALIASES.items():
+                            if canonical == key and alias in values:
+                                mismatch = compare(values[alias], key, f'graph alias {alias} ({key})')
+                                if mismatch is not None:
+                                    return mismatch
+                    return True
+            success = self._run_selected_action(
+                action, character, verify_result=verify, modeled_effects=effects,
+                feedback=request is not None and request.source.startswith('event:'),
+                context=ActionAttemptContext(
+                    source=active['source'], event_origin=active['event_origin'],
+                    request_id=request.request_id if request is not None else None,
+                    goal_name=optional_label(request.goal) if request is not None else None,
+                    execution_id=f"{character.uuid}:{active['arrival']}",
+                    revision=active['revision'], cursor=active['cursor'],
+                    actions=tuple(action_label(step) for step in active['actions']),
+                ),
+            )
+            if not success:
+                if self._runtime_halted():
+                    active.update(phase='ERROR', reason=self._recovery.fatal['reason'])
+                elif request is None:
+                    active.update(phase='ERROR', reason='Sequence action failed')
+                elif self._last_action_result['verification_error']:
+                    active.update(phase='ERROR', reason=self._last_action_result['verification_error'])
+                else:
+                    failure = getattr(self, '_last_runtime_action_fault', None)
+                    if failure is not None:
+                        active['recovery_incident'] = failure['incident_id']
+                    self._recover_execution(active, failed_action=action, failed_key=failed_key,
+                                            can_search=not searched)
+                    if failure is not None:
+                        self._record_runtime_fault(
+                            'planning', 'actor', 'Recovery decision recorded',
+                            actor_id=str(character.uuid), attempt_id=failure['attempt_id'],
+                            incident_id=failure['incident_id'], retry=active['recoveries'],
+                            disposition=active['phase'].lower(),
+                        )
+                return False
+            active['cursor'] += 1
+            incident_id = active.pop('recovery_incident', None)
+            if incident_id is not None:
+                self._record_runtime_fault(
+                    'planning', 'actor', 'Replacement action made verified progress',
+                    actor_id=str(character.uuid), attempt_id=self._last_action_attempt_id,
+                    incident_id=incident_id, retry=active['recoveries'], disposition='recovered',
+                )
+                self.game_statistics['errors_recovered'] += 1
+            active['recoveries'] = 0
+            if request is not None:
+                if self._goal_is_satisfied(active, character):
+                    active['phase'] = 'COMPLETE'
+            else:
+                active['phase'] = 'COMPLETE' if active['cursor'] == len(active['actions']) else 'RUNNING'
+            return True
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            active.update(phase='ERROR', reason=f'{type(error).__name__}: {error}')
+            self._record_runtime_fault('planning', 'actor', 'Execution request failed',
+                                       cause=error, actor_id=str(character.uuid))
+            return False
+
+    def _execute_character_actions(self, character) -> bool:
+        """Compatibility staging hook; simulation time alone dispatches actions."""
+        if self._runtime_halted() or self.strategy_manager is None:
+            return False
+        return self.queue_plan_request(self.strategy_manager.create_daily_request(character))
+
+    def _execute_single_action(self, character, action_data) -> bool:
+        """Resolve and execute one action through the controller pipeline."""
+        if not self._validate_live_world(actors=True):
+            return False
+        try:
+            action = (self.action_resolver.resolve_action(action_data, character)
+                      if self.action_resolver else action_data)
+        except Exception as error:
+            logger.warning("Could not resolve action for %s: %s", character.name, error)
+            return False
+        return self._run_selected_action(action, character)
+
+    def _invoke_action_execute(self, action, character):
+        return invoke_action(action, character, self.graph_manager, legacy_target=character)
+
+    def _run_selected_action(self, action, character=None, *, feedback=False, verify_result=None,
+                             context: ActionAttemptContext | None = None, modeled_effects=()) -> bool:
+        """Invoke exactly once, verify the result, and settle the selected attempt."""
+        if not self._validate_live_world(actors=True):
+            return False
+        context = context if context is not None else ActionAttemptContext('immediate')
+        if character is None:
+            character = getattr(action, "initiator", None)
+        action_name = action_label(action)
+        attempt_id, timestamp = str(uuid4()), _ticks_ms()
+        invoked = False
+        success = False
+        raw_success = None
+        failure_kind = None
+        diagnostic = None
+        verification = 'not_requested' if verify_result is None else 'not_run'
+        verification_error = ''
+        cause = None
+        native = isinstance(action, Action)
+        manager = self.graph_manager
+        if manager is None and native:
+            manager = action.graph_manager
+        if native and character is not None:
+            try:
+                character = resolve_registered_actor(manager, character)
+            except Exception as error:
+                cause = error
+                failure_kind = 'execution_exception'
+                diagnostic = f'{type(error).__name__}: {error}'
+                character = None  # No authoritative actor for this identifier.
+
+        character_id, character_name = actor_identity(character)
+        shifts_before = None
+        if isinstance(action, WorkAction) and character is not None:
+            try:
+                shifts_before = validate_shift_count(manager.get_character_state(character).get('work_shifts_completed', 0))
+            except Exception:
+                pass  # Optional award observation cannot change the action result.
+        observed = {'energy', *(effect.attribute for effect in modeled_effects)}
+        if native and getattr(self, '_runtime_graph', None) is not None:
+            effects = vars(action).get('effects', ())
+            if isinstance(effects, (list, tuple)):
+                for effect in effects:
+                    if not isinstance(effect, dict):
+                        continue
+                    name, targets = effect.get('attribute'), effect.get('targets')
+                    if isinstance(name, str) and isinstance(targets, (list, tuple)) and 'initiator' in targets:
+                        observed.add(_ATTRIBUTE_ALIASES.get(name, name))
+        fields = tuple(sorted(observed))
+        before = self._observe_action_fields(character, manager, fields)
+        if failure_kind is None:
+            try:
+                if not callable(getattr(action, "execute", None)):
+                    failure_kind = 'not_executable'
+                    diagnostic = 'Action has no callable execute method'
+                else:
+                    invoked = True
+                    with capture_attempt_failure() as captured:
+                        raw_success = bool(self._invoke_action_execute(action, character))
+                    success = raw_success
+                    if not success:
+                        failure_kind = 'returned_false'
+                        diagnostic = 'Action returned false'
+                        if captured:
+                            cause = captured[0]
+            except Exception as error:
+                cause = error
+                failure_kind = 'execution_exception'
+                diagnostic = f'{type(error).__name__}: {error}'
+
+        if success and verify_result is not None:
+            try:
+                verified = verify_result()
+                success = bool(verified)
+                verification = 'passed' if success else 'mismatch'
+                if not success:
+                    failure_kind = 'verification_mismatch'
+                    diagnostic = (verified.diagnostic if isinstance(verified, VerificationMismatch)
+                                  else 'Action returned True without its modeled effects')
+            except Exception as error:
+                cause = error
+                success = False
+                verification = 'exception'
+                failure_kind = 'verification_exception'
+                verification_error = diagnostic = f'{type(error).__name__}: {error}'
+        if invoked and native and character is None:
+            # An implicit action can bind its actor even when it fails after
+            # writing. That permits after-state, not a fabricated pre-state.
+            try:
+                bound_actor = getattr(action, 'initiator', None)
+                if bound_actor is not None:
+                    character = resolve_registered_actor(manager, bound_actor)
+                    character_id, character_name = actor_identity(character)
+            except Exception as error:
+                logger.warning('Could not attribute action attempt %s: %s', attempt_id, error)
+        after = self._observe_action_fields(character, manager, fields)
+        observations = pair_observations(fields, before, after)
+        conflict = str(cause) if isinstance(cause, WorldIntegrityError) else None
+        self._last_runtime_action_fault = None
+        if invoked and getattr(self, '_runtime_graph', None) is not None:
+            if getattr(type(character), '_mutate_scalar', None) is not None:
+                # Optional telemetry cannot override an independently verified outcome.
+                required = {effect.attribute for effect in modeled_effects} if verification != 'passed' else ()
+                conflict = conflict or observation_conflict(observations, required=required)
+            try:
+                self._assert_live_world(actors=True)
+            except Exception as error:
+                conflict = conflict or 'Live bindings changed during action execution'
+                cause = cause or error
+        if conflict:
+            if success:
+                failure_kind, verification, diagnostic = 'verification_mismatch', 'mismatch', conflict
+            success = False
+            self._halt_runtime('action', conflict, cause=cause, actor_id=str(character_id) if character_id else None,
+                               attempt_id=attempt_id,
+                               **({'event_id': context.event_origin.occurrence_id,
+                                   'event_name': context.event_origin.name} if context.event_origin else {}))
+        elif failure_kind is not None:
+            self._last_runtime_action_fault = self._record_runtime_fault(
+                'action', 'actor', diagnostic, cause=cause,
+                actor_id=str(character_id) if character_id else None, attempt_id=attempt_id,
+                event_id=context.event_origin.occurrence_id if context.event_origin else None,
+                event_name=context.event_origin.name if context.event_origin else None,
+            )
+        if diagnostic:
+            logger.warning('Action %s failed: %s', action_name, diagnostic)
+        outcome = ActionOutcome(
+            timestamp=timestamp, action_name=action_name,
+            character_id=character_id, character_name=character_name,
+            success=success, returned_success=raw_success, attempt_id=attempt_id,
+            source=context.source, event_origin=context.event_record(), plan=context.plan_record(),
+            verification=verification, failure_kind=failure_kind, diagnostic=diagnostic,
+            character_energy_before=observations['energy']['object']['before'].get('value'),
+            character_energy_after=observations['energy']['object']['after'].get('value'),
+            modeled_effects=tuple({'attribute': e.attribute, 'operation': e.operation, 'change': e.change}
+                                  for e in modeled_effects),
+            observed_fields=observations, observation_status=observation_status(observations, modeled_effects),
+            sink_errors={},
+        )
+        settled_shift = False
+        if success and shifts_before is not None:
+            try:
+                shifts_after = validate_shift_count(manager.get_character_state(character).get('work_shifts_completed', 0))
+                settled_shift = shifts_after == shifts_before + 1
+            except Exception:
+                pass
+        self._settle_action_outcome(outcome, character, action, feedback=feedback, settled_shift=settled_shift)
+        observe_village = getattr(self, '_village_action_observer', None)
+        if observe_village is not None:
+            try:
+                observe_village(outcome)
+            except WorldIntegrityError as error:
+                self._halt_runtime('economy', str(error), cause=error, attempt_id=attempt_id)
+        self._last_action_attempt_id = attempt_id
+        self._last_action_result = {'returned_success': bool(raw_success), 'verified_success': success,
+                                    'verification_error': verification_error}
+        return success
+
+    def _observe_action_fields(self, character, manager, fields):
+        try:
+            return observe_actor_fields(character, manager, fields)
+        except Exception as error:
+            logger.warning('Could not observe action state: %s', error)
+            return {}
+
+    def _settle_action_outcome(self, outcome: ActionOutcome, character, action, *, feedback: bool,
+                               settled_shift: bool = False) -> None:
+        """Credit a settled attempt once. No sink can change its execution result."""
+        success = outcome['success']
+        self._record_action_result(outcome, 'counter', self._increment_action_counter,
+                                   'actions_executed' if success else 'actions_failed')
+        if success and character is not None:
+            self._record_action_result(outcome, 'memory', self._update_character_state_after_action, character, action)
+            error = self._record_action_result(
+                outcome, 'quest', self._update_quest_progress, character, action,
+            )
+            if isinstance(error, WorldIntegrityError):
+                self._halt_runtime('quest', str(error), cause=error,
+                                   attempt_id=outcome['attempt_id'], actor_id=outcome['character_id'])
+            if not self._runtime_halted():
+                self._record_action_result(outcome, 'achievements', award_settled_badges,
+                                           character, self.graph_manager, settled_shift=settled_shift)
+        if feedback:
+            self._record_action_result(outcome, 'feedback', self.provide_action_feedback,
+                                       outcome['action_name'], success, outcome['character_name'])
+        resolver = getattr(self, '_runtime_resolver', None) or self.action_resolver
+        if resolver:
+            self._record_action_result(outcome, 'history', resolver.track_action_execution,
+                                       action, character, success, outcome=outcome)
+
+    def _increment_action_counter(self, counter):
+        self.game_statistics[counter] = self.game_statistics.get(counter, 0) + 1
+
+    @staticmethod
+    def _record_action_result(result, sink, record, *args, **kwargs):
+        failure = None
+        try:
+            if record(*args, **kwargs) is not False:
+                return
+            reason = 'Sink reported failure'
+        except Exception as error:
+            failure = error
+            reason = f'{type(error).__name__}: {error}'
+        result['sink_errors'][sink] = reason[:512]
+        logger.warning("Could not record %s for action attempt %s: %s",
+                       sink, result['attempt_id'], result['sink_errors'][sink])
+        return failure
 
     def _update_character_state_after_action(self, character, action):
-        """Update character state and related systems after action execution with comprehensive tracking."""
+        """Record one memory for a successfully executed action."""
         try:
-            # Track state before updates for comparison (if needed for future features)
-            # initial_state = self._capture_character_state(character)
-
-            # The following direct call to graph_manager.update_character_state is removed.
-            # Action.execute() is now responsible for updating the GraphManager based on action effects.
-            # The method update_character_state was also found to not exist in GraphManager.
-
-            # Update memory system - record the action as a memory
-            # This is controller-level logic, managing how actions translate to memories.
-            if hasattr(character, "add_memory"):
-                try:
-                    memory_text = (
-                        f"Performed action: {getattr(action, 'name', str(action))}"
-                    )
-                    character.add_memory(memory_text)
-                    return True
-                except Exception as e:
-                    logger.warning(f"Error adding memory for {character.name}: {e}")
-                    return False
-            
-            return True  # Success if no memory system available
-                    
-        except Exception as e:
-            logger.warning(f"Error updating character state after action for {character.name}: {e}")
+            description = f"Performed action: {action_label(action)}"
+            create_memory = getattr(character, "create_memory", None)
+            if callable(create_memory):
+                return create_memory(description, None, 0) is not False
+            elif hasattr(character, "add_memory"):
+                return character.add_memory(description) is not False
+        except Exception as error:
+            logger.warning("Error adding action memory for %s: %s", character.name, error)
             return False
+        return True
+
+    @staticmethod
+    def _quest_key(quest):
+        if quest.get("id") is not None:
+            return ("id", quest["id"])
+        return ("legacy", quest.get("type"), quest.get("name"), quest.get("assigned_time"))
+
+    @staticmethod
+    def _quest_reward(quest):
+        from tiny_economic_simulation import credit_cents
+
+        reward = quest.get("reward", DEFAULT_QUEST_REWARD)
+        if not isinstance(reward, dict):
+            raise ValueError("Quest reward must be a mapping")
+        amount = credit_cents(reward.get("credits", 0))
+        satisfaction = reward.get("satisfaction", 0)
+        if type(satisfaction) not in (int, float) or not 0 <= satisfaction < math.inf:
+            raise ValueError("Invalid quest satisfaction reward")
+        return amount, satisfaction
 
     def _update_quest_progress(self, character, action):
-        """Update quest progress based on action execution."""
-        try:
-            if not hasattr(self, "quest_system"):
-                return
-            
-            char_id = getattr(character, 'uuid', getattr(character, 'id', character.name))
-            if char_id not in self.quest_system.get("active_quests", {}):
-                return
-            
-            active_quests = self.quest_system["active_quests"][char_id]
-            action_name = getattr(action, 'name', str(action))
-            
-            # Update quest progress based on action type
-            for quest in active_quests:
-                quest_type = quest.get('type', '')
-                if quest_type == 'collection' and 'gather' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 10)
-                elif quest_type == 'social' and 'talk' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 15)
-                elif quest_type == 'skill' and 'work' in action_name.lower():
-                    quest['progress'] = min(100, quest.get('progress', 0) + 5)
-                
-                # Complete quest if progress reaches target
-                if quest.get('progress', 0) >= quest.get('target', 100):
-                    # Move to completed quests
-                    completed_quests = self.quest_system.get("completed_quests", {})
-                    if char_id not in completed_quests:
-                        completed_quests[char_id] = []
-                    completed_quests[char_id].append(quest)
-                    active_quests.remove(quest)
-                    logger.info(f"Quest '{quest['name']}' completed by {character.name}")
-                    
-        except Exception as e:
-            logger.warning(f"Error updating quest progress for {character.name}: {e}")
+        """Advance qualifying quests from a settled action and pay them once."""
+        if not hasattr(self, "quest_system"):
+            return
+        if getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None:
+            return  # The conserved economy episode has no quest reward funding.
+
+        actor = resolve_registered_actor(self.graph_manager, character)
+        active = self.quest_system.get("active_quests", {}).get(actor.uuid, [])
+        if not active:
+            return
+        increments = {}
+        if isinstance(action, WorkAction):
+            increments["skill"] = 5
+        elif isinstance(action, TalkAction):
+            increments["social"] = 15
+        completed = self.quest_system.setdefault("completed_quests", {}).setdefault(actor.uuid, [])
+        settled = True
+        for quest in tuple(active):
+            try:
+                key = self._quest_key(quest)
+                if any(self._quest_key(row) == key for row in completed):
+                    active.remove(quest)
+                elif quest.get("progress", 0) >= quest.get("target", 100):
+                    # Old checkpoints can contain already-finished active quests.
+                    active.remove(quest)
+                    completed.append(quest)
+                else:
+                    increment = increments.get(quest.get("type"))
+                    if increment is not None and not self._advance_quest(actor, quest, increment, active, completed):
+                        settled = False
+            except WorldIntegrityError:
+                raise
+            except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError) as error:
+                logger.warning("Invalid active quest for %s: %s", actor.name, error)
+                settled = False
+        return settled
+
+    def _advance_quest(self, actor, quest, increment, active, completed):
+        amount, satisfaction = self._quest_reward(quest)
+        target, progress = quest.get("target", 100), quest.get("progress", 0)
+        advanced = min(target, progress + increment)
+        if advanced < target:
+            quest["progress"] = advanced
+            return True
+
+        effects = []
+        if amount:
+            balance = self.graph_manager.G.nodes[actor]["wealth_money"]
+            if type(balance) not in (int, float) or not 0 <= balance < math.inf:
+                raise ValueError("Invalid quest account balance")
+            awarded = Decimal(str(balance)) + Decimal(amount).scaleb(-2)
+            updated = float(awarded)
+            # Allow sub-cent float residue while requiring the intended cent delta.
+            if (not balance < updated < math.inf
+                    or abs(Decimal(str(updated)) - awarded) >= Decimal("0.005")):
+                raise ValueError("Quest balance change is not representable")
+            effects.append({"targets": ["initiator"], "attribute": "wealth_money",
+                            "change_value": f"set:{updated}"})
+        if satisfaction:
+            effects.append({"targets": ["initiator"], "attribute": "current_satisfaction",
+                            "change_value": satisfaction})
+        if effects:
+            payout = Action("Quest reward", [], effects, graph_manager=self.graph_manager)
+            if not payout.execute_atomic_for_actor(actor, self.graph_manager):
+                return False
+        quest["progress"] = advanced
+        quest["reward_paid"] = True
+        active.remove(quest)
+        completed.append(quest)
+        logger.info("Quest %r completed by %s", quest.get("name"), actor.name)
+        return True
+
+    def _retain_paid_quests(self, quests):
+        """A partial checkpoint leaves live balances in place, including past awards."""
+        for actor_id, live_rows in self.quest_system.get("completed_quests", {}).items():
+            paid = {self._quest_key(row): row for row in live_rows if row.get("reward_paid") is True}
+            if not paid:
+                continue
+            completed = quests["completed_quests"].setdefault(actor_id, [])
+            completed[:] = [row for row in completed if self._quest_key(row) not in paid]
+            completed.extend(paid.values())
+            active = quests["active_quests"].get(actor_id, [])
+            active[:] = [row for row in active if self._quest_key(row) not in paid]
 
     def process_character_turn(self, character) -> bool:
-        """
-        Process a character's turn using LLM-driven decision making.
-        
-        This method integrates:
-        1. PromptBuilder to create contextual decision prompts
-        2. GOAP system for intelligent action planning  
-        3. LLM communication via TinyBrainIO
-        4. OutputInterpreter to parse LLM responses
-        5. Action execution and tracking
-        
-        Args:
-            character: Character object to process turn for
-            
-        Returns:
-            bool: True if turn processed successfully, False otherwise
-        """
-        try:
-            from tiny_prompt_builder import PromptBuilder
-            from tiny_brain_io import TinyBrainIO
-            from tiny_output_interpreter import OutputInterpreter
-            from tiny_goap_system import GOAPPlanner
-            
-            logger.info(f"Processing LLM-driven turn for {character.name}")
-            
-            # Step 1: Initialize LLM components with error handling
-            prompt_builder = None
-            brain_io = None
-            output_interpreter = None
-            goap_planner = None
-            
-            try:
-                # Initialize PromptBuilder with memory manager if available
-                memory_manager = getattr(self, 'memory_manager', None)
-                prompt_builder = PromptBuilder(character, memory_manager)
-                
-                # Initialize output interpreter
-                output_interpreter = OutputInterpreter(self.graph_manager)
-                
-                # Initialize GOAP planner
-                goap_planner = GOAPPlanner(self.graph_manager)
-                
-                # Initialize LLM brain - use fallback if not available
-                try:
-                    brain_io = TinyBrainIO("alexredna/TinyLlama-1.1B-Chat-v1.0-reasoning-v2")
-                except Exception as e:
-                    logger.warning(f"Could not initialize LLM brain: {e}. Using fallback decision making.")
-                    brain_io = None
-                    
-            except ImportError as e:
-                logger.warning(f"LLM components not available: {e}. Falling back to basic actions.")
-                return self._execute_fallback_character_action(character)
-                
-            # Step 2: Get available actions from strategy manager and GOAP
-            potential_actions = []
-            try:
-                if self.strategy_manager:
-                    # Get actions from strategy manager
-                    strategy_actions = self.strategy_manager.get_daily_actions(character)
-                    potential_actions.extend(strategy_actions or [])
-                    
-                # Get additional actions from GOAP planner if available
-                if goap_planner:
-                    goap_actions = goap_planner.get_available_actions(character)
-                    potential_actions.extend(goap_actions or [])
-                    
-                # Ensure we have at least some basic actions
-                if not potential_actions:
-                    potential_actions = self._get_basic_fallback_actions(character)
-                    
-            except Exception as e:
-                logger.warning(f"Error getting potential actions: {e}")
-                potential_actions = self._get_basic_fallback_actions(character)
-
-            # For now, use fallback action since full LLM integration is complex
-            # This can be expanded later with full LLM processing logic
-            return self._execute_fallback_character_action(character)
-                
-        except Exception as e:
-            logger.error(f"Critical error in process_character_turn for {getattr(character, 'name', 'Unknown')}: {e}")
-            # Final fallback to basic action
-            return self._execute_fallback_character_action(character)
+        """Compatibility entry point: observe/stage; never bypass simulation cadence."""
+        if not self._validate_live_world(actors=True):
+            return False
+        self._actor_execution_record(character)
+        return True
 
     def _update_social_networks_from_event(self, event_name):
         """Update social networks based on social events using GraphManager."""
@@ -3613,89 +4853,33 @@ class GameplayController:
             logger.warning(f"Error updating social networks from event: {e}")
 
     def _update_economic_state_from_event(self, event_name):
-        """Update economic state based on economic events."""
-        try:
-            # Update character wealth and village economic activity
-            for character in self.characters.values():
-                if hasattr(character, 'wealth_money'):
-                    if 'market' in event_name.lower():
-                        # Market events boost everyone's wealth slightly
-                        character.wealth_money += random.randint(1, 5)
-                    elif 'trade' in event_name.lower():
-                        # Trade events have bigger economic impact
-                        character.wealth_money += random.randint(5, 15)
-                        
-        except Exception as e:
-            logger.warning(f"Error updating economic state from event: {e}")
+        """Compatibility notification hook. Event names do not settle transactions."""
 
     def _apply_strategy_to_character(self, character, strategy):
-        """Apply a strategy decision to a character."""
-        try:
-            # If strategy is a single action, execute it
-            if hasattr(strategy, 'execute'):
-                success = self._execute_single_action(character, strategy)
-                logger.debug(f"Applied strategy action {strategy.name} to {character.name}: {'success' if success else 'failed'}")
-                
-            # If strategy is a list of actions, execute them
-            elif isinstance(strategy, list):
-                for action in strategy:
-                    if hasattr(action, 'execute'):
-                        success = self._execute_single_action(character, action)
-                        logger.debug(f"Applied strategy action {action.name} to {character.name}: {'success' if success else 'failed'}")
-                        
-            # If strategy is a decision object with actions
-            elif hasattr(strategy, 'actions'):
-                for action in strategy.actions:
-                    success = self._execute_single_action(character, action)
-                    logger.debug(f"Applied strategy action from decision to {character.name}: {'success' if success else 'failed'}")
-                    
-        except Exception as e:
-            logger.warning(f"Error applying strategy to character {character.name}: {e}")
+        """Stage legacy sequences while preserving typed decision dispatch/order."""
+        if isinstance(strategy, PlanRequest):
+            return self.queue_plan_request(strategy)
+        if isinstance(strategy, PlanProposal):
+            return self.queue_plan_request(strategy.request)
+        if isinstance(strategy, dict) and 'type' in strategy:
+            decision = dict(strategy)
+            decision.setdefault('character_id', character)
+            return self.apply_decision(decision, None)
+        actions = strategy if isinstance(strategy, (list, tuple)) else getattr(strategy, 'actions', (strategy,))
+        chunk = []
+        admitted = False
+        for action in actions:
+            if isinstance(action, (PlanRequest, PlanProposal)) or (isinstance(action, dict) and 'type' in action):
+                if chunk:
+                    admitted = self._stage_action_sequence(character, chunk) or admitted
+                    chunk = []
+                admitted = self._apply_strategy_to_character(character, action) or admitted
+            else:
+                chunk.append(action)
+        if chunk:
+            admitted = self._stage_action_sequence(character, chunk) or admitted
+        return admitted
 
-    def render(self):
-        """Render all game elements with configurable quality and effects."""
-        # TODO: Add render quality settings (low, medium, high, ultra)
-        # TODO: Add dynamic resolution scaling based on performance
-        # TODO: Add anti-aliasing options
-        # TODO: Add post-processing effects (bloom, shadows, etc.)
-        # TODO: Add level-of-detail (LOD) system for distant objects
-        # TODO: Add particle effects system
-        # TODO: Add lighting and shadow system
-        # TODO: Add weather and atmospheric effects
-        # TODO: Add screenshot and video recording functionality
-        # TODO: Add VR/AR rendering support
-
-        # Get render configuration
-        render_config = self.config.get("render", {})
-        background_color = render_config.get("background_color", (0, 0, 0))
-        enable_vsync = render_config.get("vsync", True)
-
-        # Clear the screen with configurable background
-        self.screen.fill(background_color)
-
-        # Check if overview mode is active
-        if getattr(self, "_overview_mode", False):
-            # Render overview mode instead of normal view
-            self._render_overview()
-        else:
-            # Render the map and game world normally
-            if self.map_controller:
-                try:
-                    self.map_controller.render(self.screen)
-                except Exception as e:
-                    logger.error(f"Error rendering map: {e}")
-                    # TODO: Add fallback rendering for when map fails
-
-            # Render UI elements
-            self._render_ui()
-
-        # TODO: Add render effect layers (lighting, particles, post-processing)
-
-        # Flip the display to show the updated frame
-        if enable_vsync:
-            pygame.display.flip()
-        else:
-            pygame.display.update()
     def _render_ui(self):
         """Render user interface elements using the modular panel system."""
         try:
@@ -3721,8 +4905,28 @@ class GameplayController:
             panel = self.ui_panels.get(panel_name)
             if panel and panel.visible:
                 # Update panel position if needed
-                if panel.position[1] != current_y and getattr(panel, 'auto_position', True):
-                    panel.position = (panel.position[0], current_y)
+                if getattr(panel, 'auto_position', True):
+                    x, y = panel.position[0], current_y
+                    if panel_name == 'selected_character':
+                        x = panel._stacked_x = getattr(panel, '_stacked_x', x)
+                        char = getattr(self.map_controller, 'selected_character', None)
+                        rows = _personal_badge_rows(char)
+                        if rows:
+                            tiny = self.ui_fonts.get('tiny') or pygame.font.Font(None, 16)
+                            small = self.ui_fonts.get('small') or pygame.font.Font(None, 18)
+                            help_panel = self.ui_panels.get('instructions')
+                            bottom = (self.screen.get_height() - INSTRUCTIONS_BOTTOM_MARGIN
+                                      if help_panel and help_panel.visible else self.screen.get_height())
+                            needed = small.get_height() + 2 + len(rows) * (tiny.get_height() + 1)
+                            right_x = self.screen.get_width() // 2
+                            badge_width = max(tiny.size(row)[0] for row in rows)
+                            if y + needed > bottom and right_x + badge_width + 10 <= self.screen.get_width():
+                                notices = self.ui_panels.get('event_notifications')
+                                count = len(notices.notification_queue) if notices and notices.visible else 0
+                                notice_bottom = (notices.position[1] + 12 + (1 + 2 * count) * (small.get_height() + 2)
+                                                 if count else 0)
+                                x, y = right_x, max(10, notice_bottom + PANEL_SPACING)
+                    panel.position = (x, y)
                 
                 # Render panel and update y position
                 height = panel.render(self.screen, self, self.ui_fonts)
@@ -3750,7 +4954,7 @@ class GameplayController:
     def _render_legacy_ui(self):
         """Legacy UI rendering method for fallback."""
         try:
-
+ 
             # TODO: Implement modular UI system with panels
             # TODO: Add character relationship visualization
             # TODO: Add village statistics dashboard
@@ -3802,28 +5006,13 @@ class GameplayController:
             logger.error(f"Even minimal UI rendering failed: {e}")
 
     def _execute_fallback_character_action(self, character) -> bool:
-        """Execute a simple fallback action when LLM decision making fails."""
-        try:
-            # Try to get actions from strategy manager
-            if self.strategy_manager:
-                actions = self.strategy_manager.get_daily_actions(character)
-                if actions and len(actions) > 0:
-                    action = actions[0]
-                    if hasattr(action, 'execute'):
-                        return action.execute()
-            
-            # Simple energy restoration as ultimate fallback
-            if hasattr(character, 'energy'):
-                character.energy = min(100, character.energy + 5)
-                logger.debug(f"Applied basic rest to {character.name}")
-                return True
-            
-            return True  # Success by default
-            
-        except Exception as e:
-            logger.warning(f"Even fallback action failed for {character.name}: {e}")
+        """Stage a real fallback choice; never mutate energy or fabricate success."""
+        actions = self.strategy_manager.get_daily_actions(character) if self.strategy_manager else ()
+        if not actions:
+            logger.warning('No actions available for %s', character.name)
             return False
-    
+        return self._stage_action_sequence(character, actions[:1])
+
     def _get_basic_fallback_actions(self, character):
         """Get basic fallback actions when no other actions are available."""
         try:
@@ -3834,8 +5023,8 @@ class GameplayController:
             if hasattr(character, 'energy') and character.energy < 50:
                 actions.append({"name": "Rest", "cost": 0, "energy_gain": 10})
             
-            if hasattr(character, 'hunger_level') and character.hunger_level > 7:
-                actions.append({"name": "Eat", "cost": 0, "hunger_reduction": 3})
+            if hasattr(character, 'hunger_level') and character.hunger_level > 70:
+                actions.append({"name": "Eat", "cost": 0, "hunger_reduction": 30})
             
             # Always add a basic action as final fallback
             actions.append({"name": "Idle", "cost": 0, "energy_cost": 1})
@@ -3848,22 +5037,16 @@ class GameplayController:
             return []
 
     def _process_events_and_drive_strategy(self, update_errors):
-        """
-        Robust event processing and strategy driving using EventHandler.check_events().
-        
-        This method replaces the previous insufficient _process_pending_events and
-        consolidates all event-driven strategy logic into a single, comprehensive approach.
-        
-        Args:
-            update_errors (list): List to append any errors encountered during processing
-        """
+        """Process one EventHandler batch and stage requests for its successful events."""
+        if self._runtime_halted():
+            return
         if not self.event_handler:
             # Fallback to basic event processing for legacy compatibility
             self._process_basic_events_fallback(update_errors)
             return
 
         try:
-            # Step 0: Forward any locally queued events to the EventHandler so check_events sees them
+            # Forward locally queued events before the handler polls for them.
             if self.events:
                 remaining_events = []
                 for event in list(self.events):
@@ -3872,7 +5055,11 @@ class GameplayController:
                             self.event_handler.add_event(event)
                         else:
                             remaining_events.append(event)
+                    except WorldIntegrityError:
+                        raise
                     except Exception as e:
+                        if getattr(self, '_runtime_graph', None) is not None:
+                            raise WorldIntegrityError('Event forwarding did not reach a safe boundary') from e
                         logger.warning(
                             f"Failed to forward event {getattr(event, 'name', str(event))} to handler: {e}"
                         )
@@ -3880,148 +5067,186 @@ class GameplayController:
                         remaining_events.append(event)
                 self.events = remaining_events
 
-            # Step 1: Check for events using EventHandler - this is the primary driver
-            events = []
+            village = getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None
+            if village:
+                event_results, successful = self.event_handler.process_events_with_receipts(
+                    current_time=VILLAGE_START + timedelta(minutes=5 * self._planning_time),
+                    verify_world=self._assert_event_world,
+                )
+            elif getattr(self, '_runtime_graph', None) is not None:
+                event_results, successful = self.event_handler.process_events_with_receipts(
+                    verify_world=self._assert_event_world,
+                )
+            else:
+                event_results, successful = self.event_handler.process_events_with_receipts()
+            for event_id, name, error in getattr(self.event_handler, 'last_dispatch_failures', ()):
+                self._record_runtime_fault('events', 'event', 'Event occurrence rejected',
+                                           cause=error, event_id=event_id, event_name=name)
+            failures = event_results["failed_events"]
+            if failures:
+                logger.warning("Some events failed processing: %s", failures)
+                update_errors.append(f"Event processing failures: {len(failures)}")
+
+            events = self._normalize_and_prioritize_events(successful, update_errors, prioritize=False)
+            if successful:
+                self._apply_event_consequences(
+                    events, event_results, update_errors, successful_only=True,
+                )
+            if not village:
+                self._stage_event_requests(events, update_errors)
+                self._generate_dynamic_events(update_errors)
+            
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            if getattr(self, '_runtime_graph', None) is not None:
+                self._halt_runtime('events', 'Event processing did not reach a safe boundary',
+                                   cause=error)
+            else:
+                update_errors.append(f"Event-driven strategy system failure: {error}")
+
+    def _assert_event_world(self):
+        try:
+            self._assert_live_world(actors=True)
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            raise WorldIntegrityError('Cannot verify the world during event dispatch') from error
+
+    def _stage_event_requests(self, events, update_errors, *, route: str = 'handler_receipt'):
+        """Admit explicit actors only, without letting one bad reference stop the rest."""
+        if self.strategy_manager is None:
+            return
+        for event in events:
+            read = event.get if isinstance(event, dict) else lambda key, default=None: getattr(event, key, default)
+            event_type = read('_normalized_event_type', DEFAULT_EVENT_TYPE)
+            name = read('name') or event_type
+            origin = EventOrigin(str(uuid4()), str(name), event_type, route)
+
+            def reject_actor(subject, error):
+                logger.warning("Event %r rejected actor %r: %s", name, getattr(subject, "uuid", subject), error)
+                update_errors.append("Event actor resolution failed")
+
             try:
-                events = self.event_handler.check_events()
-                logger.debug(f"EventHandler found {len(events)} events to process")
-            except Exception as e:
-                logger.warning(f"Error checking events via EventHandler: {e}")
-                update_errors.append("Event checking failed")
+                requests = self.strategy_manager.create_event_requests(
+                    [event], on_invalid_subject=reject_actor,
+                )
+            except WorldIntegrityError:
+                raise
+            except Exception as error:
+                logger.warning("Could not build strategy for event %r: %s", name, error)
+                update_errors.append("Strategy request failed")
+                continue
+
+            for request in requests:
+                try:
+                    self.queue_plan_request(request, event_origin=origin)
+                except (AttributeError, KeyError, TypeError, ValueError) as error:
+                    reject_actor(request.actor_uuid, error)
+
+    def _normalize_and_prioritize_events(self, events, update_errors, *, prioritize=True):
+        """Normalize events; live success receipts already have their effect order."""
+        normalized = []
+        for event in events:
+            try:
+                normalized.append(normalize_event(event))
+            except (AttributeError, TypeError, ValueError, OverflowError) as error:
+                logger.warning("Failed to normalize event %r: %s", event, error)
+                update_errors.append("Event normalization failed")
+        if prioritize:
+            normalized.sort(key=event_priority_key)
+        return normalized
+
+    def _apply_event_consequences(self, events, event_results, update_errors, *, successful_only=False):
+        """Apply lightweight event consequences and dispatch bookkeeping by event type."""
+        try:
+            if not hasattr(self, "game_state") or self.game_state is None:
+                self.game_state = {}
+            if not hasattr(self, "game_statistics") or self.game_statistics is None:
+                self.game_statistics = {}
+
+            processed_events = event_results.get("processed_events", []) if isinstance(event_results, dict) else []
+            processed_count = len(processed_events)
+            if processed_count:
+                self.game_statistics["events_processed"] = self.game_statistics.get("events_processed", 0) + processed_count
+            elif isinstance(event_results, dict) and (
+                "processed_events" not in event_results or not event_results["processed_events"]
+            ):
                 return
 
-            # Step 2: Process events if any were found
-            if events:
-                try:
-                    # Let EventHandler process the events and their effects
-                    event_results = self.event_handler.process_events()
-                    logger.debug(f"EventHandler processed events: {len(event_results.get('processed_events', []))} successful")
-                    
-                    # Handle event processing results
-                    if event_results.get('failed_events'):
-                        logger.warning(f"Some events failed processing: {event_results['failed_events']}")
-                        update_errors.append(f"Event processing failures: {len(event_results['failed_events'])}")
-                        
-                except Exception as e:
-                    logger.warning(f"Error processing events: {e}")
-                    update_errors.append("Event processing failed")
+            processed_event_names = set()
+            for processed_event in processed_events:
+                if isinstance(processed_event, str):
+                    processed_event_names.add(processed_event)
+                elif isinstance(processed_event, dict):
+                    processed_name = processed_event.get("name")
+                    if processed_name:
+                        processed_event_names.add(processed_name)
+                else:
+                    processed_name = getattr(processed_event, "name", None)
+                    if processed_name:
+                        processed_event_names.add(processed_name)
 
-            # Step 3: Update strategy based on events (whether processed or not)
-            strategy_result = None
-            if self.strategy_manager:
-                try:
-                    # Strategy manager should receive all events to make informed decisions
-                    strategy_result = self.strategy_manager.update_strategy(events)
-                    logger.debug(f"StrategyManager generated strategy result: {type(strategy_result)}")
-                except Exception as e:
-                    logger.warning(f"Error updating strategy based on events: {e}")
-                    update_errors.append("Strategy update failed")
+            for event in events:
+                event_name = event.get("name") if isinstance(event, dict) else getattr(event, "name", None)
+                if not successful_only and processed_event_names and event_name not in processed_event_names:
+                    continue
 
-            # Step 4: Apply strategic result to game state
-            self._apply_strategy_result(strategy_result, update_errors)
-            
-            # Step 5: Handle cascading events and dynamic event generation
-            self._handle_cascading_and_dynamic_events(events, update_errors)
-            
+                if isinstance(event, dict):
+                    event_type = str(event.get("_normalized_event_type", DEFAULT_EVENT_TYPE)).strip().lower()
+                    impact = event.get("_normalized_impact", 0)
+                else:
+                    event_type = str(getattr(event, "_normalized_event_type", DEFAULT_EVENT_TYPE)).strip().lower()
+                    impact = getattr(event, "_normalized_impact", 0)
+
+                # Track event type distribution for downstream systems/analytics.
+                self.game_statistics[f"events_{event_type}"] = self.game_statistics.get(f"events_{event_type}", 0) + 1
+
+                # Lightweight world-state ripple hooks.
+                consequence = EVENT_CONSEQUENCE_DISPATCH.get(event_type)
+                if consequence:
+                    state_key, default_value, use_abs_impact = consequence
+                    impact_value = abs(impact) if use_abs_impact else impact
+                    self.game_state[state_key] = self.game_state.get(state_key, default_value) + impact_value
+
+        except WorldIntegrityError:
+            raise
         except Exception as e:
-            logger.error(f"Critical error in event-driven strategy processing: {e}")
-            update_errors.append(f"Event-driven strategy system failure: {str(e)}")
+            if getattr(self, '_runtime_graph', None) is not None:
+                raise WorldIntegrityError('Event consequences did not reach a safe boundary') from e
+            logger.warning(f"Error applying event consequences: {e}")
+            update_errors.append("Event consequence application failed")
 
     def _apply_strategy_result(self, strategy_result, update_errors):
-        """Apply strategy result from the strategy manager, handling different return types."""
+        """Stage strategies, preserving goal metadata whenever it is supplied."""
         if strategy_result is None:
             return
-            
         try:
-            # Handle different types of strategy results
-            if isinstance(strategy_result, list):
-                # List of decisions - apply each one
-                for i, decision in enumerate(strategy_result):
-                    try:
-                        if decision:
-                            self.apply_decision(decision, None)
-                            logger.debug(f"Applied strategic decision {i+1}/{len(strategy_result)}")
-                        else:
-                            logger.warning(f"Received empty decision at index {i}")
-                    except Exception as e:
-                        logger.error(f"Error applying strategic decision {i}: {e}")
-                        update_errors.append(f"Decision application failed (decision {i})")
-                        continue
-            
-            elif hasattr(strategy_result, 'execute'):
-                # Single action - execute it directly
-                try:
-                    success = strategy_result.execute()
-                    if success:
-                        logger.debug(f"Successfully executed strategy action: {strategy_result.name}")
-                        self.game_statistics["actions_executed"] += 1
-                    else:
-                        logger.warning(f"Strategy action execution failed: {strategy_result.name}")
-                        self.game_statistics["actions_failed"] += 1
-                        update_errors.append("Strategy action execution failed")
-                        
-                    # Track action execution for analytics
-                    try:
-                        if self.action_resolver:
-                            self.action_resolver.track_action_execution(strategy_result, None, success)
-                    except AttributeError:
-                        # track_action_execution method doesn't exist, skip
-                        pass
-                        
-                except Exception as e:
-                    logger.error(f"Error executing strategy action: {e}")
-                    update_errors.append("Strategy action execution error")
-            
+            if isinstance(strategy_result, PlanRequest):
+                self.queue_plan_request(strategy_result)
+            elif isinstance(strategy_result, PlanProposal):
+                self.queue_plan_request(strategy_result.request)
+            elif isinstance(strategy_result, (list, tuple)):
+                if strategy_result and all(isinstance(item, Action) for item in strategy_result):
+                    actor = strategy_result[0].initiator
+                    self._stage_action_sequence(actor, strategy_result)
+                else:
+                    for item in strategy_result:
+                        self._apply_strategy_result(item, update_errors)
             elif isinstance(strategy_result, dict):
-                try:
-                    if "type" in strategy_result:
-                        # Single decision payload
-                        self.apply_decision(strategy_result, None)
-                        logger.debug("Applied dictionary-based strategic decision")
-                    else:
-                        # Treat as mapping of character -> plan/actions/decision
-                        for char_id, decision in strategy_result.items():
-                            if decision is None:
-                                continue
-                            if isinstance(decision, dict) and "type" in decision:
-                                self.apply_decision(decision, None)
-                                continue
-                            if isinstance(decision, list):
-                                for item in decision:
-                                    if hasattr(item, "execute"):
-                                        try:
-                                            success = item.execute()
-                                            if success:
-                                                self.game_statistics["actions_executed"] += 1
-                                            else:
-                                                self.game_statistics["actions_failed"] += 1
-                                        except Exception as action_error:
-                                            logger.warning(
-                                                f"Error executing action for {char_id}: {action_error}"
-                                            )
-                                    elif isinstance(item, dict) and "type" in item:
-                                        self.apply_decision(item, None)
-                            elif hasattr(decision, "execute"):
-                                success = decision.execute()
-                                if success:
-                                    self.game_statistics["actions_executed"] += 1
-                                else:
-                                    self.game_statistics["actions_failed"] += 1
-                            else:
-                                logger.debug(
-                                    f"Unhandled strategy mapping entry for {char_id}: {type(decision)}"
-                                )
-                except Exception as e:
-                    logger.error(f"Error applying dictionary decision: {e}")
-                    update_errors.append("Dictionary decision application failed")
-            
+                if 'type' in strategy_result:
+                    self.apply_decision(strategy_result, None)
+                else:
+                    for actor, value in strategy_result.items():
+                        if value is not None:
+                            self._apply_strategy_to_character(actor, value)
+            elif isinstance(strategy_result, Action):
+                self._stage_action_sequence(strategy_result.initiator, (strategy_result,))
             else:
-                # Unknown type - log warning but don't fail
-                logger.warning(f"Unknown strategy result type: {type(strategy_result)}. Skipping application.")
-                
-        except Exception as e:
-            logger.error(f"Critical error applying strategy result: {e}")
-            update_errors.append(f"Strategy result application failure: {str(e)}")
+                raise TypeError('Unsupported strategy result')
+        except Exception as error:
+            logger.warning('Strategy request rejected: %s', error)
+            update_errors.append(f'Strategy request failed: {error}')
 
     def _apply_strategic_decisions(self, decisions, update_errors):
         """
@@ -4031,36 +5256,21 @@ class GameplayController:
         logger.warning("_apply_strategic_decisions is deprecated. Use _apply_strategy_result instead.")
         self._apply_strategy_result(decisions, update_errors)
 
-    def _handle_cascading_and_dynamic_events(self, events, update_errors):
-        """Handle cascading events and generate new dynamic events based on current state."""
+    def _generate_dynamic_events(self, update_errors):
+        """Generate future events after the ordered event batch."""
+        generate = getattr(self.event_handler, "generate_dynamic_events", None)
+        if not callable(generate):
+            return
         try:
-            # Process any cascading events that were triggered
-            if self.event_handler:
-                try:
-                    cascading_processed = self.event_handler.process_cascading_queue()
-                    if cascading_processed:
-                        logger.info(f"Processed {len(cascading_processed)} cascading events")
-                except AttributeError:
-                    # Method doesn't exist, skip
-                    pass
-
-            # Generate dynamic events based on current world state
-            if self.event_handler:
-                try:
-                    world_state = self._get_current_world_state()
-                    dynamic_events = self.event_handler.generate_dynamic_events(
-                        world_state, 
-                        list(self.characters.values()) if self.characters else None
-                    )
-                    if dynamic_events:
-                        logger.info(f"Generated {len(dynamic_events)} dynamic events")
-                except AttributeError:
-                    # Method doesn't exist, skip
-                    pass
-                    
-        except Exception as e:
-            logger.warning(f"Error handling cascading/dynamic events: {e}")
-            update_errors.append("Cascading event processing failed")
+            generated = generate(
+                self._get_current_world_state(),
+                list(self.characters.values()) if self.characters else None,
+            )
+            if generated:
+                logger.info("Generated %d dynamic events", len(generated))
+        except Exception as error:
+            logger.warning("Error generating dynamic events: %s", error)
+            update_errors.append("Dynamic event generation failed")
 
     def _get_current_world_state(self):
         """Get current world state for dynamic event generation."""
@@ -4083,7 +5293,7 @@ class GameplayController:
                     avg_relationships = sum(relationship_values) / len(relationship_values)
             
             try:
-                time_value = pygame.time.get_ticks()
+                time_value = _ticks_ms()
             except (AttributeError, ImportError):
                 time_value = 0
             
@@ -4100,60 +5310,22 @@ class GameplayController:
             return {"average_wealth": 50, "average_relationships": 50, "average_health": 75}
 
     def _process_basic_events_fallback(self, update_errors):
-        """
-        Fallback event processing when EventHandler is not available.
-        This is a much improved version of the old _process_pending_events.
-        """
-        try:
-            # self.events is always initialized in __init__, so no hasattr check needed
-            if not self.events:
-                return
-                
-            logger.info("Using fallback event processing (EventHandler not available)")
-            events_to_remove = []
-            
-            for event in self.events:
-                try:
-                    # Basic event processing that actually drives strategy
-                    logger.debug(f"Processing fallback event: {event}")
-                    
-                    # Try to trigger strategy update even for basic events
-                    if self.strategy_manager:
-                        try:
-                            # Convert basic event to a format strategy manager can understand
-                            event_for_strategy = {
-                                'type': getattr(event, 'type', 'general'),
-                                'name': getattr(event, 'name', str(event)),
-                                'importance': getattr(event, 'importance', 5)
-                            }
-                            strategy_result = self.strategy_manager.update_strategy([event_for_strategy])
-                            self._apply_strategy_result(strategy_result, update_errors)
-                        except Exception as e:
-                            logger.warning(f"Error applying strategy for basic event: {e}")
-                    
-                    events_to_remove.append(event)
-                    
-                except Exception as e:
-                    logger.warning(f"Error processing basic event: {e}")
-                    events_to_remove.append(event)  # Remove problematic events
-            
-            # Remove processed events
-            for event in events_to_remove:
-                if event in self.events:
-                    self.events.remove(event)
-                    
-            if events_to_remove:
-                logger.debug(f"Processed {len(events_to_remove)} basic events")
-                    
-        except Exception as e:
-            logger.error(f"Error in fallback event processing: {e}")
-            update_errors.append("Fallback event processing failed")
+        """When no handler is available, stage explicit actors from the original queue."""
+        if self._runtime_halted() or not self.events:
+            return
+        pending, self.events = self.events, []
+        self._stage_event_requests(
+            self._normalize_and_prioritize_events(pending, update_errors), update_errors,
+            route='handlerless_fallback',
+        )
 
     def _process_pending_events(self):
         """
         Deprecated: forwards queued events into the unified event pipeline.
         Use _process_events_and_drive_strategy for new code paths.
         """
+        if self._runtime_halted():
+            return
         update_errors = []
         remaining_events = None
         try:
@@ -4208,47 +5380,70 @@ class GameplayController:
         logger.warning("_process_events_and_update_strategy is deprecated. Event processing is now integrated into update_game_state.")
         # No operation - functionality moved to _process_events_and_drive_strategy
 
-    def apply_decision(self, decision, game_state):
-        """Apply a strategic decision to the game state."""
+    def apply_decision(self, decision, game_state=None):
+        """Admit a typed decision or one legacy executable sequence for later ticks."""
         try:
-            if not decision:
-                return
+            if isinstance(decision, Mapping) and 'type' in decision:
+                decision_type = decision.get('type')
+                if decision_type == 'character_action':
+                    action = decision.get('action')
+                    if action:
+                        return self._stage_action_sequence(decision.get('character_id'), (action,))
+                elif decision_type == 'event_response':
+                    logger.info("Responding to event %s: %s", decision.get('event_id'),
+                                decision.get('response'))
+                else:
+                    logger.warning("Unknown decision type: %s", decision_type)
+                return None
 
-            # Apply the decision based on its type
-            decision_type = decision.get("type", "unknown")
-            
-            if decision_type == "character_action":
-                character_id = decision.get("character_id")
-                action = decision.get("action")
-                
-                if character_id in self.characters and action:
-                    character = self.characters[character_id]
-                    resolved_action = self.action_resolver.resolve_action(action, character)
-                    
-                    if resolved_action and hasattr(resolved_action, 'execute'):
-                        success = resolved_action.execute()
-                        if success:
-                            self.game_statistics["actions_executed"] += 1
-                        else:
-                            self.game_statistics["actions_failed"] += 1
-                        
-                        # Track the action execution for analytics
-                        self.action_resolver.track_action_execution(resolved_action, character, success)
-                        
-            elif decision_type == "event_response":
-                # Handle event-based decisions
-                event_id = decision.get("event_id")
-                response = decision.get("response")
-                logger.info(f"Responding to event {event_id}: {response}")
-                
+            from tiny_goap_system import Plan
+
+            # A Plan executes its own queue, bypassing this scheduler's cadence.
+            if isinstance(decision, Plan):
+                return False
+            references = []
+            if isinstance(decision, Mapping):
+                if 'actions' not in decision:
+                    return False
+                actions = decision['actions']
+                references.extend(decision.get(key) for key in ('character', 'character_id', 'initiator')
+                                  if decision.get(key) is not None)
+            elif isinstance(decision, (list, tuple)):
+                actions = decision
+            elif hasattr(decision, 'actions'):
+                actions = decision.actions
+                references.extend(getattr(decision, key, None) for key in ('character', 'character_id', 'initiator')
+                                  if getattr(decision, key, None) is not None)
+            elif callable(getattr(decision, 'execute', None)):
+                actions = (decision,)
             else:
-                logger.warning(f"Unknown decision type: {decision_type}")
-                
-        except Exception as e:
-            logger.error(f"Error applying decision: {e}")
+                return False
+
+            if not isinstance(actions, (list, tuple)) or not actions:
+                return False
+            for action in actions:
+                if (isinstance(action, Plan) or hasattr(action, 'actions')
+                        or not callable(getattr(action, 'execute', None))):
+                    return False
+                references.extend(getattr(action, key, None) for key in ('character', 'character_id', 'initiator')
+                                  if getattr(action, key, None) is not None)
+
+            if not references or not self._validate_live_world(actors=True):
+                return False
+            actors = [resolve_registered_actor(self.graph_manager, reference) for reference in references]
+            actor = actors[0]
+            if (any(other is not actor for other in actors)
+                    or not any(registered is actor for registered in self.characters.values())):
+                return False
+            return self._stage_action_sequence(actor, actions, executable_only=True)
+        except Exception as error:
+            logger.warning("Decision rejected: %s", error)
+            return False
 
     def render(self):
         """Render the game with modular UI system and error handling."""
+        if self.headless:
+            return
         if not self.screen:
             return
 
@@ -4256,25 +5451,101 @@ class GameplayController:
             # Get background color from config
             bg_color = self.config.get("render", {}).get("background_color", [20, 50, 80])
             self.screen.fill(bg_color)
+            if self._runtime_halted():
+                self._render_recovery_notice()
+                pygame.display.flip()
+                return
 
-            # Render map controller (characters, buildings, etc.)
-            if self.map_controller:
-                try:
-                    self.map_controller.render(self.screen)
-                except Exception as e:
-                    logger.warning(f"Error rendering map controller: {e}")
+            if getattr(self, "_overview_mode", False):
+                self._render_overview()
+            else:
+                # Render map controller (characters, buildings, etc.)
+                if self.map_controller and self._recovery.render_incident is None:
+                    try:
+                        self.map_controller.render(self.screen)
+                    except WorldIntegrityError as error:
+                        self._halt_runtime('presentation', str(error), cause=error)
+                        self._render_recovery_notice()
+                        pygame.display.flip()
+                        return
+                    except Exception as error:
+                        self._recovery.render_incident = self._record_runtime_fault(
+                            'presentation', 'optional', 'Map draw failed', cause=error,
+                            disposition='retry_available',
+                        )
 
-            # Render modular UI panels
-            self._render_ui_panels()
+                # Render modular UI panels
+                self._render_ui_panels()
+
+                if getattr(self, "_minimap_mode", False):
+                    self._render_minimap()
 
             # Render feature status overlay if enabled
             if getattr(self, "_show_feature_status", False):
                 self._render_feature_status_overlay()
+            if self._recovery.render_incident is not None or self._recovery.actor_incident is not None:
+                self._render_recovery_notice()
 
             pygame.display.flip()
 
         except Exception as e:
             logger.error(f"Error during rendering: {e}")
+
+    def _actor_recovery_notice(self, incident):
+        """Read the affected villager's matching plan without changing the journal."""
+        actor_id = incident['actor_id']
+        actor = next((villager for villager in (self.characters or {}).values()
+                      if actor_id is not None and str(villager.uuid) == actor_id), None)
+        name = optional_label(actor) or 'Villager'
+        disposition = incident['disposition']
+        if disposition in ('recovering', 'running', 'blocked'):
+            record = self._plan_records.get(actor.uuid) if actor is not None else None
+            active = record['active'] if record is not None else None
+            incident_id = incident['incident_id']
+            # A subsequent planning tick can change the phase without recording
+            # a second incident. A different request must not stand in for it.
+            if active is not None and active.get('recovery_incident') == incident_id:
+                disposition = active['phase'].lower()
+            elif record is not None and any(plan.get('recovery_incident') == incident_id
+                                            for plan in record['pending']):
+                disposition = 'queued'
+            else:
+                disposition = 'inactive'
+        outcome = {
+            'ready': 'Recovery needs a fresh plan.',
+            'running': 'Replacement planned. It has not run yet.',
+            'recovering': 'Waiting for the next chance to find a replacement.',
+            'blocked': 'Blocked until the relevant state changes.',
+            'queued': 'Recovery is queued and not running.',
+            'inactive': 'This recovery plan is no longer active.',
+            'recovered': 'Replacement action made verified progress.',
+            'complete': 'Current state already satisfies the request.',
+            'error': 'Replacement planning failed. See recovery history.',
+        }.get(disposition, 'Actor request failed. The attempt will not be replayed.')
+        return f'Recovery for {name} — {incident["incident_id"]}', outcome
+
+    def _render_recovery_notice(self):
+        """Use a small non-modal shell that does not inspect the faulted world."""
+        journal = self._recovery
+        incident = journal.fatal or journal.render_incident or journal.actor_incident
+        if incident is None:
+            return
+        if journal.fatal is not None:
+            lines = (f"Simulation halted — {incident['incident_id']}", incident['reason'],
+                     'D Export diagnostics   Esc Quit', self._recovery_export_notice)
+        elif journal.render_incident is not None:
+            exhausted = incident['disposition'] == 'exhausted'
+            lines = (f"Map display unavailable — {incident['incident_id']}",
+                     'Redraw retry limit reached' if exhausted else 'F5 Retry drawing the map')
+        else:
+            lines = self._actor_recovery_notice(incident)
+        font = pygame.font.Font(None, 24)
+        height = 24 * len(lines) + 12
+        y = max(0, self.screen.get_height() - height)
+        pygame.draw.rect(self.screen, (42, 25, 24), (0, y, self.screen.get_width(), height))
+        for index, line in enumerate(lines):
+            text = font.render(line[:140], True, (255, 238, 212))
+            self.screen.blit(text, (10, y + 6 + index * 24))
 
     def _render_ui_panels(self):
         """Render all visible UI panels using the modular system."""
@@ -4335,6 +5606,167 @@ class GameplayController:
         except Exception as e:
             logger.error(f"Error rendering feature status overlay: {e}")
 
+    def _render_minimap(self):
+        """Render a lightweight minimap overlay from the current map image and metadata."""
+        if not self.screen or not self.map_controller:
+            return
+
+        try:
+            margin = 10
+            inner_padding = 3
+            minimap_rect = pygame.Rect(
+                self.screen.get_width() - MINIMAP_SIZE - margin,
+                margin,
+                MINIMAP_SIZE,
+                MINIMAP_SIZE,
+            )
+            pygame.draw.rect(self.screen, (15, 15, 20), minimap_rect)
+            pygame.draw.rect(self.screen, (220, 220, 220), minimap_rect, 2)
+
+            inner_size = MINIMAP_SIZE - inner_padding * 2
+            map_image = getattr(self.map_controller, "map_image", None)
+            if map_image:
+                scaled_map = self._get_cached_scaled_surface(
+                    map_image,
+                    (inner_size, inner_size),
+                    "_minimap_scaled_surface",
+                    "_minimap_cache_key",
+                )
+                self.screen.blit(
+                    scaled_map,
+                    (minimap_rect.x + inner_padding, minimap_rect.y + inner_padding),
+                )
+
+            map_width = max(1, self.map_controller.map_data.get("width", inner_size))
+            map_height = max(1, self.map_controller.map_data.get("height", inner_size))
+            scale_x = inner_size / map_width
+            scale_y = inner_size / map_height
+
+            for building in self.map_controller.map_data.get("buildings", []):
+                try:
+                    rect = self._get_minimap_building_rect(building)
+                    if not rect:
+                        continue
+
+                    scaled_rect = pygame.Rect(
+                        int(minimap_rect.x + inner_padding + rect.x * scale_x),
+                        int(minimap_rect.y + inner_padding + rect.y * scale_y),
+                        max(2, int(rect.width * scale_x)),
+                        max(2, int(rect.height * scale_y)),
+                    )
+                    pygame.draw.rect(self.screen, (255, 180, 90), scaled_rect)
+                except Exception as building_error:
+                    logger.warning(
+                        f"Skipping invalid minimap building entry: {building_error}"
+                    )
+
+        except Exception as e:
+            logger.error(f"Error rendering minimap: {e}")
+
+    def _render_overview(self):
+        """Render an overview scene using the map image plus a compact village summary."""
+        if not self.screen:
+            return
+
+        try:
+            self.screen.fill((18, 24, 34))
+
+            margin = 40
+            available_width = max(50, self.screen.get_width() - margin * 2)
+            available_height = max(50, self.screen.get_height() - margin * 2)
+
+            if self.map_controller and getattr(self.map_controller, "map_image", None):
+                scaled_map = self._get_cached_scaled_surface(
+                    self.map_controller.map_image,
+                    (available_width, available_height),
+                    "_overview_scaled_surface",
+                    "_overview_cache_key",
+                )
+                self.screen.blit(scaled_map, (margin, margin))
+
+            title_font = self.ui_fonts.get("normal", pygame.font.Font(None, 24))
+            subtitle_font = self.ui_fonts.get("small", pygame.font.Font(None, 18))
+
+            title = title_font.render("Village Overview", True, (255, 255, 255))
+            summary = subtitle_font.render(
+                f"Buildings: {len(getattr(self.map_controller, 'map_data', {}).get('buildings', []))}  Characters: {len(getattr(self, 'characters', {}))}",
+                True,
+                (220, 220, 220),
+            )
+            self.screen.blit(title, (margin, 10))
+            self.screen.blit(summary, (margin, 10 + title.get_height()))
+
+            overview_panel = getattr(self, "ui_panels", {}).get("village_overview")
+            if overview_panel:
+                original_position = overview_panel.position
+                original_visibility = overview_panel.visible
+                try:
+                    overview_panel.position = (margin, self.screen.get_height() - 130)
+                    overview_panel.visible = True
+                    overview_panel.render(self.screen, self, self.ui_fonts)
+                finally:
+                    overview_panel.position = original_position
+                    overview_panel.visible = original_visibility
+
+            if self.map_controller:
+                self._render_minimap()
+
+        except Exception as e:
+            logger.error(f"Error rendering overview: {e}")
+
+    def _get_cached_scaled_surface(
+        self,
+        source_surface,
+        target_size,
+        cache_surface_attr,
+        cache_key_attr,
+    ):
+        """Return a cached scaled surface for the given source image and target size."""
+        normalized_size = (int(target_size[0]), int(target_size[1]))
+        cache_key = (source_surface, source_surface.get_size(), normalized_size)
+
+        if getattr(self, cache_key_attr, None) != cache_key:
+            setattr(
+                self,
+                cache_surface_attr,
+                pygame.transform.smoothscale(source_surface, normalized_size),
+            )
+            setattr(self, cache_key_attr, cache_key)
+
+        return getattr(self, cache_surface_attr)
+
+    def _get_minimap_building_rect(self, building):
+        """Resolve a rect-like building shape for minimap rendering."""
+        map_controller = getattr(self, "map_controller", None)
+        if map_controller and hasattr(map_controller, "get_building_rect"):
+            rect = map_controller.get_building_rect(building)
+            if rect is not None:
+                return rect
+
+        if hasattr(building, "get"):
+            return building.get("rect")
+
+        rect = getattr(building, "rect", None)
+        if rect is not None:
+            return rect
+
+        location = getattr(building, "location", None)
+        if location is None and hasattr(building, "get_location"):
+            location = building.get_location()
+
+        if isinstance(location, pygame.Rect):
+            return location
+
+        if location is not None:
+            x = getattr(location, "x", getattr(location, "left", None))
+            y = getattr(location, "y", getattr(location, "top", None))
+            width = getattr(location, "width", None)
+            height = getattr(location, "height", None)
+            if None not in (x, y, width, height):
+                return pygame.Rect(x, y, width, height)
+
+        return None
+
     def run(self):
         """Main run method to start the game loop."""
         try:
@@ -4352,51 +5784,118 @@ class GameplayController:
         finally:
             logger.info("Tiny Village shutting down...")
 
+    @staticmethod
+    def _checkpoint_quest_keys(quests, key_for):
+        return {**quests, **{field: {key_for(key): value for key, value in quests[field].items()}
+                             for field in ('active_quests', 'completed_quests') if field in quests}}
+
+    @staticmethod
+    def _validate_partial_checkpoint_sections(game_state):
+        """Check fields consumed by the controller before applying any legacy data."""
+        def require(path, valid, expected):
+            if not valid:
+                raise SnapshotFormatError(f'Invalid partial checkpoint {path}: expected {expected}')
+
+        def require_reward(path, quest):
+            try:
+                GameplayController._quest_reward(quest)
+            except (TypeError, ValueError, ArithmeticError) as error:
+                raise SnapshotFormatError(f'Invalid partial checkpoint {path}.reward: {error}') from error
+
+        sections = ('characters', 'achievements', 'statistics', 'weather', 'quest_system')
+        if not any(name in game_state for name in sections):
+            raise SnapshotFormatError('Unversioned file has no supported partial checkpoint sections')
+        for name in sections:
+            if name in game_state:
+                require(name, isinstance(game_state[name], dict), 'an object')
+
+        if 'weather' in game_state:
+            weather = game_state['weather']
+            require('weather.current_weather', isinstance(weather.get('current_weather'), str), 'a string')
+            require('weather.temperature', type(weather.get('temperature')) in (int, float), 'a number')
+            require('weather.last_change', type(weather.get('last_change')) in (int, float), 'a number')
+
+        counters = ('actions_executed', 'actions_failed', 'characters_created', 'errors_recovered')
+        for name, value in game_state.get('statistics', {}).items():
+            if name in counters or name.startswith('events_'):
+                require(f'statistics.{name}', type(value) is int and value >= 0, 'a non-negative integer')
+
+        achievements = game_state.get('achievements', {})
+        for name in ('village_milestones', 'social_achievements', 'economic_achievements'):
+            if name in achievements:
+                require(f'achievements.{name}', isinstance(achievements[name], dict), 'an object')
+
+        if 'quest_system' not in game_state:
+            return
+        quests = game_state['quest_system']
+        for name in ('active_quests', 'completed_quests'):
+            records = quests.get(name)
+            require(f'quest_system.{name}', isinstance(records, dict), 'an object')
+            for actor_id, entries in records.items():
+                path = f'quest_system.{name}.{actor_id}'
+                require(path, isinstance(entries, list), 'an array')
+                for index, entry in enumerate(entries):
+                    entry_path = f'{path}[{index}]'
+                    require(entry_path, isinstance(entry, dict), 'an object')
+                    if name == 'active_quests':
+                        require(f'{entry_path}.name', isinstance(entry.get('name'), str), 'a string')
+                        for field in ('assigned_time', 'progress', 'target'):
+                            if field in entry:
+                                require(f'{entry_path}.{field}', type(entry[field]) in (int, float), 'a number')
+                    if 'id' in entry:
+                        require(f'{entry_path}.id', isinstance(entry['id'], str), 'a string')
+                    if 'reward' in entry and name == 'active_quests':
+                        require_reward(entry_path, entry)
+        templates = quests.get('quest_templates')
+        require('quest_system.quest_templates', isinstance(templates, list) and templates, 'a non-empty array')
+        for index, template in enumerate(templates):
+            path = f'quest_system.quest_templates[{index}]'
+            require(path, isinstance(template, dict), 'an object')
+            for name in ('name', 'description', 'type'):
+                require(f'{path}.{name}', isinstance(template.get(name), str), 'a string')
+            if 'reward' in template:
+                require_reward(path, template)
+
     def save_game_state(self, filepath: str) -> bool:
-        """Save current game state to file."""
+        """Atomically save the current unversioned, partial same-session checkpoint."""
+        if not self._validate_live_world(actors=True):
+            return False
         try:
-            import json
-            import os
-            
-            # Create saves directory if it doesn't exist
-            save_dir = os.path.dirname(filepath)
-            if save_dir and not os.path.exists(save_dir):
-                os.makedirs(save_dir)
-            
+            from tiny_jobs import JobManager
+
+            social = self.get_social_networks()
+            social = {**social, 'relationships': {
+                str(actor_id): {str(other_id): score for other_id, score in neighbors.items()}
+                for actor_id, neighbors in social.get('relationships', {}).items()
+            }}
             # Collect saveable game state
             game_state = {
-                "timestamp": pygame.time.get_ticks(),
+                "timestamp": _ticks_ms(),
                 "characters": {},
                 "achievements": self.global_achievements,
                 "statistics": self.game_statistics,
                 "weather": getattr(self, "weather_system", {}),
-                "quest_system": getattr(self, "quest_system", {}),
+                "quest_system": self._checkpoint_quest_keys(getattr(self, "quest_system", {}), str),
                 # Social networks are now managed by GraphManager
-                "social_networks": self.get_social_networks()
+                "social_networks": social
             }
-            
-            # Save character data
-            for char_id, character in self.characters.items():
-                try:
-                    char_data = {
-                        "name": getattr(character, "name", "Unknown"),
-                        "energy": getattr(character, "energy", 50),
-                        "health_status": getattr(character, "health_status", 75),
-                        "position": {
-                            "x": character.position.x if hasattr(character, "position") else 0,
-                            "y": character.position.y if hasattr(character, "position") else 0
-                        },
-                        "job": getattr(character, "job", "Villager")
-                    }
-                    game_state["characters"][char_id] = char_data
-                except Exception as e:
-                    logger.warning(f"Error saving character {char_id}: {e}")
-            
-            # Write to file
-            with open(filepath, 'w') as f:
-                json.dump(game_state, f, indent=2)
-            
-            logger.info(f"Game state saved to {filepath}")
+            jobs = JobManager()
+            for character in self.characters.values():
+                career = jobs.career_checkpoint(character)
+                state = self.graph_manager.get_character_state(character)
+                shifts = validate_shift_count(state.get('work_shifts_completed', 0))
+                position = getattr(character, 'position', (0, 0))
+                x, y = (position.x, position.y) if hasattr(position, 'x') else position
+                game_state['characters'][str(character.uuid)] = {
+                    'name': character.name, 'energy': character.energy,
+                    'health_status': character.health_status, 'position': {'x': x, 'y': y},
+                    'job': career['role'], 'career': career,
+                    'achievement_ids': saved_badge_ids(character),
+                    'work_shifts_completed': shifts,
+                }
+
+            write_json_atomically(filepath, game_state)
+            logger.info(f"Partial same-session checkpoint saved to {filepath}")
             return True
             
         except Exception as e:
@@ -4404,17 +5903,69 @@ class GameplayController:
             return False
 
     def load_game_state(self, filepath: str) -> bool:
-        """Load game state from file."""
+        """Apply supported fields from a partial checkpoint to the current session."""
+        if not self._validate_live_world(actors=True):
+            return False
         try:
-            import json
-            import os
-            
-            if not os.path.exists(filepath):
-                logger.warning(f"Save file not found: {filepath}")
-                return False
-            
-            with open(filepath, 'r') as f:
-                game_state = json.load(f)
+            game_state = decode_save_document(Path(filepath).read_bytes())
+            if has_snapshot_marker(game_state):
+                validate_snapshot(game_state)
+                raise SnapshotFormatError('Portable snapshot restore is not available yet; live state was not changed')
+
+            self._validate_partial_checkpoint_sections(game_state)
+            quests = None
+            if 'quest_system' in game_state:
+                actor_keys = {str(actor.uuid): actor.uuid for actor in self.characters.values()}
+                quests = self._checkpoint_quest_keys(game_state['quest_system'],
+                                                     lambda key: actor_keys.get(key, key))
+                self._retain_paid_quests(quests)
+
+            # Career restores only onto the same registered actors. Legacy
+            # checkpoints without career records retain their prior behavior.
+            from tiny_jobs import JobManager
+            saved_characters = game_state.get('characters', {})
+            records = []
+            for character in self.characters.values():
+                actor_id = str(character.uuid)
+                if actor_id not in saved_characters:
+                    continue
+                saved = saved_characters[actor_id]
+                if not isinstance(saved, dict):
+                    raise SnapshotFormatError(f'Invalid partial checkpoint characters.{actor_id}: expected an object')
+                try:
+                    badge_ids = (validate_badge_ids(saved['achievement_ids'])
+                                 if 'achievement_ids' in saved else None)
+                    count = (validate_shift_count(saved['work_shifts_completed'])
+                             if 'work_shifts_completed' in saved else None)
+                except ValueError as error:
+                    raise SnapshotFormatError(f'Invalid partial checkpoint characters.{actor_id}: {error}') from error
+                records.append((character, saved, badge_ids, count))
+            jobs = JobManager()
+            prepared = []
+            badge_updates = []
+            for actor, saved, badge_ids, count in records:
+                if badge_ids is not None:
+                    badge_updates.append((actor, set(getattr(actor, 'achievements', ())) | badge_ids))
+                action = (jobs.prepare_career_restore(actor, saved['career']) if 'career' in saved
+                          else Action('Restore Work Progress', [], [], initiator=actor, graph_manager=self.graph_manager))
+                if count is not None:
+                    state = self.graph_manager.get_character_state(actor)
+                    current = validate_shift_count(state.get('work_shifts_completed',
+                                                              getattr(actor, 'work_shifts_completed', 0)))
+                    # An additive integer effect keeps the existing atomic actor batch
+                    # and never rolls back progress made after the checkpoint.
+                    object_count = getattr(actor, 'work_shifts_completed', None)
+                    if (count > current or 'work_shifts_completed' not in state
+                            or type(object_count) is not int or object_count != current):
+                        action.effects.append({'targets': ['initiator'], 'attribute': 'work_shifts_completed',
+                                               'change_value': max(current, count) - current})
+                if action.effects:
+                    prepared.append((actor, action))
+            if prepared:
+                if not Action.execute_atomic_actor_batch(prepared, self.graph_manager):
+                    raise ValueError('Career checkpoint did not restore')
+            for actor, badge_ids in badge_updates:
+                actor.achievements = badge_ids
             
             # Restore achievements
             if "achievements" in game_state:
@@ -4429,8 +5980,8 @@ class GameplayController:
                 self.weather_system = game_state["weather"]
                 
             # Restore quest system
-            if "quest_system" in game_state:
-                self.quest_system = game_state["quest_system"]
+            if quests is not None:
+                self.quest_system = quests
                 
             # Restore social networks
             if "social_networks" in game_state:
@@ -4438,10 +5989,9 @@ class GameplayController:
                 # The saved data will be used to restore relationships in GraphManager if needed
                 logger.info("Social network data found in save file - managed by GraphManager")
             
-            # Note: Character restoration is more complex and would require
-            # full character recreation, which is beyond basic save/load
-            
-            logger.info(f"Game state loaded from {filepath}")
+            # Recreating a roster or restoring the rest of an actor is outside this checkpoint path.
+            self._clear_plan_execution()
+            logger.info(f"Partial same-session checkpoint loaded from {filepath}")
             return True
             
         except Exception as e:
@@ -4452,7 +6002,7 @@ class GameplayController:
         """Implement basic achievement tracking system."""
         try:
             # Achievement checking logic
-            current_time = pygame.time.get_ticks()
+            current_time = _ticks_ms()
             
             # First character created achievement
             if len(self.characters) > 0:
@@ -4476,10 +6026,10 @@ class GameplayController:
                 self.weather_system = {
                     "current_weather": "clear",
                     "temperature": 20,
-                    "last_change": pygame.time.get_ticks()
+                    "last_change": _ticks_ms()
                 }
             
-            current_time = pygame.time.get_ticks()
+            current_time = _ticks_ms()
             
             # Change weather every 2 minutes (120,000 ms)
             if current_time - self.weather_system["last_change"] > 120000:
@@ -4502,7 +6052,7 @@ class GameplayController:
             return self.graph_manager.get_social_networks()
         else:
             # Fallback if GraphManager not available
-            return {"relationships": {}, "last_update": pygame.time.get_ticks()}
+            return {"relationships": {}, "last_update": _ticks_ms()}
     
     # Note: social_networks property now delegates to GraphManager
     @property 
@@ -4523,11 +6073,6 @@ class GameplayController:
                     "active_quests": {},
                     "completed_quests": {},
                     "quest_templates": [
-                        {
-                            "name": "Gather Resources", 
-                            "description": "Collect materials for the village",
-                            "type": "collection"
-                        },
                         {
                             "name": "Social Interaction",
                             "description": "Talk to other villagers", 
@@ -4558,7 +6103,7 @@ class GameplayController:
             if not hasattr(self, "world_events"):
                 self.world_events = {
                     "event_queue": [],
-                    "last_event_time": pygame.time.get_ticks(),
+                    "last_event_time": _ticks_ms(),
                     "event_templates": [
                         {"type": "weather_change", "description": "Weather patterns shift"},
                         {"type": "visitor_arrival", "description": "A stranger visits the village"},
@@ -4573,11 +6118,16 @@ class GameplayController:
     def add_event_notification(self, message: str, priority: str = "normal"):
         """Add an event notification to the UI."""
         try:
+            if self.headless:
+                logger.info("Event notification: %s (priority: %s)", message, priority)
+                return
             if hasattr(self, 'ui_panels') and 'event_notifications' in self.ui_panels:
-                self.ui_panels['event_notifications'].add_notification(message, priority)
+                if self.ui_panels['event_notifications'].add_notification(message, priority) is False:
+                    return False
                 logger.info(f"Added event notification: {message} (priority: {priority})")
         except Exception as e:
             logger.error(f"Error adding event notification: {e}")
+            return False
     
     def show_building_interaction(self, building, mouse_pos):
         """Show building interaction prompts."""
@@ -4589,6 +6139,8 @@ class GameplayController:
     
     def handle_ui_click(self, position):
         """Handle clicks on UI elements."""
+        if self._runtime_halted():
+            return False
         try:
             # Check time control panel
             if hasattr(self, 'ui_panels') and 'time_controls' in self.ui_panels:
@@ -4618,15 +6170,16 @@ class GameplayController:
                     message = f"{character_name} completed: {action_name}"
                 else:
                     message = f"Action completed: {action_name}"
-                self.add_event_notification(message, "normal")
+                return self.add_event_notification(message, "normal")
             else:
                 if character_name:
                     message = f"{character_name} failed: {action_name}"
                 else:
                     message = f"Action failed: {action_name}"
-                self.add_event_notification(message, "medium")
+                return self.add_event_notification(message, "medium")
         except Exception as e:
             logger.error(f"Error providing action feedback: {e}")
+            return False
     
     def notify_major_event(self, event_name: str, description: str = None):
         """Notify about major village events."""
@@ -4639,6 +6192,17 @@ class GameplayController:
             logger.info(f"Major event notification: {message}")
         except Exception as e:
             logger.error(f"Error notifying major event: {e}")
+
+    def initialize_modular_ui_system(self) -> bool:
+        """
+        Compatibility wrapper around the controller's UI initialization.
+        """
+        try:
+            self._init_ui_system()
+            return bool(getattr(self, "ui_panels", {})) and bool(getattr(self, "ui_fonts", {}))
+        except Exception as e:
+            logger.error(f"Error initializing modular UI system: {e}")
+            return False
 
     def get_feature_implementation_status(self) -> Dict[str, str]:
         """
@@ -4658,7 +6222,7 @@ class GameplayController:
             "quest_system": "STUB_IMPLEMENTED",
             "skill_progression": "BASIC_IMPLEMENTED",
             "reputation_system": "BASIC_IMPLEMENTED",
-            "economic_simulation": "STUB_IMPLEMENTED",
+            "economic_simulation": "BASIC_IMPLEMENTED",
             "event_driven_storytelling": "BASIC_IMPLEMENTED",
             "character_status_display": "FULLY_IMPLEMENTED",  # NEW: Enhanced character needs tracking
             "village_overview": "FULLY_IMPLEMENTED",  # NEW: Village-wide information panel
@@ -4678,6 +6242,7 @@ class GameplayController:
             "performance_optimization": "NOT_STARTED",
             "automated_testing": "NOT_STARTED",
             "configuration_ui": "NOT_STARTED",
+            "modular_ui_system": "BASIC_IMPLEMENTED",
         }
 
     def get_current_stories(self) -> Dict[str, Any]:

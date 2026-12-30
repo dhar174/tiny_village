@@ -18,6 +18,7 @@ Expected Data Structures:
 """
 
 import time
+import logging
 from functools import lru_cache, wraps
 from typing import Dict, List, Optional, Tuple, Union
 from collections import defaultdict
@@ -25,27 +26,294 @@ from collections import defaultdict
 from actions import (
     Action,
     State,
+    _AttributeEffect,
+    _canonical_attribute,
+    _ATTRIBUTE_ALIASES,
 )  # Assuming Action class is available and has cost & effects
 
-# Try to import the real Goal class first, fall back to simple implementation
-try:
-    from tiny_characters import Goal
-    print("✅ Using real Goal class from tiny_characters")
-except ImportError:
-    # Fallback Goal class for compatibility when real Goal is not available
-    class Goal:
-        """Simple Goal class for utility calculations - fallback implementation."""
+logger = logging.getLogger(__name__)
 
-        def __init__(self, name=None, target_effects=None, priority=0.5, score=None, **kwargs):
-            self.name = name or "UnnamedGoal"
-            self.target_effects = target_effects if target_effects else {}
-            self.priority = priority
-            self.score = score if score is not None else priority
-            # Additional attributes that may be expected by utility functions
-            self.urgency = kwargs.get('urgency', priority)
-            self.attributes = kwargs.get('attributes', {})
-    
-    print("⚠️  Using fallback Goal implementation in tiny_utility_functions")
+class GoalEvaluationError(ValueError):
+    """A required Goal computation failed, rather than remaining incomplete."""
+
+
+def normalize_job_name(job):
+    """Project supported employment data without invoking live predicates."""
+    if job is None or isinstance(job, str):
+        return job
+    from tiny_jobs import JobRoles
+    if isinstance(job, JobRoles) and isinstance(job.job_name, str):
+        return job.job_name
+    raise TypeError('Expected a job name, Job, or None')
+
+
+def job_is_employed(job):
+    name = normalize_job_name(job)
+    return bool(name and name.strip() and name.strip().casefold() != 'unemployed')
+
+
+class UtilityGoal:
+    """Data-only goal metadata for utility scoring and legacy target specs.
+
+    This type never substitutes for tiny_characters.Goal completion. Numeric
+    targets follow the contract of the consuming boundary: raw utility uses
+    normalized deltas; native planner inputs use absolute native targets.
+    """
+
+    def __init__(self, name=None, target_effects=None, priority=0.5, score=None, **kwargs):
+        self.name = name or "UnnamedGoal"
+        self.target_effects = target_effects if target_effects else {}
+        self.priority = priority
+        self.score = score if score is not None else priority
+        urgency = kwargs.get('urgency')
+        self.urgency = priority if urgency is None else urgency
+        self.deadline = kwargs.get('deadline')
+        self.description = kwargs.get('description') or f"Goal: {self.name}"
+        attributes = kwargs.get('attributes')
+        self.attributes = {} if attributes is None else attributes
+
+
+# Compatibility import for existing utility/strategy callers; independent of
+# import order and availability of the full Character Goal.
+Goal = UtilityGoal
+
+
+# === #740 UNITS BOUNDARY ===
+# Need attributes whose native 0-100 values and deltas divide by 100 at the
+# normalized utility boundary (#740). Happiness fractions and money (credits)
+# pass through directly.
+_NATIVELY_SCALED_NEED_ATTRIBUTES = {
+    "hunger", "hunger_level", "energy", "health", "health_status",
+    "social_wellbeing", "mental_health", "satisfaction", "current_satisfaction", "job_performance",
+}
+
+
+def native_character_state(character, graph_manager=None):
+    """Copy a native runtime snapshot, preferring registered graph values.
+
+    Accept Character, State, dictionary and registered name inputs. Canonicalize
+    each source before overlaying it so graph aliases also beat stale objects.
+    """
+    def canonicalize(values):
+        result = dict(values)
+        for alias, canonical in _ATTRIBUTE_ALIASES.items():
+            if canonical not in result and alias in result:
+                result[canonical] = result[alias]
+        return result
+
+    if isinstance(character, State):
+        character = character.dict_or_obj
+    state = canonicalize(character if isinstance(character, dict) else vars(character)
+                         if hasattr(character, '__dict__') else {})
+    if graph_manager is not None:
+        identifier = state.get('name', character if isinstance(character, str) else None)
+        if identifier is not None:
+            try:
+                registered = graph_manager.get_character_state(identifier)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                registered = None
+            if isinstance(registered, dict):
+                state.update(canonicalize(registered))
+                # Employment predicates require authoritative key presence.
+                if 'job' not in registered:
+                    state.pop('job', None)
+    for alias, canonical in _ATTRIBUTE_ALIASES.items():
+        if canonical in state:
+            state[alias] = state[canonical]
+    return state
+
+
+def _utility_attribute(attribute):
+    return {'hunger_level': 'hunger', 'health_status': 'health',
+            'wealth_money': 'money', 'current_satisfaction': 'satisfaction'}.get(attribute, attribute)
+
+
+def normalize_effect_delta(attribute, change_value):
+    """Convert a native 0-100 need delta to the normalized 0-1 utility scale (#740).
+
+    Happiness fractions and money (credits) pass through directly. Ordinary
+    runtime inputs are native at every magnitude; this conversion exists only
+    for calls into the normalized utility scoring.
+    """
+    if (
+        attribute in _NATIVELY_SCALED_NEED_ATTRIBUTES
+        and isinstance(change_value, (int, float))
+        and not isinstance(change_value, bool)
+    ):
+        return float(change_value) / 100.0
+    return change_value
+
+
+class _UtilityActionView:
+    """Read-only view of an action with need deltas normalized for utility scoring (#740).
+
+    When a native-scale state is supplied (#818 review), effects project
+    sequentially through the shared scalar descriptor calculation against a
+    private copied state — later effects see earlier writes and clamp against
+    realizable capacity, mirroring execution and GOAP projection. Happiness
+    fractions and money (credits) pass through.
+    """
+
+    def __init__(self, action, native_state=None):
+        self.action = action
+        self.name = getattr(action, "name", None)
+        self.cost = getattr(action, "cost", 0.0)
+        self.effects = []
+        projected = dict(native_state) if native_state is not None else None
+        for effect in getattr(action, "effects", None) or []:
+            if not isinstance(effect, dict):
+                continue
+            declared = effect.get("attribute")
+            change = effect.get("change_value")
+            if projected is None:
+                self.effects.append(
+                    {
+                        "attribute": declared,
+                        "change_value": normalize_effect_delta(declared, change),
+                    }
+                )
+                continue
+            normalized, projected = self._effective_delta(declared, change, projected)
+            self.effects.append({"attribute": _utility_attribute(_canonical_attribute(declared)),
+                                 "change_value": normalized})
+
+    @staticmethod
+    def _effective_delta(declared, change, projected):
+        try:
+            canonical = _canonical_attribute(declared)
+        except ValueError:
+            return normalize_effect_delta(declared, change), projected
+        current = projected.get(canonical, projected.get(declared, 0.0))
+        try:
+            parsed = _AttributeEffect({"attribute": declared, "change_value": change})
+            absolute = parsed.scalar_result(current)
+        except (ValueError, TypeError):
+            # Descriptor-only compatibility: non-numeric descriptors do not
+            # project into the view, matching GOAP projection behavior.
+            return normalize_effect_delta(declared, change), projected
+        if not isinstance(absolute, (int, float)) or isinstance(absolute, bool):
+            return normalize_effect_delta(declared, change), projected
+        projected[canonical] = absolute
+        if declared != canonical:
+            projected[declared] = absolute
+        return normalize_effect_delta(canonical, absolute - current), projected
+
+
+def build_utility_action_view(action, native_state=None):
+    """Return the normalized-utility view of an action, or the action itself when trivial.
+
+    With a native-scale state, each need delta becomes the realizable change:
+    clamp(current + Δ) − current, normalized (#818 review item #15).
+    """
+    effects = getattr(action, "effects", None)
+    if not effects or not any(isinstance(effect, dict) for effect in effects):
+        return action
+    return _UtilityActionView(action, native_state)
+
+
+def normalize_state_for_utility(state_dict):
+    """Divide native 0-100 need values by 100 for the normalized utility boundary (#740).
+
+    Happiness fractions and money (credits) pass through directly. Canonical
+    hunger_level/health_status keys are also emitted under the "hunger"/"health"
+    alias keys that the normalized utility scoring reads. Non-dict inputs pass
+    through untouched.
+    """
+    if not isinstance(state_dict, dict):
+        return state_dict
+    state_dict = native_character_state(state_dict)
+    normalized = dict(state_dict)
+    for key, value in state_dict.items():
+        if (
+            key in _NATIVELY_SCALED_NEED_ATTRIBUTES
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        ):
+            normalized[key] = float(value) / 100.0
+    for canonical, alias in (("hunger_level", "hunger"), ("health_status", "health")):
+        if alias not in normalized and canonical in normalized:
+            normalized[alias] = normalized[canonical]
+    return normalized
+
+
+class _SignedRemainingGoalView:
+    """Read-only goal view carrying normalized signed remaining changes (#740)."""
+
+    def __init__(self, goal, remaining):
+        self.goal = goal
+        self.name = getattr(goal, "name", None)
+        self.target_effects = remaining
+        self.priority = getattr(goal, "priority", 0.5)
+        self.urgency = getattr(goal, "urgency", self.priority)
+
+
+def build_signed_remaining_goal(goal, normalized_state):
+    """Re-express an absolute-target goal as normalized signed remaining changes (#740).
+
+    Positive targets are minimums: the remaining change is positive until the
+    target is met, so over-satisfying effects stop accruing the goal bonus.
+    Negative targets are maximums (hunger <= |target|): the remaining change
+    stays negative, so hunger-reducing effects keep the bonus even when already
+    satisfied — matching the pre-change delta-style goal semantics.
+    Non-numeric (delta-style) targets pass through untouched.
+    """
+    targets = getattr(goal, "target_effects", None)
+    if (
+        not isinstance(targets, dict)
+        or not targets
+        or not isinstance(normalized_state, dict)
+        or not normalized_state
+    ):
+        return goal
+    remaining = {}
+    numeric_state = False
+    for attribute, target in targets.items():
+        key = _utility_attribute(_canonical_attribute(attribute))
+        current = normalized_state.get(key, normalized_state.get(attribute, 0.0))
+        if isinstance(target, (int, float)) and not isinstance(target, bool):
+            target_normalized = normalize_effect_delta(attribute, target)
+            if target_normalized >= 0:
+                # Minimum target: satisfied targets clamp to zero so no goal
+                # bonus accrues to actions that move away from it (#818 review).
+                remaining[key] = max(0.0, target_normalized - current)
+            else:
+                # Maximum target: keep the signed negative remainder (hunger-
+                # reducing effects keep the bonus, matching delta-style goals).
+                remaining[key] = target_normalized - current
+            numeric_state = True
+        else:
+            remaining[key] = target
+    if not numeric_state:
+        return goal
+    return _SignedRemainingGoalView(goal, remaining)
+
+
+def calculate_native_action_utility(native_state, action, current_goal=None):
+    """Bridge a native world snapshot to the normalized, delta-based scorer."""
+    native_state = native_character_state(native_state)
+    normalized = normalize_state_for_utility(native_state)
+    return calculate_action_utility(
+        normalized, build_utility_action_view(action, native_state),
+        build_signed_remaining_goal(current_goal, normalized),
+    )
+
+
+def calculate_native_plan_utility(native_state, plan, current_goal=None):
+    """Score native actions sequentially without mutating the supplied state."""
+    simulated = native_character_state(native_state)
+    total = 0.0
+    for action in plan:
+        total += calculate_native_action_utility(simulated, action, current_goal)
+        for effect in getattr(action, 'effects', None) or ():
+            if not isinstance(effect, dict):
+                continue
+            try:
+                parsed = _AttributeEffect(effect)
+                simulated[parsed.attribute] = parsed.scalar_result(simulated.get(parsed.attribute, 0))
+            except (TypeError, ValueError):
+                continue
+        simulated = native_character_state(simulated)
+    return total
 
 
 # === CONSTANTS ===
@@ -514,13 +782,29 @@ def evaluate_goal_importance(
 
 
 def is_goal_achieved(goal, character_state: State):
-    if hasattr(goal, "target_effects") and isinstance(goal.target_effects, dict):
+    """Full Goals use Conditions; metadata uses explicit native numeric targets.
 
-        for effect, target_value in goal.target_effects.items():
-            if character_state.get(effect, 0) < target_value:
-                return False
-        return True
-    return False  # Default if goal has no target_effects to check
+    Empty metadata is incomplete. An empty full Goal retains its deliberate
+    empty-condition contract. Never infer completion from priority or prose.
+    """
+    import math
+    from collections.abc import Mapping
+    if callable(getattr(goal, 'iter_completion_conditions', None)):
+        return goal.check_completion(character_state)
+    targets = getattr(goal, 'target_effects', None)
+    if not isinstance(targets, Mapping):
+        raise TypeError('Achievement requires a production Goal or target mapping')
+    if not targets:
+        return False
+    satisfied = True
+    for attribute, target in targets.items():
+        current = character_state.get(_canonical_attribute(attribute), character_state.get(attribute))
+        if type(target) not in (int, float) or not math.isfinite(target):
+            raise GoalEvaluationError(f"Goal {goal.name!r}: invalid target for {attribute!r}")
+        if type(current) not in (int, float) or not math.isfinite(current):
+            raise GoalEvaluationError(f"Goal {goal.name!r}: missing or invalid state attribute {attribute!r}")
+        satisfied &= current <= abs(target) + 1e-9 if target < 0 else current >= target - 1e-9
+    return bool(satisfied)
 
 
 # --- New Utility Calculation Functions ---

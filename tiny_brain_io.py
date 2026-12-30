@@ -1,6 +1,12 @@
+from tiny_cache import configure_model_cache
+
+# Configure before importing libraries that snapshot the environment.
+cache_dir = configure_model_cache()
+
 import json
 import re
 from unittest import result
+import logging
 # Graceful fallback for numpy
 try:
     from numpy import where
@@ -49,10 +55,6 @@ except ImportError:
 
 import re
 from collections import defaultdict
-import os
-
-os.environ["TRANSFORMERS_CACHE"] = "/mnt/d/transformers_cache"
-
 # Optional llama_cpp import
 try:
     from llama_cpp import Llama
@@ -63,52 +65,75 @@ except ImportError:
 
 remove_list = [r"\)", r"\(", "–", '"', '"', '"', r"\[.*\]", r".*\|.*", "—"]
 
+logger = logging.getLogger(__name__)
+
 
 class TinyBrainIO:
-    def __init__(self, model_name, model_special_args={}):
+    def __init__(self, model_name=None, model_special_args=None):
         self.model_name = model_name
-        self.model_special_args = model_special_args
+        self.model_special_args = model_special_args or {}
         self.model = None
         self.tokenizer = None
-        self.special_args = model_special_args.get(model_name, {})
+        self.special_args = self.model_special_args.get(model_name, {})
         self.model_path = None
-        self.n_ctx = 512
+        self.n_ctx = 2048
         self.n_threads = 6
         self.n_gpu_layers = 0
         self.offload_kqv = False
         self.use_mlock = True
         self.device = "cuda" if (TORCH_AVAILABLE and torch.cuda.is_available()) else "cpu"
-        self.load_model()
+        self.load_error = None
+        self.load_model(model_name)
 
     def load_model(self, model_name="alexredna/TinyLlama-1.1B-Chat-v1.0-reasoning-v2"):
         if model_name is not None:
             self.model_name = model_name
-        if "gguf" in self.model_name.lower():
-            if not LLAMA_CPP_AVAILABLE:
-                print("Warning: llama_cpp not available, cannot load GGUF models")
-                return
-            self.model = Llama(
-                model_path="./" + self.model_name,
-                n_ctx=self.n_ctx,
-                n_threads=self.n_threads,
-                n_gpu_layers=self.n_gpu_layers,
-                offload_kqv=self.offload_kqv,
-                use_mlock=self.use_mlock,
-            )
-        else:
-            if not TRANSFORMERS_AVAILABLE:
-                print("Warning: transformers not available, cannot load HuggingFace models")
-                return
-            self.model = AutoModelForCausalLM.from_pretrained(
+        self.model = None
+        self.tokenizer = None
+        self.load_error = None
+
+        try:
+            if "gguf" in self.model_name.lower():
+                if not LLAMA_CPP_AVAILABLE:
+                    logger.warning(
+                        "llama_cpp not available, cannot load GGUF model %s",
+                        self.model_name,
+                    )
+                    return
+                self.model = Llama(
+                    model_path="./" + self.model_name,
+                    n_ctx=self.n_ctx,
+                    n_threads=self.n_threads,
+                    n_gpu_layers=self.n_gpu_layers,
+                    offload_kqv=self.offload_kqv,
+                    use_mlock=self.use_mlock,
+                )
+            else:
+                if not TRANSFORMERS_AVAILABLE:
+                    logger.warning(
+                        "transformers not available, cannot load HuggingFace model %s",
+                        self.model_name,
+                    )
+                    return
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    self.model_name,
+                    trust_remote_code=True,
+                    **self.special_args,
+                    cache_dir=cache_dir,
+                ).to(self.device)
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    self.model_name,
+                    cache_dir=cache_dir,
+                    trust_remote_code=True,
+                )
+        except Exception as exc:
+            self.load_error = exc
+            self.model = None
+            self.tokenizer = None
+            logger.warning(
+                "Failed to load model %s; TinyBrainIO will use no-model fallback. error=%s",
                 self.model_name,
-                trust_remote_code=True,
-                **self.special_args,
-                cache_dir="/mnt/d/transformers_cache",
-            ).to(self.device)
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                self.model_name,
-                cache_dir="/mnt/d/transformers_cache",
-                trust_remote_code=True,
+                exc,
             )
 
     def input_to_model(self, prompts, reset_model=True):
@@ -124,15 +149,17 @@ class TinyBrainIO:
             print(f"\nPrompt: {text} \n")
             print(f"---------------------------------------------- \n")
             print(f"Type: {type(text)} \n")
-            text = re.sub(r"|".join(map(re.escape, remove_list)), "", text)
-            text = text.replace("  ", " ")
+            bound_choices = 'Available economic choices:' in text
+            if not bound_choices:
+                text = re.sub(r"|".join(map(re.escape, remove_list)), "", text)
+                text = text.replace("  ", " ")
             # Measure the processing time
             if "gguf" in self.model_name.lower():
                 if not LLAMA_CPP_AVAILABLE:
                     results.append(("GGUF model not available", "0.0"))
                     continue
                 start_time = time.time()
-                output = self.model(text, max_tokens=256, stop="</s>", echo=True)
+                output = self.model(text, max_tokens=256, stop="</s>", echo=not bound_choices)
                 end_time = time.time()
                 print(output)
                 generated_text = output["choices"][0]["text"]
@@ -145,24 +172,25 @@ class TinyBrainIO:
                     self.device
                 )
                 start_time = time.time()
-                output = self.model.generate(
-                    input_ids, max_new_tokens=20, no_repeat_ngram_size=2
-                )
+                # Bound JSON selectors contain UUIDs and may legitimately reuse token sequences.
+                limits = ({'max_new_tokens': 256} if bound_choices else
+                          {'max_new_tokens': 20, 'no_repeat_ngram_size': 2})
+                output = self.model.generate(input_ids, **limits)
                 print(output)
                 end_time = time.time()
 
                 # Decode the generated text
-                generated_text = self.tokenizer.decode(
-                    output[0], skip_special_tokens=True
-                )
+                new_tokens = output[0][input_ids.shape[-1]:] if bound_choices else output[0]
+                generated_text = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
                 print(f"\nGenerated text pre-clean: {generated_text} \n")
-            try:
-                if "I choose" in generated_text and "I choose" in text:
-                    generated_text = generated_text.split("I choose ")[1]
-                else:
-                    generated_text = generated_text.replace(text, "")
-            except:
-                generated_text = generated_text
+            if not bound_choices:
+                try:
+                    if "I choose" in generated_text and "I choose" in text:
+                        generated_text = generated_text.split("I choose ")[1]
+                    else:
+                        generated_text = generated_text.replace(text, "")
+                except:
+                    generated_text = generated_text
             print(f"\nGenerated text: {generated_text} \n")
             # Calculate processing time
             processing_time = end_time - start_time

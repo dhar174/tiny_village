@@ -208,6 +208,13 @@ Character Turn → StrategyManager.decide_action()
 → EventHandler.process_consequences()
 ```
 
+### EventHandler integration (#219)
+
+The live controller consumes the handler's successful event receipts and queues
+typed plan requests for explicitly targeted villagers. Untargeted events keep
+their world consequences without creating villager plans. The existing simulation
+cadence and action executor own effects, memory, counters, and feedback.
+
 ### Error Handling Strategy
 - **LLM Failures**: Fallback to rule-based decisions
 - **Action Validation**: Reject invalid actions, request clarification

@@ -84,11 +84,19 @@ class BuildingService:
     
     def can_provide(self, character, building_resources: ResourcePool) -> bool:
         """Check if service can be provided based on character wealth and building resources."""
+        if getattr(type(character), '_mutate_scalar', None) is not None and character.graph_manager is None:
+            return False
         # Check character wealth for positive-cost services
         if self.cost > 0:
             if not hasattr(character, 'wealth_money'):
                 return False
-            if character.wealth_money < self.cost:
+            wealth = character.wealth_money
+            if getattr(type(character), '_mutate_scalar', None) is not None and character.graph_manager is not None:
+                try:
+                    wealth = character.graph_manager.get_character_state(character)['wealth_money']
+                except (KeyError, ValueError):
+                    return False
+            if wealth < self.cost:
                 return False
         
         # Check building has required resources
@@ -339,11 +347,12 @@ class BuildingManager:
         },
     }
     
-    def __init__(self):
+    def __init__(self, *, live_economy=False):
         """Initialize the building manager."""
         self.building_resources: Dict[str, ResourcePool] = {}
         self.last_production_tick: Dict[str, int] = {}
         self.service_history: List[Dict[str, Any]] = []
+        self.live_economy = live_economy
         
     def register_building(self, building_id: str, building_type: str) -> None:
         """
@@ -397,7 +406,7 @@ class BuildingManager:
             return False
         
         # Get production config for this building type
-        prod_config = self.BUILDING_PRODUCTION.get(building_type)
+        prod_config = self._production_config(building_type)
         if not prod_config:
             return False
         
@@ -408,6 +417,9 @@ class BuildingManager:
         
         # Process consumption first
         resources = self.building_resources[building_id]
+        if any(resources.get(resource_type) < amount
+               for resource_type, amount in prod_config.get('consumes', {}).items()):
+            return False
         for resource_type, amount in prod_config.get("consumes", {}).items():
             if not resources.consume(resource_type, amount):
                 logger.debug(f"Building {building_id} cannot produce - insufficient {resource_type.value}")
@@ -421,6 +433,21 @@ class BuildingManager:
         logger.debug(f"Building {building_id} produced resources at tick {current_tick}")
         return True
     
+    def _production_config(self, building_type):
+        config = self.BUILDING_PRODUCTION.get(building_type, {})
+        # In the live economy staffed shifts own new food production.
+        return {} if self.live_economy and ResourceType.FOOD in config.get('produces', {}) else config
+
+    def _offer_service(self, service, character):
+        graph = getattr(character, 'graph_manager', None)
+        if not self.live_economy and getattr(graph, 'economic_simulation', None) is None:
+            return True
+        # Legacy services have no funded counterparty or owned-food debit.
+        return (service.cost == 0 and ResourceType.FOOD not in service.resource_requirements
+                and ResourceType.FOOD not in service.resource_outputs
+                and not any(effect.get('attribute') in {'hunger_level', 'hunger', 'money', 'wealth_money'}
+                            for effect in service.effects))
+
     def get_available_services(self, building_type: str, character) -> List[BuildingService]:
         """
         Get list of services available at a building type for a character.
@@ -433,7 +460,7 @@ class BuildingManager:
             List of available services
         """
         services_config = self.BUILDING_SERVICES.get(building_type, {})
-        return list(services_config.values())
+        return [service for service in services_config.values() if self._offer_service(service, character)]
     
     def provide_service(
         self,
@@ -458,7 +485,7 @@ class BuildingManager:
         services = self.BUILDING_SERVICES.get(building_type, {})
         service = services.get(service_name.lower().replace(" ", "_"))
         
-        if not service:
+        if not service or not self._offer_service(service, character):
             return False, f"Service '{service_name}' not available at {building_type}"
         
         # Get building resources
@@ -485,7 +512,10 @@ class BuildingManager:
                 return False, "Character cannot participate in monetary transactions for this service"
 
             # Deduct or pay cost to character
-            if service.cost > 0:
+            if service.cost and getattr(type(character), '_mutate_scalar', None) is not None:
+                character._mutate_scalar('wealth_money', lambda current: (
+                    max(0, current - service.cost) if service.cost > 0 else current - service.cost))
+            elif service.cost > 0:
                 character.wealth_money = max(0, character.wealth_money - service.cost)
             elif service.cost < 0:
                 # Service pays the character
@@ -548,6 +578,15 @@ class BuildingManager:
             else:
                 # Direct attribute
                 if hasattr(character, attribute):
+                    if getattr(type(character), '_mutate_scalar', None) is not None:
+                        def calculate(current):
+                            from actions import _validate_numeric_change
+                            result = _validate_numeric_change(attribute, current, current + change_value)
+                            if attribute == 'thirst':
+                                result = max(0, min(100, result))
+                            return result
+                        character._mutate_scalar(attribute, calculate)
+                        return
                     current_value = getattr(character, attribute, 0)
                     new_value = current_value + change_value
                     
@@ -562,6 +601,8 @@ class BuildingManager:
                     setattr(character, attribute, new_value)
                     
         except Exception as e:
+            if getattr(type(character), '_mutate_scalar', None) is not None:
+                raise
             logger.warning(f"Error applying service effect: {e}")
     
     def get_building_resources(self, building_id: str) -> Optional[Dict[str, int]]:
@@ -592,7 +633,7 @@ class BuildingManager:
         resources = self.get_building_resources(building_id)
         services = [service.name for service in self.get_available_services(building_type, None)]
         
-        prod_config = self.BUILDING_PRODUCTION.get(building_type, {})
+        prod_config = self._production_config(building_type)
         
         return {
             "building_id": building_id,

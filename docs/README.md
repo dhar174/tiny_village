@@ -2,19 +2,32 @@
 
 This directory contains organized documentation for the Tiny Village project.
 
+## Current backlog review
+
+- [#734 backlog triage](planning/issue-734/README.md): original 261 issues,
+  current additions, pinned PR handoffs and retained audit failures. This is
+  the historical review input merged in #797.
+- [Approved #734 publication](planning/issue-734-publication/README.md): D027,
+  verified GitHub updates and #734 completion; #735 is ready in PR #703.
+
 ## Directory Structure
 
 ### 📚 `/guides/` - User Guides
 User-facing documentation for getting started and using the system.
 
 - **QUICKSTART.md** - Quick start guide for running demos
+- **[DEPENDENCY_PROFILES.md](guides/DEPENDENCY_PROFILES.md)** - Hash-locked Python 3.12 core, visual, development and optional feature installs
 - **QUICKSTART_CHECKPOINTS.md** - Guide to the checkpoint system
 - **LLM_INTEGRATION_USAGE_GUIDE.md** - How to use LLM integration features
 
 ### 📖 `/reference/` - Technical Reference
 Current technical documentation and API references for the system's components.
 
-- **AGENTS.md** - Developer agent guidelines and architecture overview
+- **[Legacy gameplay regressions](reference/legacy-gameplay-regressions.md)** - Audit evidence, API migration and repair ownership
+
+- **[runtime-units.md](reference/runtime-units.md)** - Canonical need/resource units, aliases and utility boundaries (#740)
+
+- **AGENTS.md** - Supplemental developer-agent architecture background (see root `/AGENTS.md` for the canonical guide)
 - **SYSTEM_INTEGRATION_COMPLETE.md** - Complete system integration documentation
 - **MINIMUM_DEMO_STATUS.md** - Current implementation status and demo capabilities
 - **CHECKPOINT_SYSTEM_DOCUMENTATION.md** - Checkpoint and save system documentation
@@ -32,6 +45,8 @@ Current technical documentation and API references for the system's components.
 
 ### 🧪 `/testing/` - Testing Documentation
 Guidelines and best practices for testing.
+
+- **[issue-740-closeout.md](testing/issue-740-closeout.md)** - Runtime-unit investigation, exact state traces and conditional closure evidence
 
 - **MEMORY_TESTING_BEST_PRACTICES.md** - Best practices for memory testing
 - **MEMORY_TESTING_GUIDELINES.md** - Guidelines for memory system tests
@@ -83,6 +98,7 @@ Deep-dive documentation on system architecture and design decisions.
 - gui_display_analysis.md
 - high_level_architecture.md
 - memory_manager_deep_dive.md
+- module_connectivity_map.md
 - strategy_management_architecture.md
 
 ### `/critical_analysis/` - Critical Analysis
@@ -109,7 +125,9 @@ GitHub-specific documentation and agent definitions.
 - `.github/copilot-instructions.md` - Copilot agent instructions
 - `.github/IMPLEMENTATION_ISSUES_INDEX.md` - Index of implementation issues
 - `.github/agents/*.agent.md` - Copilot agent definitions
+- `.github/instructions/*.instructions.md` - Repository-specific Copilot instructions and workflow rules
 - `.github/issue_templates/*.md` - Issue templates
+- `.github/skills/**/SKILL.md` - Reusable agent skills and bundled references
 
 ## Quick Links
 
@@ -119,7 +137,8 @@ GitHub-specific documentation and agent definitions.
 
 ### For Developers
 - **System architecture**: See [/design_docs/high_level_architecture.md](../design_docs/high_level_architecture.md)
-- **Agent guidelines**: See [/reference/AGENTS.md](reference/AGENTS.md)
+- **Module connectivity**: See [/design_docs/module_connectivity_map.md](../design_docs/module_connectivity_map.md)
+- **Agent guidelines**: Start with [`../AGENTS.md`](../AGENTS.md), then use [/reference/AGENTS.md](reference/AGENTS.md) for supplemental background
 - **Current status**: See [/reference/MINIMUM_DEMO_STATUS.md](reference/MINIMUM_DEMO_STATUS.md)
 
 ### For Testers
@@ -152,3 +171,7 @@ When adding new documentation:
 - **Historical/completed work** → `/archived/`
 - **Deep architecture** → `/design_docs/`
 - **Analysis reports** → `/critical_analysis/`
+
+- [Production Goal contract (#802)](testing/issue-802-goal-contract.md) — completion interface, real-world acceptance and retained limitations.
+
+- [Utility Goal contract (#774)](testing/issue-774-utility-goal.md) — explicit metadata, full Goal bridge and retained test evidence.

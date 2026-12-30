@@ -17,6 +17,8 @@ from functools import lru_cache
 import importlib
 import numpy as np
 
+PARTNER_EDGE_TYPE = "partner"
+
 
 # Utility functions for social calculations
 @lru_cache(maxsize=1024)
@@ -170,6 +172,24 @@ def update_trust(
     return trust
 
 
+def relationship_strength_scale(attrs):
+    """Read explicit units, with a compatibility rule for unmarked legacy edges."""
+    scale = attrs.get("strength_scale")
+    if scale in (1, 100):
+        return scale
+    return 100 if attrs.get("strength", 0) > 1 else 1
+
+
+def relationship_strength_fraction(attrs, *, default=0):
+    scale = relationship_strength_scale(attrs)
+    return max(0, min(1, attrs.get("strength", default * scale) / scale))
+
+
+def relationship_strength_points(attrs):
+    scale = relationship_strength_scale(attrs)
+    return max(0, min(scale, attrs.get("strength", 0))) * (100 // scale)
+
+
 class SocialModel:
     """
     SocialModel handles all social simulation logic including relationship calculations,
@@ -178,6 +198,20 @@ class SocialModel:
     This class operates on WorldState (graph data) provided as a dependency and is 
     designed to be independent of the GraphManager's internal structure.
     """
+
+    RELATIONSHIP_EDGE_FIELDS = {
+        "relationship_type",
+        "trust",
+        "emotional",
+        "strength",
+        "historical",
+        "interaction_frequency",
+        "interaction_count",
+        "romance_compatibility",
+        "romanceable",
+        "romance_interest",
+        "romance_value",
+    }
     
     def __init__(self, world_state=None):
         """
@@ -664,7 +698,7 @@ class SocialModel:
             
             trust = attrs.get("trust", 0)
             emotional = attrs.get("emotional", 0)
-            strength = attrs.get("strength", 0)
+            strength = relationship_strength_fraction(attrs)
             
             trust_values.append(trust)
             emotional_values.append(emotional)
@@ -701,7 +735,7 @@ class SocialModel:
         
         trust = attrs.get("trust", 0)
         emotional = attrs.get("emotional", 0)  
-        strength = attrs.get("strength", 0)
+        strength = relationship_strength_fraction(attrs)
         historical = attrs.get("historical", 0)
         interaction_frequency = attrs.get("interaction_frequency", 0)
         
@@ -777,6 +811,8 @@ class SocialModel:
         try:
             if hasattr(self.world_state, 'neighbors'):
                 return list(self.world_state.neighbors(node))
+            elif hasattr(self.world_state, 'get_neighbors'):
+                return self.world_state.get_neighbors(node)
             elif hasattr(self.world_state, 'G'):
                 return list(self.world_state.G.neighbors(node))
         except:
@@ -798,22 +834,30 @@ class SocialModel:
         return neighbors
         
     def _has_edge(self, node1, node2):
-        """Check if edge exists between two nodes."""
-        if hasattr(self.world_state, 'has_edge'):
-            return self.world_state.has_edge(node1, node2)
-        elif hasattr(self.world_state, 'G'):
-            return self.world_state.G.has_edge(node1, node2)
-        return False
-        
+        return self._relationship_attributes(node1, node2) is not None
+
     def _get_edge_attributes(self, node1, node2):
-        """Get all edge attributes between two nodes."""
-        if hasattr(self.world_state, 'get_edge_data'):
-            data = self.world_state.get_edge_data(node1, node2)
-            return data if data else {}
-        elif hasattr(self.world_state, 'G'):
-            if self.world_state.G.has_edge(node1, node2):
-                return dict(self.world_state.G[node1][node2])
-        return {}
+        """Read a detached view of the pair's social edge."""
+        return dict(self._relationship_attributes(node1, node2) or {})
+
+    def _relationship_attributes(self, node1, node2):
+        """Select the live social edge for either graph adapter."""
+        state = self.world_state
+        if hasattr(state, '_relationship_key'):
+            key = state._relationship_key(node1, node2)
+            return None if key is None else state.G[node1][node2][key]
+
+        graph = getattr(state, 'G', getattr(state, 'graph', None))
+        get_edge_data = getattr(graph, 'get_edge_data', None) or getattr(state, 'get_edge_data', None)
+        if get_edge_data is None:
+            return None
+        data = get_edge_data(node1, node2)
+        if data is None or data.get('type') == PARTNER_EDGE_TYPE:
+            return None
+        if data and all(isinstance(value, dict) for value in data.values()):
+            key, attrs = self._select_relationship_edge(data)
+            return None if key is None else attrs
+        return data
         
     def _get_edge_attribute(self, node1, node2, attr_name):
         """Get specific edge attribute."""
@@ -822,13 +866,51 @@ class SocialModel:
         
     def _set_edge_attribute(self, node1, node2, attr_name, value):
         """Set specific edge attribute."""
-        if hasattr(self.world_state, 'G') and self.world_state.G.has_edge(node1, node2):
-            self.world_state.G[node1][node2][attr_name] = value
+        attrs = self._relationship_attributes(node1, node2)
+        if attrs is not None:
+            attrs[attr_name] = value
             
     def _get_node_attributes(self, node):
         """Get all node attributes."""
         if hasattr(self.world_state, 'nodes'):
             return self.world_state.nodes.get(node, {})
+        elif hasattr(self.world_state, 'get_node_attributes'):
+            return self.world_state.get_node_attributes(node)
         elif hasattr(self.world_state, 'G'):
             return self.world_state.G.nodes.get(node, {})
         return {}
+
+    def _select_relationship_edge(self, edge_data):
+        """Select the most likely relationship edge from multigraph edge data."""
+        if not edge_data or not all(isinstance(value, dict) for value in edge_data.values()):
+            return None, {}
+
+        def edge_score(item):
+            edge_key, attrs = item
+            field_count = sum(1 for field in self.RELATIONSHIP_EDGE_FIELDS if field in attrs)
+            # A relationship edge in this codebase is most often the production
+            # character_character edge, but older or ad hoc graph fixtures may
+            # only expose the same intent through relationship-shaped fields.
+            probable_relationship_edge = (
+                edge_key in ("character_character", "friend", "friendship")
+                or attrs.get("type") in ("character_character", "friend", "friendship")
+                or field_count > 0
+            )
+            # Prefer edges that look like relationship storage first, then
+            # production's character_character type/key, then richer
+            # relationship metadata, and finally fall back to the edge key so
+            # ties resolve deterministically instead of depending on insertion
+            # order.
+            return (
+                probable_relationship_edge,
+                attrs.get("type") == "character_character",
+                edge_key == "character_character",
+                edge_key in ("friend", "friendship") or attrs.get("type") in ("friend", "friendship"),
+                "relationship_type" in attrs,
+                field_count,
+                str(edge_key),
+            )
+
+        social_edges = (item for item in edge_data.items()
+                        if item[0] != PARTNER_EDGE_TYPE and item[1].get("type") != PARTNER_EDGE_TYPE)
+        return max(social_edges, key=edge_score, default=(None, {}))

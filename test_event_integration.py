@@ -209,15 +209,14 @@ class TestEventIntegration(unittest.TestCase):
             ]
         )
 
-        # Test triggering cascading events
-        try:
-            cascading_events = self.game_controller.event_handler._trigger_cascading_events(parent_event)
-            self.assertIsInstance(cascading_events, list, 
-                                "Cascading events should return a list")
-        except Exception as e:
-            # Expected in test environment due to dependencies
-            self.assertIsInstance(e, (ImportError, AttributeError, TypeError),
-                                f"Unexpected error: {e}")
+        handler = self.game_controller.event_handler
+        handler.add_event(parent_event)
+        summary, receipts = handler.process_events_with_receipts(parent_event.date)
+        self.assertEqual(summary["processed_events"], ["Village Festival", "Festival Cleanup"])
+        self.assertEqual(summary["cascading_events"], ["Festival Cleanup"])
+        self.assertEqual(summary["failed_events"], [])
+        self.assertIs(receipts[0], parent_event)
+        self.assertEqual(receipts[1].name, "Festival Cleanup")
 
 
 class TestEventSystemRobustness(unittest.TestCase):

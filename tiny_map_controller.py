@@ -6,7 +6,11 @@ import logging
 import os
 from typing import Dict, List, Tuple, Optional, Set
 from functools import lru_cache
+from zlib import crc32
 from tiny_locations import LocationManager, PointOfInterest
+from tiny_village_art import meadow, paint_building, villager_sprite
+
+BUILDING_INFO_METADATA_KEYS = ('capacity', 'owner', 'value', 'description')
 
 
 class InfoPanel:
@@ -203,10 +207,30 @@ class ContextMenu:
 
 
 class MapController:
-    def __init__(self, map_image_path, map_data):
-        # Load map image with comprehensive error handling
-        self.map_image = self._load_map_image_safely(map_image_path)
-        self.map_data = map_data  # Metadata about map features
+    @classmethod
+    def from_restored_world(cls, world):
+        """Project the staged entities into the same grid used for clicks and drawing."""
+        footprints = []
+        for building in world.buildings.values():
+            lot = building.location
+            footprints.append({
+                "uuid": building.uuid, "name": building.name, "type": building.building_type,
+                "rect": pygame.Rect(lot.x, lot.y, lot.width, lot.height),
+            })
+        data = {"width": world.width, "height": world.height, "terrain": dict(world.terrain),
+                "buildings": footprints}
+        village = cls(None, data, canvas_size=(world.width, world.height),
+                      restored_buildings=world.buildings.values())
+        for location in world.locations.values():
+            village.add_location(location)
+        return village
+
+    def __init__(self, map_image_path, map_data, *, canvas_size=(800, 600), restored_buildings=None):
+        self.map_data = map_data
+        self._canvas_size = canvas_size
+        self._name_font = None
+        self.map_image = (self._create_village_meadow() if map_image_path is None
+                          else self._load_map_image_safely(map_image_path))
         self.characters = {}  # Dictionary of characters currently on the map
         self.selected_character = None  # For user interactions
         self.pathfinder = EnhancedAStarPathfinder(self.map_data)  # Enhanced pathfinding system
@@ -231,9 +255,11 @@ class MapController:
         self.info_display_time = 0
         self.info_timeout = 5.0  # How long to show info panels
         # Building management - convert legacy building data to Building objects
-        self.buildings = []  # List of Building objects
-        self.location_manager = None  # Will be set if LocationManager is used
-        self._initialize_buildings()
+        if restored_buildings is None:
+            self.buildings = []
+            self._initialize_buildings()
+        else:
+            self.buildings = list(restored_buildings)
     
     def _load_map_image_safely(self, map_image_path):
         """
@@ -247,7 +273,6 @@ class MapController:
         """
         try:
             if not map_image_path:
-                logging.warning("No map image path provided, creating default map")
                 return self._create_default_map_image()
             
             # Check if file exists
@@ -271,6 +296,16 @@ class MapController:
             logging.error(f"Critical error in map image loading: {e}")
             return self._create_default_map_image()
     
+    def _create_village_meadow(self):
+        """Generate the normal-launch art with paths to the painted doors."""
+        try:
+            footprints = tuple(rect for building in self.map_data.get("buildings", ())
+                               if (rect := self.get_building_rect(building)))
+            return meadow(self._canvas_size, footprints)
+        except Exception as error:
+            logging.error("Could not generate pixel meadow: %s", error)
+            return self._create_default_map_image(*self._canvas_size)
+
     def _create_default_map_image(self, width=800, height=600):
         """
         Create a default map image when the original cannot be loaded.
@@ -614,7 +649,7 @@ class MapController:
 
 
         # Render locations (optional - for debugging or special visualization)
-        for location in self.location_manager.locations:
+        for location in getattr(self.location_manager, 'locations', ()):
             # Draw location boundaries with different colors based on properties
             color = self._get_location_render_color(location)
             pygame.draw.rect(surface, color, 
@@ -627,50 +662,47 @@ class MapController:
             # Draw POI center
             pygame.draw.circle(surface, (255, 255, 255), (poi.x, poi.y), 3)
 
-#         # Render buildings on the map
-#         for building in self.map_data["buildings"]:
-#             color = (150, 150, 150)
-#             if building == self.selected_building:
-#                 color = (100, 200, 100)  # Highlight selected building
-#             pygame.draw.rect(surface, color, building["rect"])
-        # Render buildings on the map using Building objects
-        for building in self.buildings:
-            location = building.get_location()
-            # Create a rect from location data
-            rect = pygame.Rect(location.x, location.y, location.width, location.height)
-            
-            # Color based on building type and properties
-            color = self._get_building_color(building)
-            pygame.draw.rect(surface, color, rect)
-            
-            # Optional: Add security/popularity indicators
-            if hasattr(building, 'get_security_level'):
-                security = building.get_security_level()
-                if security > 7:
-                    # Draw a small security indicator
-                    pygame.draw.circle(surface, (0, 255, 0), 
-                                     (rect.centerx, rect.centery), 3)
-        
-        # Fall back to legacy building rendering if no Building objects
-        if not self.buildings:
-            for building in self.map_data.get("buildings", []):
-                if "rect" in building:
-                    pygame.draw.rect(surface, (150, 150, 150), building["rect"])
+        for building in self.buildings or self.map_data.get("buildings", ()):
+            rect = self.get_building_rect(building)
+            if rect is None:
+                continue
+            paint_building(surface, rect, self._get_building_type(building))
+            if hasattr(building, 'get_security_level') and building.get_security_level() > 7:
+                pygame.draw.circle(surface, (0, 255, 0), rect.center, 3)
 
-        # Render characters on the map
-        for character in self.characters.values():
-            pygame.draw.circle(surface, character.color, character.position, 5)
+        for _, character in self._villagers_in_draw_order():
+            art, rect = self._villager_art(character)
+            x, y = rect.midbottom
+            shadow = (x - 11, y - 6, 22, 9)
+            pygame.draw.ellipse(surface, '#45613c', shadow)
+            if self.selected_character is character:
+                pygame.draw.ellipse(surface, '#f8de95', shadow, 2)
+            surface.blit(art, rect)
+            self._draw_villager_name(surface, character.name, (x, y + 4))
 
-        # Render selected character indicator
-        if self.selected_character:
-            pygame.draw.circle(
-                surface, (255, 0, 0), self.selected_character.position, 10, 2
-            )
-            
-        # Render interactive UI components
         self.context_menu.render(surface)
         self.info_panel.render(surface)
-    
+
+    def _villagers_in_draw_order(self):
+        return sorted(self.characters.items(), key=lambda item: item[1].position[1])
+
+    @staticmethod
+    def _villager_art(character):
+        color = tuple(pygame.Color(character.color))[:3]
+        variant = crc32(character.name.encode('utf-8')) % 3
+        sprite = villager_sprite(color, variant)
+        return sprite, sprite.get_rect(midbottom=tuple(character.position))
+
+    def _draw_villager_name(self, surface, name, anchor):
+        if not pygame.font.get_init():
+            return
+        if self._name_font is None:
+            self._name_font = pygame.font.Font(None, 17)
+        label = self._name_font.render(name, True, '#faefce')
+        rect = label.get_rect(midtop=anchor)
+        pygame.draw.rect(surface, '#263b31', rect.inflate(8, 4))
+        surface.blit(label, rect)
+
     def _get_building_color(self, building):
         """Get color for building based on its properties"""
         # Default building color
@@ -794,7 +826,7 @@ class MapController:
 
     def _update_location_visitors(self):
         """Update visitor tracking for all locations"""
-        for location in self.location_manager.locations:
+        for location in getattr(self.location_manager, 'locations', ()):
             # Check for missing visitors (characters that left)
             location.check_for_missing_visitors()
 
@@ -866,31 +898,6 @@ class MapController:
         self.context_menu.hide()
         self.info_panel.hide()
 
-    def clear_selections(self):
-        """Clear all selections."""
-        self.selected_character = None
-        self.selected_building = None
-        self.selected_location = None
-        # Check for POI click
-        poi = self.find_poi_at_point(position[0], position[1])
-        if poi:
-            self.select_poi(poi)
-            return
-
-        # Check for location click
-        locations = self.find_location_at_point(position[0], position[1])
-        if locations:
-            self.select_location(locations[0])  # Select first location if multiple
-            return
-
-        # Check for building click
-        if self.is_building(position):
-            self.enter_building(position)
-            return
-
-        # Clear selections if clicking empty space
-        self.clear_selections()
-
     def select_location(self, location):
         """Select a location and show its information"""
         self.selected_location = location
@@ -909,6 +916,8 @@ class MapController:
 
     def clear_selections(self):
         """Clear all selections"""
+        self.selected_character = None
+        self.selected_building = None
         self.selected_location = None
         self.selected_poi = None
         self.show_location_info = False
@@ -939,7 +948,8 @@ class MapController:
                 options.extend(recommended_activities)
 
         if building:
-            options.extend([f"Enter {building['name']}", f"Inspect {building['name']}"])
+            building_name = self._get_building_name(building)
+            options.extend([f"Enter {building_name}", f"Inspect {building_name}"])
 
         if not options:
             options.append("Move here")
@@ -958,24 +968,27 @@ class MapController:
             movement_modifier = self.get_terrain_movement_modifier(current_pos)
             modified_speed = character.speed * movement_modifier
             
-            if direction.length() < modified_speed * dt:
-                character.position = next_node
+            if direction.length() <= modified_speed * dt:
+                character.position = pygame.math.Vector2(next_node)
                 character.path.pop(0)
             else:
                 character.position += direction.normalize() * modified_speed * dt
+            graph = getattr(character, 'graph_manager', None)
+            if graph is not None and getattr(graph, 'economic_simulation', None) is not None:
+                graph.update_location(character, character.position)
 
     def is_character(self, position):
-        # Check if a character is at the clicked position
-        for char_id, char_info in self.characters.items():
-            if char_info.position.distance_to(pygame.math.Vector2(position)) < 10:
+        # Let the actor that paints the visible pixel win over any foot radius.
+        x, y = map(int, position)
+        for char_id, char_info in reversed(self._villagers_in_draw_order()):
+            art, rect = self._villager_art(char_info)
+            if rect.collidepoint(x, y) and art.get_at((x - rect.x, y - rect.y)).a:
                 return char_id
-        return None
 
-    def is_building(self, position):
-        # Check if a building is at the clicked position
-        for building in self.map_data["buildings"]:
-            if building["rect"].collidepoint(position):
-                return building
+        point = pygame.Vector2(position)
+        for char_id, char_info in self.characters.items():
+            if point.distance_to(char_info.position) < 10:
+                return char_id
         return None
 
     def select_character(self, char_id):
@@ -1001,7 +1014,7 @@ class MapController:
         building_info = self.get_building_info(building)
         self.info_panel.show(building_info, position)
         
-        print(f"Selected {building['name']}")
+        print(f"Selected {self._get_building_name(building)}")
 
     def get_character_info(self, character) -> Dict:
         """Get detailed information about a character for the info panel."""
@@ -1023,25 +1036,150 @@ class MapController:
             
         return info
 
+    def _is_building_target(self, building) -> bool:
+        """Return True for building dicts/objects based on building-specific shape.
+
+        Legacy map-data buildings are dicts with a ``rect`` entry. Object-backed
+        buildings expose attributes such as ``building_type`` or geometric
+        dimensions like ``length`` and ``width``. Character objects may expose
+        location-style helpers, but they typically do not have these
+        building-specific attributes.
+        """
+        if isinstance(building, dict):
+            return 'rect' in building
+
+        return (
+            hasattr(building, 'rect')
+            or hasattr(building, 'building_type')
+            or (hasattr(building, 'length') and hasattr(building, 'width'))
+        )
+
+    def _get_building_name(self, building) -> str:
+        """Get a building name from either legacy dict data or a Building object."""
+        if hasattr(building, 'get'):
+            return building.get('name', 'Unknown Building')
+        return getattr(building, 'name', 'Unknown Building')
+
+    def _get_building_type(self, building) -> str:
+        """Get a building type from either legacy dict data or a Building object."""
+        if hasattr(building, 'get'):
+            return building.get('building_type') or building.get('type', 'building')
+        return getattr(
+            building,
+            'building_type',
+            getattr(building, 'type', 'building'),
+        )
+
+    def get_building_rect(self, building) -> Optional[pygame.Rect]:
+        """Return a pygame.Rect for either a Building object or legacy building mapping."""
+        rect = None
+        if hasattr(building, 'get'):
+            rect = building.get('rect')
+            if isinstance(rect, pygame.Rect):
+                return rect
+
+        location = getattr(building, 'location', None)
+        if location is None and hasattr(building, 'get_location'):
+            try:
+                location = building.get_location()
+            except (AttributeError, TypeError):
+                logging.debug(
+                    "Building object did not provide a usable location",
+                    exc_info=True,
+                )
+                location = None
+
+        if isinstance(location, pygame.Rect):
+            return location
+
+        rect_signature = self._get_rect_signature(location)
+        if rect_signature is None:
+            coordinates = getattr(building, 'coordinates_location', None)
+            width = getattr(building, 'width', None)
+            height = getattr(building, 'length', None)
+            if height is None:
+                height = getattr(building, 'height', None)
+            if coordinates and width is not None and height is not None:
+                rect_signature = (coordinates[0], coordinates[1], width, height)
+
+        if rect_signature is None:
+            return None
+
+        return pygame.Rect(*rect_signature)
+
+    def _get_building_rect(self, building) -> Optional[pygame.Rect]:
+        """Backward-compatible private alias for building rect resolution."""
+        return self.get_building_rect(building)
+
+    def _get_rect_signature(self, rect) -> Optional[Tuple[int, int, int, int]]:
+        """Return a comparable `(x, y, width, height)` tuple for a rect-like object."""
+        if rect is None:
+            return None
+
+        x = getattr(rect, 'x', None)
+        if x is None:
+            x = getattr(rect, 'left', None)
+
+        y = getattr(rect, 'y', None)
+        if y is None:
+            y = getattr(rect, 'top', None)
+
+        width = getattr(rect, 'width', None)
+        height = getattr(rect, 'height', None)
+
+        if None in (x, y, width, height):
+            return None
+
+        return (x, y, width, height)
+
+    def _get_building_rect_signature(self, building) -> Optional[Tuple[int, int, int, int]]:
+        """Get a rect signature from either legacy dict data or a Building object."""
+        return self._get_rect_signature(self.get_building_rect(building))
+
+    def _get_original_building_data(self, building):
+        """Look up the legacy building dictionary that matches a Building object's rect."""
+        building_rect = self._get_building_rect_signature(building)
+        if building_rect is None:
+            return None
+
+        for original_data in self.map_data.get("buildings", []):
+            if not isinstance(original_data, dict):
+                continue
+            if self._get_rect_signature(original_data.get("rect")) == building_rect:
+                return original_data
+
+        return None
+
     def get_building_info(self, building) -> Dict:
         """Get detailed information about a building for the info panel."""
         info = {
-            'name': building.get('name', 'Unknown Building'),
-            'type': building.get('type', 'Building'),
+            'name': self._get_building_name(building),
+            'type': self._get_building_type(building),
         }
         
         # Add building-specific information
-        if 'rect' in building:
-            rect = building['rect']
-            info['position'] = f"({rect.x}, {rect.y})"
-            info['size'] = f"{rect.width} x {rect.height}"
-            info['area'] = rect.width * rect.height
-            
+        building_rect = self._get_building_rect_signature(building)
+        if building_rect is not None:
+            x, y, width, height = building_rect
+            info['position'] = f"({x}, {y})"
+            info['size'] = f"{width} x {height}"
+            info['area'] = width * height
+             
         # Add additional building attributes if available
-        for key in ['capacity', 'owner', 'value', 'description']:
-            if key in building:
-                info[key] = building[key]
-                
+        if hasattr(building, 'get'):
+            for key in BUILDING_INFO_METADATA_KEYS:
+                if key in building:
+                    info[key] = building[key]
+        else:
+            original_data = self._get_original_building_data(building)
+            for key in BUILDING_INFO_METADATA_KEYS:
+                if original_data and key in original_data:
+                    info[key] = original_data[key]
+                elif hasattr(building, key):
+                    value = getattr(building, key)
+                    if value is not None:
+                        info[key] = value
+                 
         return info
 
     def show_building_context_menu(self, building, position):
@@ -1053,7 +1191,7 @@ class MapController:
         ]
         
         # Add building-specific options
-        building_type = building.get('type', '')
+        building_type = self._get_building_type(building)
         if building_type == 'shop':
             options.insert(1, {'label': 'Browse Items', 'action': 'browse', 'target': building})
         elif building_type == 'house':
@@ -1090,8 +1228,8 @@ class MapController:
         action = option.get('action')
         target = option.get('target')
         
-        if action == 'enter' and hasattr(target, 'get'):
-            self.enter_building(target)
+        if action == 'enter' and self._is_building_target(target):
+            self.enter_building_target(target)
         elif action == 'details':
             self.show_target_details(target)
         elif action == 'directions':
@@ -1119,7 +1257,7 @@ class MapController:
 
     def show_target_details(self, target):
         """Show detailed information about the target."""
-        if hasattr(target, 'get'):  # Building
+        if self._is_building_target(target):
             info = self.get_building_info(target)
         elif hasattr(target, 'position'):  # Character
             info = self.get_character_info(target)
@@ -1131,25 +1269,27 @@ class MapController:
 
     def show_directions_to_target(self, target):
         """Show directions to the target location."""
-        if hasattr(target, 'get') and 'rect' in target:
-            target_pos = (target['rect'].centerx, target['rect'].centery)
-            print(f"Directions to {target.get('name', 'Unknown')}: {target_pos}")
+        target_rect = self._get_building_rect_signature(target)
+        if target_rect is not None:
+            x, y, width, height = target_rect
+            target_pos = (x + width // 2, y + height // 2)
+            print(f"Directions to {self._get_building_name(target)}: {target_pos}")
         else:
             print("Cannot provide directions to this target")
 
     def browse_building_items(self, building):
         """Browse items available in a building."""
-        print(f"Browsing items in {building.get('name', 'Unknown Building')}")
+        print(f"Browsing items in {self._get_building_name(building)}")
         # This would integrate with an inventory/shop system
 
     def knock_on_door(self, building):
         """Knock on a building's door."""
-        print(f"Knocking on the door of {building.get('name', 'Unknown Building')}")
+        print(f"Knocking on the door of {self._get_building_name(building)}")
         # This would trigger character interactions
 
     def join_building_activity(self, building):
         """Join an activity at a building."""
-        print(f"Joining activity at {building.get('name', 'Unknown Building')}")
+        print(f"Joining activity at {self._get_building_name(building)}")
         # This would integrate with the activity system
 
     def talk_to_character(self, character):
@@ -1188,11 +1328,32 @@ class MapController:
         print(f"Placing marker at {position}")
         # This would add a visual marker to the map
 
-    def enter_building(self, building):
-        """Enter a building and interact with it."""
-        if building:
+    def enter_building_target(self, building):
+        """Enter a known building target directly.
+
+        This is the preferred entry point for context-menu actions where the
+        selected building object/dict is already known. Use ``enter_building()``
+        when starting from a click position that still needs to be resolved to a
+        building.
+        """
+        if not building:
+            return
+
+        if hasattr(building, 'name'):
+            building_name = building.name
+            print(f"Entering {building_name}")
+
+            if hasattr(building, 'get_available_activities'):
+                activities = building.get_available_activities()
+                if activities:
+                    print(f"Available activities: {', '.join(activities)}")
+
+            if hasattr(building, 'get_security_level'):
+                security = building.get_security_level()
+                popularity = building.get_popularity_level()
+                print(f"Security level: {security}, Popularity: {popularity}")
+        else:
             print(f"Entering {building.get('name', 'Unknown Building')}")
-            # This would trigger building-specific interactions
 
     def is_building(self, position):
         # Check if a building is at the clicked position using Building objects
@@ -1207,30 +1368,14 @@ class MapController:
         return None
 
 
-    def enter_building(self, position):
-        # Enter a building and interact with it
-        building = self.is_building(position)
+    def enter_building(self, target):
+        """Enter a building using either a direct building target or a clicked position."""
+        building = target
+        if isinstance(target, (tuple, list)) and len(target) == 2:
+            building = self.is_building(target)
+
         if building:
-            # Handle Building objects vs legacy building data
-            if hasattr(building, 'name'):
-                building_name = building.name
-                print(f"Entering {building_name}")
-                
-                # Show available activities
-                if hasattr(building, 'get_available_activities'):
-                    activities = building.get_available_activities()
-                    if activities:
-                        print(f"Available activities: {', '.join(activities)}")
-                        
-                # Show location properties
-                if hasattr(building, 'get_security_level'):
-                    security = building.get_security_level()
-                    popularity = building.get_popularity_level()
-                    print(f"Security level: {security}, Popularity: {popularity}")
-            else:
-                # Legacy building data
-                building_name = building.get('name', 'Unknown Building')
-                print(f"Entering {building_name}")
+            self.enter_building_target(building)
     
     def find_safe_locations(self, min_security=7):
         """Find locations with high security for characters seeking safety"""
@@ -1432,27 +1577,20 @@ class EnhancedAStarPathfinder:
         """Jump function for Jump Point Search"""
         x, y = current
         dx, dy = direction
-
-        next_x, next_y = x + dx, y + dy
-
-        if not self.is_walkable((next_x, next_y)):
+        if not (dx or dy):
             return None
 
-        if (next_x, next_y) == goal:
-            return (next_x, next_y)
-
-        # Check for forced neighbors (indicating a jump point)
-        if self.has_forced_neighbors((next_x, next_y), direction):
-            return (next_x, next_y)
-
-        # Diagonal movement
-        if dx != 0 and dy != 0:
-            # Check horizontal and vertical jumps
-            if self.jump((next_x, next_y), (dx, 0), goal) or self.jump((next_x, next_y), (0, dy), goal):
-                return (next_x, next_y)
-
-        # Continue jumping in the same direction
-        return self.jump((next_x, next_y), direction, goal)
+        # Saved maps can be wider than Python's recursion limit.
+        while True:
+            x, y = x + dx, y + dy
+            point = (x, y)
+            if not self.is_walkable(point):
+                return None
+            if point == goal or self.has_forced_neighbors(point, direction):
+                return point
+            # A diagonal scan can probe straight lines, which scan iteratively too.
+            if dx and dy and (self.jump(point, (dx, 0), goal) or self.jump(point, (0, dy), goal)):
+                return point
 
     def has_forced_neighbors(self, position: Tuple[int, int], direction: Tuple[int, int]) -> bool:
         """Check if a position has forced neighbors (jump point condition)"""

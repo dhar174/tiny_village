@@ -9,9 +9,16 @@ For instance, if a new technology is discovered in the game, related actions (li
 
 """
 
+import ast
 import importlib
+import inspect
+import math
+from collections.abc import Mapping
+from contextvars import ContextVar
 
 import json
+from uuid import UUID
+import logging
 import operator
 
 from pyparsing import Char
@@ -24,10 +31,347 @@ from pyparsing import Char
 # from tiny_types import GraphManager as self.graph_manager
 from tiny_types import Character, Location, ItemObject, Event
 from tiny_util_funcs import is_numeric
+from runtime_recovery import WorldIntegrityError, note_attempt_failure
 
 # from tiny_graph_manager import GraphManager
 
 # self.graph_manager = GraphManager()
+
+logger = logging.getLogger(__name__)
+
+
+_ATTRIBUTE_ALIASES = {
+    "health": "health_status",
+    "hunger": "hunger_level",
+    "money": "wealth_money",
+    "wealth": "wealth_money",
+    "satisfaction": "current_satisfaction",
+}
+_NUMERIC_ATTRIBUTES = {
+    "energy", "health_status", "hunger_level", "wealth_money",
+    "job_performance", "happiness", "social_wellbeing", "mental_health",
+    "current_satisfaction",
+}
+# Core needs use native 0-100 units (#740); scalar effects on them are clamped
+# so deltas, `add:`, and numeric `set:` cannot push them outside the scale.
+_NEEDS_SCALAR_CLAMP_ATTRIBUTES = {
+    "energy", "hunger_level", "health_status", "mental_health",
+    "social_wellbeing", "job_performance", "current_satisfaction",
+}
+_EFFECT_TARGETS = {"initiator", "target", "target_character_in_location"}
+_MISSING = object()
+_ATTRIBUTE_WRITES = ContextVar('attribute_writes', default=())
+
+
+def _canonical_attribute(attribute):
+    if not isinstance(attribute, str) or not attribute.strip():
+        raise ValueError(f"Invalid action attribute: {attribute!r}")
+    return _ATTRIBUTE_ALIASES.get(attribute, attribute)
+
+
+def fixture_units_to_native(value):
+    """Convert a village-economy-v1 fixture need unit to native runtime units.
+
+    The versioned fixture (docs/superpowers/specs/2026-10-20-issue-724-mvp-contract.md,
+    section 3) specifies 0-10 energy/hunger values, thresholds, and deltas.
+    Runtime needs are native 0-100 (#740). This is a documented boundary:
+    ordinary runtime inputs are native at every magnitude and must never pass
+    through this conversion.
+    """
+    return float(value) * 10.0
+
+
+def native_units_to_fixture(value):
+    """Convert a native 0-100 need value to village-economy-v1 fixture units for reporting."""
+    return float(value) / 10.0
+
+
+def clamp_need_value(attribute, value):
+    """Bound a finite need result: 0-100 points, or 0-1 happiness (#740)."""
+    if (
+        (attribute in _NEEDS_SCALAR_CLAMP_ATTRIBUTES or attribute == "happiness")
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        return max(0.0, min(1.0 if attribute == "happiness" else 100.0, value))
+    return value
+
+
+def _resolve_action_entity(manager, identifier, node_type=None):
+    # Legacy adapters only provide update_node_attribute.
+    resolve = getattr(type(manager), "resolve_node", None)
+    node = resolve(manager, identifier, node_type) if resolve is not None else None
+    entity = manager.get_node_entity(node) if node is not None else identifier
+    if entity is None or isinstance(entity, (str, UUID)):
+        raise ValueError(f"No entity for action identifier {identifier!r}")
+    return entity, node
+
+
+def resolve_registered_actor(manager, identifier):
+    """Resolve a live Character by identity, UUID, name or a unique casefold alias."""
+    from world_state import UnknownNodeError
+
+    try:
+        actor, _ = _resolve_action_entity(manager, identifier, "character")
+    except UnknownNodeError:
+        if not isinstance(identifier, str):
+            raise
+        matches = [
+            actor for actor in manager.characters.values()
+            if actor.name.strip().casefold() == identifier.strip().casefold()
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Unknown or ambiguous actor: {identifier!r}")
+        actor, _ = _resolve_action_entity(manager, matches[0], "character")
+    if hasattr(identifier, "uuid") and actor is not identifier:
+        raise ValueError("Actor object has been replaced")
+    return actor
+
+
+def _read_effect_value(target, node, manager, attribute, *, default=0):
+    if node is not None and attribute in manager.G.nodes[node]:
+        return manager.G.nodes[node][attribute]
+    return getattr(target, attribute, default)
+
+
+def _write_synchronized_attribute(target, node, manager, attribute, calculate):
+    """Commit one attribute, restoring its prior presence and values on failure."""
+    key = (id(manager), type(target), getattr(target, 'uuid', id(target)), attribute)
+    active = next((scope for scope in _ATTRIBUTE_WRITES.get() if scope['key'] == key), None)
+    old_object = getattr(target, attribute, _MISSING)
+
+    def restore_object():
+        if getattr(target, attribute, _MISSING) is not old_object:
+            if old_object is _MISSING:
+                delattr(target, attribute)
+            else:
+                setattr(target, attribute, old_object)
+
+    if active is not None:
+        if active['committing']:
+            raise RuntimeError('Cannot mutate an attribute during its graph commit')
+        # A legacy method can call synchronized setters for its declared field.
+        # It sees staged values, while its enclosing effect owns the graph write.
+        try:
+            value = calculate(getattr(target, attribute, 0))
+            if value is None:
+                restore_object()
+            else:
+                setattr(target, attribute, value)
+            return value
+        except Exception:
+            restore_object()
+            raise
+
+    live_graph = manager.G if node is not None else None
+    world_state = getattr(manager, 'world_state', None) if live_graph is not None else None
+
+    def check_binding():
+        if live_graph is not None and (manager.G is not live_graph
+                or (world_state is not None and (
+                    manager.world_state is not world_state or world_state.graph is not live_graph))):
+            raise WorldIntegrityError(f'Authoritative graph changed during {attribute} write')
+
+    check_binding()
+    graph_data = live_graph.nodes[node] if live_graph is not None else None
+    old_graph = graph_data.get(attribute, _MISSING) if graph_data is not None else _MISSING
+    old_aliases = {alias: graph_data[alias] for alias, canonical in _ATTRIBUTE_ALIASES.items()
+                   if canonical == attribute and graph_data is not None and alias in graph_data}
+
+    def matches(actual, expected):
+        return actual is expected or (type(actual) is type(expected)
+                                      and type(actual) in (bool, int, float, str)
+                                      and actual == expected)
+
+    def check_stores(object_value, graph_value, aliases):
+        check_binding()
+        if not matches(getattr(target, attribute, _MISSING), object_value):
+            raise RuntimeError(f'Object readback disagrees for {attribute}')
+        if graph_data is not None:
+            current_data = manager.G.nodes[node]
+            if (current_data is not graph_data
+                    or not matches(current_data.get(attribute, _MISSING), graph_value)
+                    or any(not matches(current_data.get(key, _MISSING), value)
+                           for key, value in aliases.items())):
+                raise RuntimeError(f'Graph readback disagrees for {attribute}')
+
+    scope = {'key': key, 'committing': False}
+    token = _ATTRIBUTE_WRITES.set((*_ATTRIBUTE_WRITES.get(), scope))
+    try:
+        current = _read_effect_value(target, node, manager, attribute)
+        if graph_data is not None and attribute in graph_data:
+            setattr(target, attribute, current)
+        value = calculate(current)
+        if value is None:
+            restore_object()
+            return None
+        check_binding()
+        setattr(target, attribute, value)
+        identifier = node if node is not None else (
+            getattr(target, "uuid", None) or getattr(target, "name", None)
+        )
+        if manager is not None and identifier is not None:
+            scope['committing'] = True
+            check_binding()
+            manager.update_node_attribute(identifier, attribute, value)
+            for alias in old_aliases:
+                graph_data[alias] = value
+            if graph_data is not None:
+                check_stores(value, value, dict.fromkeys(old_aliases, value))
+    except Exception as error:
+        try:
+            if graph_data is not None:
+                graph_data.update(old_aliases)
+                if old_graph is _MISSING:
+                    graph_data.pop(attribute, None)
+                else:
+                    graph_data[attribute] = old_graph
+            restore_object()
+            check_stores(old_object, old_graph, old_aliases)
+        except Exception as restoration_error:
+            raise WorldIntegrityError(
+                f'Cannot verify restoration of {attribute}', restoration_error=restoration_error,
+            ) from error
+        raise
+    finally:
+        _ATTRIBUTE_WRITES.reset(token)
+    return value
+
+
+def _validate_numeric_change(attribute, current, value):
+    """Preserve nonnumeric state assignments while rejecting invalid numbers."""
+    if value is None:
+        return None
+    numeric_field = (attribute in _NUMERIC_ATTRIBUTES
+                     or isinstance(current, (int, float)) and not isinstance(current, bool)
+                     or isinstance(value, (int, float)) and not isinstance(value, bool))
+    if numeric_field and (not isinstance(value, (int, float))
+                          or isinstance(value, bool) or not math.isfinite(value)):
+        raise ValueError(f'Invalid numeric value for {attribute!r}: {value!r}')
+    return value
+
+
+def apply_attribute_change(target, graph_manager, attribute, calculate, *, node_type="character"):
+    """Apply a state change, validating numeric fields in native units."""
+    if graph_manager is None and getattr(type(target), '_mutate_scalar', None) is not None:
+        raise ValueError('Native Character updates require a GraphManager')
+    attribute = _canonical_attribute(attribute)
+    target, node = _resolve_action_entity(graph_manager, target, node_type)
+    has_current_value = _read_effect_value(
+        target, node, graph_manager, attribute, default=_MISSING) is not _MISSING
+
+    def calculate_scalar(current):
+        # Zero remains the arithmetic default for an absent field, without
+        # imposing a numeric type on its first explicit assignment.
+        value = _validate_numeric_change(
+            attribute, current if has_current_value else _MISSING, calculate(current))
+        return clamp_need_value(attribute, value)
+
+    return _write_synchronized_attribute(target, node, graph_manager, attribute, calculate_scalar)
+
+
+def invoke_action(action, character=None, graph_manager=None, *, legacy_target=None):
+    """Select the execution signature before calling the action exactly once."""
+    execute = action.execute
+    if character is None:
+        character = getattr(action, "initiator", None)
+    try:
+        parameters = inspect.signature(execute).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if isinstance(action, Action) and character is not None:
+        manager = action.graph_manager if graph_manager is None else graph_manager
+        character, _ = _resolve_action_entity(manager, character, "character")
+    keyword_parameters = {
+        name for name, p in parameters.items()
+        if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    modern = {"character": character, "graph_manager": graph_manager}
+    legacy = {"initiator": character, "target": legacy_target}
+    has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if keyword_parameters.intersection(modern) or (
+        has_kwargs and not keyword_parameters.intersection(legacy)
+    ):
+        arguments = modern
+    else:
+        arguments = legacy
+    return execute(**{name: value for name, value in arguments.items()
+                      if has_kwargs or name in keyword_parameters})
+
+
+class _AttributeEffect:
+    """A validated declared effect. Legacy callbacks execute only at write time."""
+
+    def __init__(self, descriptor):
+        if not isinstance(descriptor, Mapping):
+            raise ValueError(f"Expected an effect descriptor, got {descriptor!r}")
+        self.targets = descriptor.get("targets", ())
+        if not isinstance(self.targets, (list, tuple)) or any(
+            token not in _EFFECT_TARGETS for token in self.targets
+        ):
+            raise ValueError(f"Invalid effect targets: {self.targets!r}")
+        self.attribute = _canonical_attribute(descriptor["attribute"])
+        if self.attribute in {"name", "uuid"} or self.attribute.startswith("_"):
+            raise ValueError(f"Cannot write protected field {self.attribute!r}")
+        self.change = descriptor["change_value"]
+        self.operation = "set"
+        if isinstance(self.change, (int, float)) and not isinstance(self.change, bool):
+            self.operation = "add"
+        elif isinstance(self.change, str):
+            if self.change.startswith("add:"):
+                self.operation = "add"
+                self.change = float(self.change[4:])
+            elif self.change.startswith("set:"):
+                value = self.change[4:]
+                self.change = float(value) if is_numeric(value) else value
+            else:
+                self.operation = "legacy-string"
+        if isinstance(self.change, float) and not math.isfinite(self.change):
+            raise ValueError(f"Non-finite effect for {self.attribute!r}")
+
+    def is_dynamic(self, target):
+        return callable(self.change) or (
+            self.operation == "legacy-string" and callable(getattr(target, self.change, None))
+        )
+
+    def scalar_result(self, current):
+        if self.operation == "add":
+            if not isinstance(current, (int, float)):
+                raise ValueError(f"Cannot add to non-numeric {self.attribute!r}")
+            value = current + self.change
+        else:
+            value = self.change
+        value = clamp_need_value(self.attribute, value)
+        return self._validate_value(value)
+
+    def _validate_value(self, value):
+        if value is None:
+            return None
+        if self.attribute in _NUMERIC_ATTRIBUTES and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or isinstance(value, float) and not math.isfinite(value)
+        ):
+            raise ValueError(f"Expected a finite numeric value for {self.attribute!r}")
+        if self.attribute in {"location", "inventory"} and isinstance(value, (str, int, float)):
+            raise ValueError(f"Expected a domain object for {self.attribute!r}")
+        return clamp_need_value(self.attribute, value)
+
+    def apply(self, target, node, manager):
+        def calculate(current):
+            if callable(self.change):
+                return self._validate_value(self.change(current))
+            if self.is_dynamic(target):
+                # Legacy methods read the object directly. Seed only their
+                # declared field, inside its existing rollback scope.
+                if node is not None and self.attribute in manager.G.nodes[node]:
+                    if getattr(target, self.attribute, _MISSING) != current:
+                        setattr(target, self.attribute, current)
+                getattr(target, self.change)()
+                return self._validate_value(getattr(target, self.attribute, current))
+            return self.scalar_result(current)
+
+        _write_synchronized_attribute(target, node, manager, self.attribute, calculate)
 
 
 class State:
@@ -52,22 +396,30 @@ class State:
             "!=": "ne",
         }
 
-    def __getitem__(
-        self, key
-    ):  # if wanting to call a function, use key as a string with arguments in parentheses like: self['foo(["arg1", "arg2"])']
+    def __getitem__(self, key):
+        return self._read(key, default=0)
+
+    def _read(self, key, *, default):
         if "(" in key and key.endswith(")"):
             key, arg_str = key[:-1].split("(", 1)
-            args = json.loads(arg_str)
+            try:
+                args = json.loads(arg_str)
+            except json.JSONDecodeError:
+                args = ast.literal_eval(arg_str)
+            if not isinstance(args, (list, tuple)):
+                raise ValueError("Condition call arguments must be a literal list or tuple")
         else:
             args = []
 
         keys = key.split(".")
         val = self.dict_or_obj  # Start with the underlying data, not the State object itself
         for k in keys:
-            if isinstance(val, dict):
-                val = val.get(k, 0)
+            if isinstance(val, Mapping):
+                val = val.get(k, _MISSING)
             else:
-                val = getattr(val, k, 0)
+                val = getattr(val, k, _MISSING)
+            if val is _MISSING:
+                return default
 
         if callable(val):
             return val(*args)
@@ -131,15 +483,14 @@ class State:
         elif isinstance(self.dict_or_obj, tuple):
             return ", ".join([str(item) for item in self.dict_or_obj])
 
-    def compare_to_condition(self, condition):
-
-        if condition.operator not in self.ops:
-            return self.ops[self.symb_map[condition.operator]](
-                self[condition.attribute], condition.satisfy_value
-            )
-        return self.ops[condition.operator](
-            self[condition.attribute], condition.satisfy_value
-        )
+    def compare_to_condition(self, condition, *, attribute=None):
+        # Live action conditions supply the canonical field and require it to exist.
+        value = (self[condition.attribute] if attribute is None
+                 else self._read(attribute, default=_MISSING))
+        if value is _MISSING:
+            raise ValueError(f"Missing condition attribute {attribute!r}")
+        op = self.symb_map.get(condition.operator, condition.operator)
+        return self.ops[op](value, condition.satisfy_value)
 
     def __eq__(self, other):
         if not isinstance(other, State):
@@ -259,10 +610,12 @@ class Condition:
     def __str__(self):
         return f"{self.name}: {self.attribute} {self.operator} {self.satisfy_value}"
 
-    def check_condition(self, state: State = None):
+    def check_condition(self, state: State = None, *, attribute=None):
         if state is None:
             state = self.target.get_state()
-        return state.compare_to_condition(self)
+        if attribute is None:
+            return state.compare_to_condition(self)
+        return state.compare_to_condition(self, attribute=attribute)
 
     def __call__(self, state: State = None):
         if state is None:
@@ -333,7 +686,7 @@ class Action:
         self.preconditions = (
             preconditions  # Dict of conditions needed to perform the action
         )
-        self.effects = effects  # List of Dicts of state changes the action causes, like [{"targets": ["initiator","target"], "attribute": "social_wellbeing", "change_value": 8}]
+        self.effects = self._copy_effects(effects)
         # calculate an emotional impact value per target based on the effects in self.effects
 
         self.cost = float(cost)  # Cost to perform the action, for planning optimality
@@ -341,11 +694,9 @@ class Action:
         self.initiator = initiator  # Initiator of the action, if applicable
         # self.change_value = change_value
         self.default_target_is_initiator = default_target_is_initiator
-        self.target = None
-        if default_target_is_initiator and target is None and initiator is not None:
+        self._implicit_target = default_target_is_initiator and target is None
+        if self._implicit_target:
             self.target = initiator
-        elif target is not None:
-            self.target = target
         self.change_value = 0
         self.target_id = target.uuid if hasattr(target, "uuid") else id(target)
         if graph_manager is not None:
@@ -360,6 +711,21 @@ class Action:
                 self.graph_manager = None
         self.related_skills = related_skills
 
+    @staticmethod
+    def _copy_effects(effects):
+        """Copy action descriptors while retaining references used as effect values."""
+        if not isinstance(effects, (list, tuple)):
+            return effects
+        copied = []
+        for effect in effects:
+            if isinstance(effect, dict):
+                effect = effect.copy()
+                for key in ('targets', 'method_args'):
+                    if isinstance(effect.get(key), list):
+                        effect[key] = effect[key].copy()
+            copied.append(effect)
+        return tuple(copied) if isinstance(effects, tuple) else copied
+
     def to_dict(self):
         return {
             "name": self.name,
@@ -368,23 +734,49 @@ class Action:
             "cost": self.cost,
         }
 
-    def preconditions_met(self):
+    def preconditions_met(self, state=None):
+        """Evaluate concrete conditions, optionally against a supplied simulation state."""
+        conditions = self.preconditions
+        if isinstance(conditions, Mapping):
+            conditions = conditions.values()
+        elif not isinstance(conditions, (list, tuple)):
+            logger.warning("Invalid preconditions for %s: %r", self.name, conditions)
+            return False
 
-        if not self.preconditions:
-            return True
-        # This assumes preconditions is a list of Condition objects
-        # If it's a dict from old ActionSystem.create_precondition, this will fail.
-        # For new actions, ensure preconditions are Condition objects or adapt this.
+        manager = self.graph_manager
         try:
-            return all(
-                precondition.check_condition()
-                for precondition in self.preconditions  # Assuming list of Condition objects
-            )
-        except AttributeError:  # If precondition is not a Condition object
-            print(
-                f"Warning: Precondition for action {self.name} is not a Condition object or check_condition failed."
-            )
-            return False  # Or handle differently
+            for condition in conditions:
+                if not isinstance(condition, Condition):
+                    raise ValueError(f"Expected a Condition, got {condition!r}")
+                attribute = _canonical_attribute(condition.attribute)
+                # A supplied simulation state models the actor only (#818 review):
+                # conditions bound to the actor object itself are actor-local too
+                # (identity resolution); genuine partners keep live resolution.
+                actor_local = (
+                    condition.target is None
+                    or condition.target == "initiator"
+                    or (self.initiator is not None and condition.target is self.initiator)
+                )
+                if state is None or not actor_local:
+                    target = condition.target
+                    if target is None or target == "initiator":
+                        target = self.initiator
+                    elif target == "target":
+                        target = self.target
+                    target, node = _resolve_action_entity(manager, target)
+                    condition_state = (
+                        State(manager.G.nodes[node]) if node is not None else target.get_state()
+                    )
+                else:
+                    condition_state = state
+                if not isinstance(condition_state, State):
+                    condition_state = State(condition_state)
+                if not condition.check_condition(condition_state, attribute=attribute):
+                    return False
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            logger.warning("Cannot evaluate preconditions for %s: %s", self.name, error)
+            return False
+        return True
 
     def apply_single_effect(self, effect, state: State, change_value=None):
         if change_value is None:
@@ -636,131 +1028,269 @@ class Action:
 
     #         return True
     #     return False
-    def execute(self, character=None, graph_manager=None):
-        """
-        Executes the action, applying its effects to the involved entities
-        and updating the GraphManager.
+    def _same_location(self, left, right):
+        if left is None or right is None:
+            return False
+        return left is right or (
+            type(left) is type(right)
+            and getattr(left, "uuid", None) is not None
+            and left.uuid == getattr(right, "uuid", None)
+        )
 
-        Args:
-            character (Character, optional): The character initiating the action.
-                                            Defaults to self.initiator.
-            graph_manager (GraphManager, optional): The graph manager instance.
-                                                 Defaults to self.graph_manager.
-
-        Returns:
-            bool: True if preconditions are met and effects applied, False otherwise.
-        """
-        if character:
-            self.initiator = character # Ensure self.initiator is set if character is provided
-
-        if graph_manager:
-            self.graph_manager = graph_manager # Prefer graph_manager argument if provided
-
-        if not self.graph_manager:
-            try:
-                from tiny_globals import get_global_graph_manager
-                self.graph_manager = get_global_graph_manager()
-            except ImportError:
-                # Graph manager is optional for core Action functionality
-                self.graph_manager = None
-            # print("Warning: Action.execute called without graph_manager, using fallback.")
-
-
-        if self.preconditions_met():
-            for effect in self.effects:
-                targets_to_update = []
-
-                # Resolve targets
-                if "initiator" in effect.get("targets", []):
-                    if self.initiator:
-                        targets_to_update.append(self.initiator)
-                    else:
-                        print(f"Warning: Effect for action '{self.name}' specifies 'initiator' but action has no initiator.")
-
-                if "target" in effect.get("targets", []):
-                    if self.target:
-                        targets_to_update.append(self.target)
-                    else:
-                        # If default_target_is_initiator is true and target is None, set target to initiator
-                        if self.default_target_is_initiator and self.initiator:
-                            self.target = self.initiator
-                            targets_to_update.append(self.target)
-                        # else:
-                            # print(f"Warning: Effect for action '{self.name}' specifies 'target' but action has no target and default_target_is_initiator is false or initiator is None.")
-
-                # TODO: Add logic for other named targets if effects can specify them (e.g. "target_character_in_location")
-
-                for target_obj in targets_to_update:
-                    if not target_obj: # Skip if a target resolved to None
-                        continue
-
-                    attribute_name = effect['attribute']
-                    change_value = effect['change_value']
-
-                    # 1. Apply effect to Python object
-                    current_value = getattr(target_obj, attribute_name, 0)
-                    new_value = None
-
-                    if isinstance(change_value, (int, float)):
-                        new_value = current_value + change_value
-                    elif isinstance(change_value, str):
-                        if change_value.startswith("add:") and is_numeric(change_value[4:]): # e.g. "add:5"
-                             new_value = current_value + float(change_value[4:])
-                        elif change_value.startswith("set:"): # e.g. "set:new_value_string" or "set:50"
-                            set_val_str = change_value[4:]
-                            if is_numeric(set_val_str):
-                                new_value = float(set_val_str)
-                            else:
-                                new_value = set_val_str # Direct assignment for strings
-                        elif hasattr(target_obj, change_value) and callable(getattr(target_obj, change_value)):
-                            # If change_value is a method name of the target_obj
-                            method_to_call = getattr(target_obj, change_value)
-                            # This assumes methods for effects don't require arguments or handle them internally
-                            # Or, we might need a way to specify arguments in the effect definition
-                            method_to_call()
-                            # After method call, re-fetch the attribute value if it's supposed to change it
-                            new_value = getattr(target_obj, attribute_name, current_value)
-                        else: # Direct assignment if not a special string command
-                            new_value = change_value
-                    elif callable(change_value): # If change_value is a function
-                        new_value = change_value(current_value)
-                    else: # Default to direct assignment if type is not recognized for operation
-                        new_value = change_value
-
-                    if new_value is not None:
-                        setattr(target_obj, attribute_name, new_value)
-
-                    # 2. Propagate to GraphManager
-                    if self.graph_manager:
-                        # Assuming target_obj.uuid or target_obj.name is the graph node ID
-                        # Prefer uuid if available
-                        graph_node_id = getattr(target_obj, 'uuid', None)
-                        if not graph_node_id: # Fallback to name if uuid is not present
-                            graph_node_id = getattr(target_obj, 'name', None)
-
-                        if graph_node_id:
-                            try:
-                                # Ensure the node exists in the graph before updating
-                                # This might be implicitly handled by graph_manager or require a check
-                                # For now, assume update_node_attribute handles non-existent nodes gracefully or node exists
-                                self.graph_manager.update_node_attribute(graph_node_id, attribute_name, new_value)
-                                # print(f"GraphManager: Updated '{attribute_name}' for node '{graph_node_id}' to '{new_value}'")
-
-                                # Example for relationship updates (conceptual, adjust based on actual effect structure)
-                                if attribute_name.startswith("relationship_"): # e.g. "relationship_strength_with_Alice"
-                                    related_char_name = attribute_name.split("_with_")[-1] # Extracts "Alice"
-                                    # We need the ID of the related character. Assume it can be fetched or is known.
-                                    # This part is highly dependent on how relationships are structured and identified.
-                                    # For simplicity, let's assume related_char_name is a valid ID for now.
-                                    # In a real scenario, you'd need to resolve related_char_name to its graph ID.
-                                    # self.graph_manager.update_edge_attribute(graph_node_id, related_char_name, 'strength', new_value)
-
-                            except Exception as e:
-                                print(f"Error updating graph for node '{graph_node_id}', attribute '{attribute_name}': {e}")
-                        # else:
-                            # print(f"Could not determine graph node ID for target object: {target_obj}")
+    def _matches_requested_target(self, candidate):
+        requested = self.target
+        if requested is None or candidate is requested:
             return True
+        candidate_id = getattr(candidate, "uuid", None)
+        if isinstance(requested, str):
+            return requested == getattr(candidate, "name", None) or (
+                candidate_id is not None and requested == str(candidate_id)
+            )
+        if getattr(requested, 'uuid', None) is not None and type(candidate) is not type(requested):
+            return False
+        requested_id = getattr(requested, "uuid", requested)
+        return candidate_id is not None and candidate_id == requested_id
+
+    def _iter_characters_in_initiator_location(self, actor=None, graph_manager=None):
+        actor = self.initiator if actor is None else actor
+        manager = self.graph_manager if graph_manager is None else graph_manager
+        def current_location(character):
+            return getattr(character, 'site', None) or getattr(character, 'location', None)
+
+        initiator_location = current_location(actor)
+        if initiator_location is None:
+            return
+
+        seen_candidates = set()
+        # Start from the location's own visitor tracking if available.
+        visitors = list(getattr(initiator_location, "current_visitors", []) or [])
+
+        # The restored roster includes passive villagers outside the map's visitor updates.
+        if not visitors or getattr(actor, '_movement_anchor', None) is not None:
+            registered_characters = getattr(manager, "characters", None)
+            if isinstance(registered_characters, dict):
+                visitors = list(registered_characters.values())
+
+        native_resolution = getattr(type(manager), 'resolve_node', None) is not None
+        if native_resolution:
+            from world_state import UnknownNodeError
+
+        for candidate in visitors:
+            if candidate is None:
+                continue
+            if native_resolution:
+                try:
+                    candidate, _ = _resolve_action_entity(manager, candidate, 'character')
+                except UnknownNodeError:
+                    # Preserve optional discovery for irrelevant stale entries;
+                    # an eligible requested entity must resolve before any write.
+                    if (not self._same_location(current_location(candidate), initiator_location)
+                            or not self._matches_requested_target(candidate)):
+                        continue
+                    raise
+            if candidate is actor or (
+                type(candidate) is type(actor) and getattr(candidate, 'uuid', None) is not None
+                and candidate.uuid == getattr(actor, 'uuid', None)
+            ):
+                continue
+
+            candidate_key = (type(candidate), getattr(candidate, "uuid", None) or id(candidate))
+            if candidate_key in seen_candidates:
+                continue
+
+            if not self._same_location(current_location(candidate), initiator_location):
+                continue
+
+            seen_candidates.add(candidate_key)
+            yield candidate
+
+    def _resolve_named_targets(self, effect, *, actor=None, graph_manager=None):
+        if "target_character_in_location" not in effect.get("targets", []):
+            return []
+        matches = (
+            candidate for candidate in self._iter_characters_in_initiator_location(actor, graph_manager)
+            if self._matches_requested_target(candidate)
+        )
+        target = next(matches, None)
+        if target is None:
+            return []
+        if self.target is not None and next(matches, None) is not None:
+            raise ValueError(f"Ambiguous nearby target: {self.target!r}")
+        return [target]
+
+    def _resolve_effect_targets(self, descriptor, actor, actor_node, manager):
+        """Resolve one descriptor without rebinding or writing any entity.
+
+        The explicit context lets planning use exactly execution's target rules,
+        including implicit self-targets and per-descriptor deduplication.
+        """
+        effect = _AttributeEffect(descriptor)
+        targets = []
+        if "initiator" in effect.targets:
+            if actor is None:
+                raise ValueError("Missing required action initiator")
+            targets.append((actor, actor_node))
+        if "target" in effect.targets:
+            target = self.target
+            if self._implicit_target and target is self.initiator:
+                target = actor
+            if target is None and self.default_target_is_initiator:
+                target = actor
+            if target is None:
+                raise ValueError("Missing required action target")
+            targets.append((actor, actor_node) if target is actor else
+                           _resolve_action_entity(manager, target))
+        targets.extend(_resolve_action_entity(manager, target, 'character')
+                       for target in self._resolve_named_targets(
+                           descriptor, actor=actor, graph_manager=manager))
+        result, seen = [], set()
+        for target, node in targets:
+            key = (type(target), getattr(target, "uuid", None) or id(target))
+            if key not in seen:
+                seen.add(key)
+                result.append((target, node))
+        return effect, result
+
+    def _bind_live_actor(self, character, graph_manager):
+        actor = self.initiator if character is None else character
+        if graph_manager is not None:
+            self.graph_manager = graph_manager
+        actor_node = None
+        if actor is not None:
+            actor, actor_node = _resolve_action_entity(self.graph_manager, actor, "character")
+        if self._implicit_target and self.target is self.initiator:
+            self.target = actor
+        self.initiator = actor
+        return actor, actor_node
+
+    def _live_preconditions_met(self, character, graph_manager):
+        """Check readiness with execution's bindings without retaining them."""
+        original = self.initiator, self.target, self.graph_manager
+        try:
+            self._bind_live_actor(character, graph_manager)
+            return self.preconditions_met()
+        finally:
+            self.initiator, self.target, self.graph_manager = original
+
+    def execute(self, character=None, graph_manager=None):
+        """Validate then apply declared attribute effects to the object and graph."""
+        try:
+            actor, actor_node = self._bind_live_actor(character, graph_manager)
+            prepared = self._prepare_attribute_effects(actor, actor_node)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            note_attempt_failure(error)
+            logger.warning("Cannot prepare action %s: %s", self.name, error)
+            return False
+
+        if not self.preconditions_met():
+            return False
+        for effect, target, node in prepared:
+            try:
+                effect.apply(target, node, self.graph_manager)
+            except WorldIntegrityError:
+                raise
+            except Exception as error:
+                note_attempt_failure(error)
+                logger.warning("Action %s could not synchronize %s: %s",
+                               self.name, effect.attribute, error)
+                return False
+        return True
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        """Commit a batch of declarative initiator effects or restore its fields.
+
+        This opt-in path does not support callbacks or effects on other targets.
+        Ordinary actions retain their existing failure and recovery semantics.
+        """
+        actor, rollback = Action._capture_atomic_actor_effects(self, character, graph_manager)
+        return Action._execute_prepared_actor_batch(((self, actor, rollback),), graph_manager)
+
+    def _capture_atomic_actor_effects(self, character, graph_manager):
+        actor = resolve_registered_actor(graph_manager, character)
+        node = graph_manager.resolve_node(actor, 'character')
+        graph = graph_manager.G
+        world = graph_manager.world_state
+        data = graph.nodes[node]
+        fields = set()
+        for descriptor in self.effects:
+            effect = _AttributeEffect(descriptor)
+            if list(effect.targets) != ['initiator'] or effect.is_dynamic(actor):
+                raise ValueError('Atomic actor effects must be declarative initiator effects')
+            fields.add(effect.attribute)
+        aliases = {alias for alias, field in _ATTRIBUTE_ALIASES.items() if field in fields}
+        prior_object = {field: vars(actor).get(field, _MISSING) for field in fields}
+        prior_graph = {field: data.get(field, _MISSING) for field in fields | aliases}
+
+        def restore():
+            if (graph_manager.G is not graph or graph_manager.world_state is not world
+                    or world.graph is not graph or graph.nodes[node] is not data):
+                raise WorldIntegrityError('Atomic actor effect lost its graph binding')
+            for store, before in ((vars(actor), prior_object), (data, prior_graph)):
+                for field, value in before.items():
+                    if value is _MISSING:
+                        store.pop(field, None)
+                    else:
+                        store[field] = value
+                if any(store.get(field, _MISSING) is not value for field, value in before.items()):
+                    raise WorldIntegrityError('Cannot verify atomic actor effect restoration')
+
+        return actor, restore
+
+    @staticmethod
+    def execute_atomic_actor_batch(attempts, graph_manager, *, finalize=None):
+        """Apply declarative actor effects, then the caller's atomic final write."""
+        prepared = []
+        for actor, action in attempts:
+            if type(action).execute_atomic_for_actor is not Action.execute_atomic_for_actor:
+                raise ValueError('Actor batch cannot bypass a custom atomic action')
+            prepared.append((action, *Action._capture_atomic_actor_effects(action, actor, graph_manager)))
+        return Action._execute_prepared_actor_batch(prepared, graph_manager, finalize=finalize)
+
+    @staticmethod
+    def _execute_prepared_actor_batch(prepared, graph_manager, *, finalize=None):
+        def restore():
+            for _, _, rollback in reversed(prepared):
+                rollback()
+
+        try:
+            for action, actor, _ in prepared:
+                if not Action.execute(action, character=actor, graph_manager=graph_manager):
+                    break
+            else:
+                if finalize is not None:
+                    finalize()
+                return True
+        except Exception as error:
+            try:
+                restore()
+            except Exception as restore_error:
+                raise WorldIntegrityError('Atomic actor effect restoration failed',
+                                          restoration_error=restore_error) from error
+            raise
+        try:
+            restore()
+        except Exception as error:
+            raise WorldIntegrityError('Atomic actor effect restoration failed',
+                                      restoration_error=error) from error
         return False
+
+    def _prepare_attribute_effects(self, actor, actor_node):
+        prepared = []
+        projected = {}
+        for descriptor in self.effects:
+            effect, targets = self._resolve_effect_targets(
+                descriptor, actor, actor_node, self.graph_manager)
+            for target, node in targets:
+                key = (type(target), getattr(target, "uuid", None) or id(target))
+                field = (key, effect.attribute)
+                if not effect.is_dynamic(target):
+                    current = projected[field] if field in projected else _read_effect_value(
+                        target, node, self.graph_manager, effect.attribute
+                    )
+                    result = effect.scalar_result(current)
+                    projected[field] = current if result is None else result
+                prepared.append((effect, target, node))
+        return prepared
 
     def __str__(self):
         preconditions_str = (
@@ -911,16 +1441,11 @@ class TalkAction(SocialAction):
         cost=0.1,
         **kwargs,
     ):
-        # Ensure preconditions and effects are lists if provided, or default to empty lists
         _preconditions = preconditions if preconditions is not None else []
-        _effects = (
-            effects
-            if effects is not None
-            else [
-                # No default social_wellbeing effects - let respond_to_talk method handle this
-                # to avoid coupling between hardcoded values and actual implementation
-            ]
-        )
+        _effects = effects if effects is not None else [
+            {"targets": ["initiator"], "attribute": "social_wellbeing", "change_value": 0.5},
+            {"targets": ["target"], "attribute": "social_wellbeing", "change_value": 1.0},
+        ]
 
         # Filter kwargs to only include parameters that Action.__init__ accepts
         # Also ensure graph_manager is passed to super constructor if available in kwargs
@@ -951,21 +1476,86 @@ class TalkAction(SocialAction):
         )
 
     def execute(self, character=None, graph_manager=None):
-        # Call parent SocialAction execute which handles graph updates
-        success = super().execute(character=character, graph_manager=graph_manager)
-        
-        if success and self.initiator and self.target:
-            initiator_name = getattr(self.initiator, "name", str(self.initiator))
-            target_name = getattr(self.target, "name", str(self.target))
-            print(f"{initiator_name} is talking to {target_name}")
+        try:
+            actor, actor_node = self._bind_live_actor(character, graph_manager)
+            manager = self.graph_manager
+            actor = resolve_registered_actor(manager, actor)
+            target = resolve_registered_actor(manager, self.target)
+            if actor is target or not self.preconditions_met():
+                return False
+            self.target = target
+            response = target.respond_to_talk(actor, adjust_wellbeing=False)
+            response_gain = target.talk_response_wellbeing(actor)
+            self._prepare_attribute_effects(actor, actor_node)
+            attempts = []
+            for descriptor in self.effects:
+                effect, recipients = self._resolve_effect_targets(descriptor, actor, actor_node, manager)
+                for recipient, _ in recipients:
+                    if (recipient is not actor and recipient is not target) or effect.is_dynamic(recipient):
+                        raise ValueError("Talk requires declarative effects on its participants")
+                    attempts.append((recipient, Action(
+                        self.name, [], [{**descriptor, "targets": ["initiator"]}],
+                        graph_manager=manager,
+                    )))
+            attempts.append((target, Action(self.name, [], [
+                {"targets": ["initiator"], "attribute": "social_wellbeing", "change_value": response_gain},
+            ], graph_manager=manager)))
+            if not Action.execute_atomic_actor_batch(
+                attempts, manager, finalize=lambda: self._record_interaction(manager, actor, target)
+            ):
+                return False
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            note_attempt_failure(error)
+            logger.warning("Talk could not settle: %s", error)
+            return False
 
-            if hasattr(self.target, "respond_to_talk"):
-                response = self.target.respond_to_talk(self.initiator)
-                
-                # Store conversation in memory if memory manager is available
-                self._record_conversation(response)
-        
-        return success
+        self._record_conversation(response)
+        return True
+
+    def _record_interaction(self, manager, actor, target):
+        impact = self._get_social_impact()
+        graph, world = manager.G, manager.world_state
+        key = manager._relationship_key(actor, target)
+        edge_key = "character_character" if key is None else key
+        previous = graph.get_edge_data(actor, target, edge_key)
+        snapshot = dict(previous) if previous is not None else None
+        if snapshot is not None and "interaction_log" in snapshot:
+            snapshot["interaction_log"] = dict(snapshot["interaction_log"])
+
+        try:
+            if key is None:
+                result = manager.add_character_character_edge(
+                    actor, target, strength=50 + 10 * impact, impact_value=impact,
+                )
+            else:
+                result = manager.update_character_character_edge(
+                    actor, target, impact_factor=1, impact_value=impact,
+                )
+            if result is False:
+                raise ValueError("Relationship write did not settle")
+        except Exception as error:
+            try:
+                if (manager.G is not graph or manager.world_state is not world or world.graph is not graph
+                        or actor not in graph or target not in graph):
+                    raise ValueError("Talk lost its authoritative graph binding")
+                current = graph.get_edge_data(actor, target, edge_key)
+                if snapshot is None:
+                    if current is not None:
+                        graph.remove_edge(actor, target, edge_key)
+                else:
+                    if current is None:
+                        graph.add_edge(actor, target, key=edge_key)
+                        current = graph[actor][target][edge_key]
+                    current.clear()
+                    current.update(snapshot)
+                if graph.get_edge_data(actor, target, edge_key) != snapshot:
+                    raise ValueError("Cannot verify Talk relationship restoration")
+            except Exception as restore_error:
+                raise WorldIntegrityError("Talk relationship restoration failed",
+                                          restoration_error=restore_error) from error
+            raise
 
     def _get_social_impact(self):
         """Talk has a small positive social impact"""
@@ -1316,41 +1906,267 @@ class ActionSystem:
             return {cond.attribute: cond for cond in conditions_list}
 
 
-class EatAction(Action):
-    def __init__(self, item_name, initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+class _ItemUnavailable(ValueError):
+    pass
 
-        super().__init__(
-            name="Eat",
-            initiator=initiator_id,
-            target=item_name,
-            cost=kwargs.get("cost", 0.1),
-            preconditions=kwargs.get("preconditions", []),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "hunger", "change_value": -2},
-                    {"targets": ["initiator"], "attribute": "energy", "change_value": 1},
-                ],
-            ),
-            **filtered_kwargs,
+
+def _usable_stock(item):
+    quantity = item.get_quantity()
+    return (item.usability and type(quantity) in (int, float)
+            and 1 <= quantity < float('inf'))
+
+
+def _food_hunger_delta(item):
+    calories = item.get_calories()
+    if type(calories) not in (int, float) or not 0 <= calories < float('inf'):
+        return None
+    return -0.1 * calories
+
+
+def _eligible_food(inventory):
+    from tiny_items import FoodItem, ItemInventory
+
+    if not isinstance(inventory, ItemInventory):
+        return []
+    return [item for item in inventory.get_food_items()
+            if isinstance(item, FoodItem) and _usable_stock(item)
+            and ItemInventory.exact_stock_delta(item.get_quantity(), -1)
+            and _food_hunger_delta(item) is not None]
+
+
+FOOD_STOCK_PREFIX = 'owned_food_units_'
+
+
+def food_stock_key(item_id):
+    return f'{FOOD_STOCK_PREFIX}{item_id.hex}'
+
+
+def owned_food_balances(inventory):
+    """Project live stock to data-only planner fields, excluding ambiguous IDs."""
+    from tiny_items import FoodItem, ItemInventory
+
+    if not isinstance(inventory, ItemInventory):
+        return {}
+    balances, ambiguous = {}, set()
+    for item in inventory.get_food_items():
+        if not isinstance(item, FoodItem) or not isinstance(item.uuid, UUID):
+            continue
+        quantity = item.get_quantity()
+        if (not item.usability or _food_hunger_delta(item) is None
+                or type(quantity) not in (int, float) or not 0 <= quantity < float('inf')):
+            continue
+        key = food_stock_key(item.uuid)
+        if key in balances:
+            ambiguous.add(key)
+        balances[key] = quantity
+    return {key: quantity for key, quantity in balances.items() if key not in ambiguous}
+
+
+def owned_eat_actions(inventory, graph_manager, *, cost=0.05, actor=None):
+    economy = getattr(graph_manager, 'economic_simulation', None)
+    if actor is not None and economy is not None and not economy.inventory_is_exclusive(actor, inventory):
+        return []
+    balances = owned_food_balances(inventory)
+    return [EatAction.for_item(item, graph_manager=graph_manager, cost=cost)
+            for item in _eligible_food(inventory)
+            if isinstance(item.uuid, UUID) and food_stock_key(item.uuid) in balances]
+
+
+def is_wood_resource(item):
+    from tiny_items import ResourceItem
+
+    return (isinstance(item, ResourceItem) and isinstance(item.resource_type, str)
+            and item.resource_type.strip().casefold() == 'wood')
+
+
+class _OwnedInventoryAction(Action):
+    """Live item actions stage a stock change and commit actor effects once."""
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        from tiny_items import ItemInventory
+
+        identifier = self.initiator if character is None else character
+        manager = graph_manager if graph_manager is not None else (
+            getattr(identifier, 'graph_manager', None) or self.graph_manager)
+        try:
+            actor = resolve_registered_actor(manager, identifier)
+            if getattr(actor, 'graph_manager', None) is not manager:
+                return False
+            state = manager.G.nodes[manager.resolve_node(actor, 'character')]
+            inventory = (state.get('inventory') if getattr(manager, 'economic_simulation', None) is not None
+                         else state.get('inventory', getattr(actor, 'inventory', None)))
+            if not isinstance(inventory, ItemInventory) or not self.preconditions_met(State(state)):
+                return False
+            economy = getattr(manager, 'economic_simulation', None)
+            if economy is not None and not economy.inventory_is_exclusive(actor, inventory):
+                return False
+            debits, output, effects = self._prepare_item_use(inventory, state)
+            effects = [*effects, *self._usage_effects(state, manager)]
+            if (not debits and output is None and state.get('inventory') is inventory
+                    and actor.inventory is inventory
+                    and all(getattr(actor, effect['attribute'], None) == effect['change_value']
+                            and state.get(effect['attribute']) == effect['change_value']
+                            for effect in effects)):
+                return True
+            self._commit_item_use(actor, manager, inventory, debits, output, effects)
+        except _ItemUnavailable:
+            return False
+        except WorldIntegrityError:
+            raise
+        except Exception as error:
+            note_attempt_failure(error)
+            logger.warning('Cannot execute item action %s: %s', self.name, error)
+            return False
+        return True
+
+    def _usage_effects(self, state, manager):
+        return ()
+
+    def _commit_item_use(self, actor, manager, inventory, debits, output, effects):
+        transaction = Action(
+            self.name, [], [
+                {'targets': ['initiator'], 'attribute': 'inventory', 'change_value': inventory},
+                *effects,
+            ], cost=self.cost, initiator=actor, graph_manager=manager,
         )
+        with inventory._item_action_change(debits, output):
+            if not transaction.execute_atomic_for_actor(actor, manager):
+                raise _ItemUnavailable('Item effects did not settle')
+
+
+class EatAction(_OwnedInventoryAction):
+    def __init__(self, item_name, initiator_id=None, *, food_item=None, **kwargs):
+        base_action_params = {
+            'related_skills', 'default_target_is_initiator', 'impact_rating_on_target',
+            'impact_rating_on_initiator', 'impact_rating_on_other', 'action_id',
+            'created_at', 'expires_at', 'completed_at', 'priority', 'related_goal',
+            'graph_manager',
+        }
         self.item_name = item_name
-    # No execute override needed if effects are correctly handled by base class
+        self.food_id = food_item.uuid if food_item is not None else None
+        self.offered_slot = None
+        economy = getattr(kwargs.get('graph_manager'), 'economic_simulation', None)
+        self.energy_gain = getattr(getattr(economy, 'village_terms', None), 'meal_energy_gain', 1)
+        self.expected_hunger_delta = (
+            _food_hunger_delta(food_item) if food_item is not None else None)
+        super().__init__(
+            name=kwargs.get('name', 'Eat'), initiator=initiator_id, target=item_name,
+            cost=kwargs.get('cost', 0.1),
+            preconditions=kwargs.get('preconditions', [
+                Condition('NeedsFood', 'hunger_level', None, 1),
+                Condition('HasEnergyToEat', 'energy', None, 1),
+            ]),
+            effects=self._need_effects(
+                self.expected_hunger_delta if self.expected_hunger_delta is not None else -2, self.energy_gain),
+            **{key: value for key, value in kwargs.items() if key in base_action_params},
+        )
+
+    @classmethod
+    def for_item(cls, item, *, graph_manager=None, cost=0.1, name=None):
+        return cls(item.name, food_item=item, graph_manager=graph_manager,
+                   cost=cost, name=name or f'Eat {item.name}')
+
+    @staticmethod
+    def _need_effects(hunger_delta, energy_gain=1):
+        return [
+            {'targets': ['initiator'], 'attribute': 'hunger_level', 'change_value': hunger_delta},
+            {'targets': ['initiator'], 'attribute': 'energy', 'change_value': energy_gain},
+        ]
+
+    def _usage_effects(self, state, manager):
+        changes = {'meals_consumed': 1}
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is not None:
+            if self.energy_gain != getattr(getattr(economy, 'village_terms', None), 'meal_energy_gain', 1):
+                raise _ItemUnavailable('Meal terms changed after selection')
+            slot = economy.meal_slot
+            if (state.get('last_meal_slot', -1) >= slot
+                    or self.offered_slot is not None and self.offered_slot != slot):
+                raise _ItemUnavailable('The meal interval is stale or already settled')
+            changes['last_meal_slot'] = f'set:{slot}'
+        return [{'targets': ['initiator'], 'attribute': name, 'change_value': value}
+                for name, value in changes.items()]
+
+    def _prepare_item_use(self, inventory, state):
+        eligible = _eligible_food(inventory)
+        if self.food_id is not None:
+            matches = [item for item in eligible if item.uuid == self.food_id]
+        elif isinstance(self.item_name, UUID):
+            matches = [item for item in eligible if item.uuid == self.item_name]
+        elif isinstance(self.item_name, str):
+            name = self.item_name.strip().casefold()
+            matches = (eligible[:1] if name == 'food' else
+                       [item for item in eligible if item.name.casefold() == name])
+        else:
+            matches = []
+        if len(matches) != 1:
+            raise _ItemUnavailable('Food is missing or ambiguous')
+        item = matches[0]
+        delta = _food_hunger_delta(item)
+        if self.food_id is not None and delta != self.expected_hunger_delta:
+            raise _ItemUnavailable('Food nutrition changed after selection')
+        return ((item, 1),), None, self._need_effects(delta, self.energy_gain)
+
+
+class _EquipItemAction(_OwnedInventoryAction):
+    def __init__(self, item_id, *, initiator_id=None, graph_manager=None):
+        self.item_id = item_id
+        super().__init__(self.label, [], [], cost=1, initiator=initiator_id,
+                         target=item_id, graph_manager=graph_manager)
+
+    def _prepare_item_use(self, inventory, state):
+        matches = [item for item in getattr(inventory, self.bucket)
+                   if item.uuid == self.item_id and inventory._category(item.item_type) == self.category
+                   and _usable_stock(item)]
+        if len(matches) != 1:
+            raise _ItemUnavailable('Equipment is missing, unusable, or ambiguous')
+        effects = [{'targets': ['initiator'], 'attribute': self.slot, 'change_value': self.item_id}]
+        return (), None, effects
+
+
+class EquipToolAction(_EquipItemAction):
+    label, category, bucket, slot = 'Equip Tool', 'tools', 'tools_items', 'equipped_tool_id'
+
+
+class WearClothingAction(_EquipItemAction):
+    label, category, bucket, slot = 'Wear Clothing', 'clothing', 'clothing_items', 'worn_clothing_id'
+
+
+class CraftItemAction(_OwnedInventoryAction):
+    def __init__(self, recipe_id='wooden_tool', *, resource_id=None, initiator_id=None,
+                 graph_manager=None):
+        super().__init__('Craft Wooden Tool', [], [], cost=0.5, initiator=initiator_id,
+                         target=resource_id, graph_manager=graph_manager)
+        self.recipe_id = recipe_id
+        self.resource_id = resource_id
+
+    def _prepare_item_use(self, inventory, state):
+        from tiny_items import ToolItem
+
+        if (not isinstance(self.recipe_id, str)
+                or self.recipe_id.strip().casefold().replace(' ', '_') != 'wooden_tool'):
+            raise _ItemUnavailable('Unknown crafting recipe')
+        woods = [item for item in inventory.get_resources_items()
+                 if is_wood_resource(item) and _usable_stock(item)]
+        if self.resource_id is not None:
+            selected = [item for item in woods if item.uuid == self.resource_id]
+            if len(selected) != 1:
+                raise _ItemUnavailable('Selected wood stack is not available')
+            woods = selected + [item for item in woods if item is not selected[0]]
+        remaining, debits = 2, []
+        for item in woods:
+            amount = min(remaining, item.get_quantity())
+            debits.append((item, amount))
+            remaining -= amount
+            if not remaining:
+                break
+        if remaining:
+            raise _ItemUnavailable('Crafting requires two wood units')
+        return tuple(debits), ToolItem('Wooden Tool', 'A simple tool made from wood',
+                                       1, 1, 1, tool_type='wooden_tool'), []
 
 
 class GoToLocationAction(Action):
@@ -1422,87 +2238,164 @@ class NoOpAction(Action):
         )
 
 
-class BuyFoodAction(Action):
-    def __init__(self, food_type="food", initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+class LegacyEconomicAction(Action):
+    """Standalone descriptor that cannot mutate a live economy."""
 
-        super().__init__(
-            name="BuyFood",
-            initiator=initiator_id,
-            target=food_type,
-            cost=kwargs.get("cost", 0.3),
-            preconditions=kwargs.get("preconditions", []),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "money", "change_value": -5},
-                    {
-                        "targets": ["initiator"],
-                        "attribute": "inventory",
-                        "change_value": f"add:{food_type}", # Base execute handles "add:"
-                    },
-                ],
-            ),
-            **filtered_kwargs,
-        )
-        self.food_type = food_type
-    # No execute override needed
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        manager = graph_manager or getattr(character, 'graph_manager', None) or self.graph_manager
+        if getattr(manager, 'economic_simulation', None) is not None:
+            return False
+        return super().execute(character, manager)
+
+
+def economic_action_kind(name):
+    """Normalize only supported economic labels, not arbitrary fuzzy matches."""
+    label = ' '.join(str(name).strip().casefold().replace('_', ' ').split())
+    compact = label.replace(' ', '')
+    if compact in {'eat', 'eatfood'} or label.startswith('eat '):
+        return 'eat_food'
+    if compact == 'buyfood':
+        return 'buy_food'
+    if compact in {'trade', 'tradegoods'}:
+        return 'trade_goods'
+    if compact in {'drop', 'dropitem'}:
+        return 'drop_item'
+    if compact in {'work', 'gotowork', 'workcurrentjob'} or label.startswith('work as '):
+        return 'work'
+    return None
+
+
+class TradeAction(Action):
+    """An explicit buyer, seller, and owned stack. No fallback mint or purchase."""
+
+    def __init__(self, seller_id, item_key, initiator_id=None, *, quantity=1,
+                 unit_price=None, require_list_price=False, graph_manager=None):
+        super().__init__('Trade', [], [], cost=0.3, initiator=initiator_id,
+                         target=seller_id, graph_manager=graph_manager)
+        self.item_key = item_key
+        self.quantity = quantity
+        self.unit_price = unit_price
+        self.require_list_price = require_list_price
+        self.food_only = False
+        self.purchase_slot = None
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is None or self.target is None:
+            return False
+        if self.require_list_price:
+            try:
+                if resolve_registered_actor(manager, identifier).uuid != self.initiator:
+                    return False
+            except (KeyError, TypeError, ValueError):
+                return False
+        return economy.trade_item(self.target, identifier, self.item_key,
+                                  quantity=self.quantity, unit_price=self.unit_price, food_only=self.food_only,
+                                  require_list_price=self.require_list_price, purchase_slot=self.purchase_slot)
+
+
+class BuyFoodAction(TradeAction):
+    def __init__(self, food_type='food', initiator_id=None, *, seller_id=None,
+                 quantity=1, unit_price=None, graph_manager=None, **kwargs):
+        super().__init__(seller_id, food_type, initiator_id, quantity=quantity,
+                         unit_price=unit_price, graph_manager=graph_manager)
+        self.name, self.food_type, self.food_only = 'BuyFood', food_type, True
+
+    @classmethod
+    def for_village_offer(cls, quote, graph_manager):
+        action = cls(quote.item.uuid, quote.buyer.uuid, seller_id=quote.seller.uuid,
+                     unit_price=quote.unit_price, graph_manager=graph_manager)
+        action.require_list_price = True
+        action.purchase_slot = quote.purchase_slot
+        action.preconditions = [Condition('Can afford meal', 'wealth_money', None, quote.unit_price)]
+        # GOAP predicts buyer cash only; execution also transfers actual stock and seller cash.
+        action.effects = [{'targets': ['initiator'], 'attribute': 'wealth_money',
+                           'change_value': -quote.unit_price}]
+        return action
+
+
+class DropItemAction(Action):
+    """Move exact owned stock to a real location in the graph."""
+
+    def __init__(self, item_id, initiator_id=None, *, quantity=1, placement=None, graph_manager=None):
+        super().__init__('Drop Item', [], [], cost=0.3, initiator=initiator_id,
+                         target=item_id, graph_manager=graph_manager)
+        self.quantity = quantity
+        self.placement = placement
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is None:
+            return False
+        return economy.drop_item(identifier, self.target, self.quantity, placement=self.placement)
 
 
 class WorkAction(Action):
-    def __init__(self, job_type="current_job", initiator_id=None, **kwargs):
-        # Filter kwargs to only include parameters that Action.__init__ accepts
-        base_action_params = {
-            "related_skills",
-            "default_target_is_initiator",
-            "impact_rating_on_target",
-            "impact_rating_on_initiator",
-            "impact_rating_on_other",
-            "action_id",
-            "created_at",
-            "expires_at",
-            "completed_at",
-            "priority",
-            "related_goal",
-        }
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
+    """Select a real shift; the job manager owns its settlement and receipt."""
 
-        super().__init__(
-            name="Work",
-            initiator=initiator_id,
-            target=job_type,
-            cost=kwargs.get("cost", 0.4),
-            preconditions=kwargs.get("preconditions", []),
-            effects=kwargs.get(
-                "effects",
-                [
-                    {"targets": ["initiator"], "attribute": "money", "change_value": 20},
-                    {"targets": ["initiator"], "attribute": "energy", "change_value": -2},
-                    {
-                        "targets": ["initiator"],
-                        "attribute": "job_performance",
-                        "change_value": 1,
-                    },
-                ],
-            ),
-            **filtered_kwargs,
-        )
+    def __init__(self, job_type='current_job', initiator_id=None, *, occurrence=None,
+                 graph_manager=None, **kwargs):
+        super().__init__('Work', [], [], cost=0.4, initiator=initiator_id,
+                         graph_manager=graph_manager)
         self.job_type = job_type
-    # No execute override needed
+        self.occurrence = occurrence
+        self.planning_shift = False
+
+    @classmethod
+    def for_actor(cls, character, graph_manager):
+        economy = getattr(graph_manager, 'economic_simulation', None)
+        if economy is None:
+            return None
+        try:
+            role, shift, wages = economy.jobs.shift_offer(character)
+        except ValueError:
+            return None
+        action = cls(role.job_name, occurrence=economy.work_slot, graph_manager=graph_manager)
+        action.name = f'Work as {role.job_name}'
+        action.planning_shift = True
+        minimum = getattr(getattr(economy, 'village_terms', None), 'work_energy_minimum', shift.energy_cost)
+        action.preconditions = [Condition('Enough energy', 'energy', None, minimum),
+                                Condition('New work slot', 'last_work_slot', None, action.occurrence, 'lt')]
+        action.effects = [{'targets': ['initiator'], 'attribute': field, 'change_value': value}
+                          for field, value in (('wealth_money', wages), ('energy', -shift.energy_cost),
+                                               ('hunger_level', shift.hunger_cost),
+                                               ('job_performance', shift.performance_gain),
+                                               ('last_work_slot', f'set:{action.occurrence}'))]
+        return action
+
+    def execute_atomic_for_actor(self, character, graph_manager):
+        return self.execute(character, graph_manager)
+
+    def execute(self, character=None, graph_manager=None):
+        from tiny_jobs import JobManager
+
+        identifier = self.initiator if character is None else character
+        manager = graph_manager or self.graph_manager or getattr(identifier, 'graph_manager', None)
+        try:
+            actor = resolve_registered_actor(manager, identifier)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+        if getattr(actor, 'graph_manager', None) is not manager:
+            raise WorldIntegrityError('Work actor lost its authoritative graph binding')
+        economy = getattr(manager, 'economic_simulation', None)
+        if economy is not None and self.occurrence is None:
+            self.occurrence = economy.work_slot
+        jobs = economy.jobs if economy is not None else JobManager()
+        job = None if self.job_type == 'current_job' else self.job_type
+        return jobs.perform_job(actor, job=job, occurrence=self.occurrence)['success']
 
 
 class SleepAction(Action):
@@ -1520,6 +2413,7 @@ class SleepAction(Action):
             "completed_at",
             "priority",
             "related_goal",
+            "graph_manager",
         }
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
 
@@ -1532,7 +2426,7 @@ class SleepAction(Action):
                 "effects",
                 [
                     {"targets": ["initiator"], "attribute": "energy", "change_value": 5},
-                    {"targets": ["initiator"], "attribute": "health", "change_value": 1},
+                    {"targets": ["initiator"], "attribute": "health_status", "change_value": 1},
                 ],
             ),
             **filtered_kwargs,
@@ -1576,7 +2470,7 @@ class SocialVisitAction(Action):
                     {
                         "targets": ["initiator"],
                         "attribute": "happiness",
-                        "change_value": 1,
+                        "change_value": 0.1,
                     },
                     {
                         "targets": ["target"], # self.target will be target_person object
@@ -1661,7 +2555,7 @@ class PursueHobbyAction(Action):
                     {
                         "targets": ["initiator"],
                         "attribute": "happiness",
-                        "change_value": 2,
+                        "change_value": 0.2,
                     },
                     {
                         "targets": ["initiator"],
@@ -1691,6 +2585,7 @@ class VisitDoctorAction(Action):
             "completed_at",
             "priority",
             "related_goal",
+            "graph_manager",
         }
         filtered_kwargs = {k: v for k, v in kwargs.items() if k in base_action_params}
 
@@ -1698,12 +2593,12 @@ class VisitDoctorAction(Action):
             name="VisitDoctor",
             initiator=initiator_id,
             cost=kwargs.get("cost", 0.6),
-            preconditions=kwargs.get("preconditions", []),
+            preconditions=kwargs.get("preconditions", [Condition("CanAffordDoctor", "wealth_money", None, 10)]),
             effects=kwargs.get(
                 "effects",
                 [
-                    {"targets": ["initiator"], "attribute": "health", "change_value": 3},
-                    {"targets": ["initiator"], "attribute": "money", "change_value": -10},
+                    {"targets": ["initiator"], "attribute": "health_status", "change_value": 3},
+                    {"targets": ["initiator"], "attribute": "wealth_money", "change_value": -10},
                 ],
             ),
             **filtered_kwargs,
