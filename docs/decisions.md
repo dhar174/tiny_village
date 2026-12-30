@@ -1086,3 +1086,34 @@ Project Decision synchronization remains outstanding as described above.
   head into main. This supersedes the earlier no-merge boundary for PR828 only.
 - **Boundary:** retain native graph ownership, units, supported simulation scope,
   required AI/product scope and later human gates. Do not bypass protections.
+
+### D043 — Close PR #592 unmerged with blocking review (#770)
+
+- **Date:** 2026-12-30 UTC.
+- **Decision-maker:** dhar174.
+- **Disposition:** Closed unmerged (`not planned`).
+- **Reviewed artifact:** [PR #592](https://github.com/dhar174/tiny_village/pull/592)
+  at head `079b550ce7fbb47ae3f1176e1ceaa338ebd98086` (`.github/workflows/ai-algorithm-mentor.yml`,
+  `+21/-0`), tracked as a candidate PR under [#770](https://github.com/dhar174/tiny_village/issues/770).
+- **Confirmation:** “2, with the blocking review comment” in direct response to
+  the review recommendation to close PR #592 unmerged with blocking review
+  findings and record the decision here linked to #770.
+- **Rationale and evidence:** Independent security (`tiny-village-security-reviewer`)
+  and PR (`tiny-village-reviewer`) reviews confirmed that
+  `choam2426/AI-Algorithm-Mentor@v5` only reviews competitive-programming files
+  referencing BOJ/LeetCode/Programmers URLs (0 matches in Tiny Village), runs a
+  mutable Git tag backed by a mutable Docker Hub image
+  (`docker://choam2426/ai_algorithm_mentor:v5`, no `@sha256:` digest) as `root`
+  with unhashed dependencies on every `push` to `main`, grants
+  `permissions: contents: write` alongside `GITHUB_TOKEN`/`GEMINI_API_KEY`
+  (`GEMINI_API_KEY` is unconfigured), exposes scraped/repo content to indirect
+  prompt injection and verbose logging, swallows errors with exit code `0`, and
+  was never executed by PR checks. Blocking review posted at
+  [PR #592 review](https://github.com/dhar174/tiny_village/pull/592#pullrequestreview-6565551514);
+  PR #592 closed unmerged with its head branch preserved.
+- **Boundary:** Records the disposition for PR #592 only. Does not close
+  [#770](https://github.com/dhar174/tiny_village/issues/770), decide the
+  remaining candidate PRs in #770, or approve or advance prerequisite gate
+  [#768](https://github.com/dhar174/tiny_village/issues/768). Preserves
+  D013–D015 (D015 governs in-game AI capabilities in the final product, not
+  unrelated third-party CI bots) and frozen Phase 3 handoff snapshots.
