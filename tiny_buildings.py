@@ -692,10 +692,10 @@ class Building:
         return (
             f"{self.name} is {self.height} high, {self.width} wide, {self.length} long, "
             f"and is located at {self.address} and has {self.stories} stories. "
-            f"It has a building type of {self.building_type} and coordinates {self.x}, {self.y} "
+            f"It has a building type of {self.building_type} and coordinates {self.coordinates_location} "
             f"and total area of  {self.area_val} with {self.calculate_area_per_floor()} area per floor. "
-            f"It has a current price value of {self.price_value}. It has {self.num_rooms} rooms and {self.stories} "
-            f"floors and is owned by {self.owner} \n "
+            f"It has {self.num_rooms} rooms and {self.stories} "
+            f"floors and is owned by {getattr(self.owner, 'name', self.owner)} \n "
             f"             It has the following possible interactions: {self.possible_interactions}. "
             f"It has a door at {self.door}. It has the following coordinates: {self.coordinates_location}. "
             f"It has the following ID: {self.uuid}. It has the following volume: {self.volume_val}."
@@ -969,6 +969,10 @@ class House(Building):
         price_value=0,
         door=None,
         owner=None,
+        *,
+        action_system=None,
+        location=None,
+        building_id=None,
     ):
         num_rooms = int(bedrooms + bathrooms)
         super().__init__(
@@ -980,7 +984,9 @@ class House(Building):
             length=length,
             stories=stories,
             address=address,
-            action_system=ActionSystem(),
+            action_system=action_system,
+            location=location,
+            building_id=building_id,
             door=door,
             building_type="house",
             owner=owner,

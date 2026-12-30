@@ -13,6 +13,7 @@ import logging
 import math
 import random
 from typing import List, Dict, Any, Optional, Callable
+from uuid import uuid4
 
 # from tiny_graph_manager import GraphManager as graph_manager
 from actions import Action, ActionSystem, resolve_registered_actor
@@ -142,6 +143,7 @@ class Event:
         max_participants=None,
     ):
         ActionSystem = importlib.import_module("actions").ActionSystem
+        self.snapshot_id = str(uuid4())
         self.name = name
         self.date = date
         self.type = event_type
@@ -251,7 +253,7 @@ class Event:
             current_time=current_time,
         )
 
-    def check_preconditions(self, *, current_time=None, participants=None, location=None) -> bool:
+    def check_preconditions(self, *, current_time=None, participants=None, location=None, current_weather=None) -> bool:
         """Check if all preconditions for the event are met."""
         for condition in self.preconditions:
             condition_type = condition.get("type")
@@ -281,10 +283,9 @@ class Event:
                     return False
 
             elif condition_type == "weather_check":
-                # Placeholder for weather condition checking
                 required_weather = condition.get("weather")
-                # This would integrate with a weather system
-                pass
+                if current_weather is not None and current_weather != required_weather:
+                    return False
 
             elif condition_type == "location_check":
                 required_location = condition.get("location")
@@ -372,34 +373,10 @@ class Event:
     def __repr__(self):
         return self.__str__()
 
-    def __eq__(self, other):
-        return (
-            self.name == other.name
-            and self.date == other.date
-            and self.type == other.type
-            and self.importance == other.importance
-            and self.impact == other.impact
-            and self.required_items == other.required_items
-            and self.coordinates_location == other.coordinates_location
-            and self.location == other.location
-            and self.recurrence_pattern == other.recurrence_pattern
-        )
-
-    def __hash__(self):
-        return hash(
-            tuple(
-                [
-                    self.name,
-                    self.date,
-                    self.type,
-                    self.importance,
-                    self.impact,
-                    self.coordinates_location,
-                    self.location,
-                    str(self.recurrence_pattern),
-                ]
-            )
-        )
+    # Events are graph nodes. Their mutable descriptive fields must not change
+    # their hash or make two independently scheduled occurrences coalesce.
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
 
 
 class EventHandler:
@@ -427,6 +404,9 @@ class EventHandler:
         # Initialize Effect Schema v2 dispatcher
         self.effect_dispatcher = EffectDispatcher(self.graph_manager)
         self.last_dispatch_failures = []
+        self.last_successful_occurrences = {}
+        self.occurrence_history = None
+        self.weather_provider = None
 
     def add_event(self, event):
         """Add an event or event-like payload to the handler and register it in the graph."""
@@ -461,6 +441,22 @@ class EventHandler:
                     for key, value in kwargs.items():
                         if hasattr(event, key):
                             setattr(event, key, value)
+                    if isinstance(event, Event) and self.graph_manager and event in self.graph_manager.G:
+                        registry = self.graph_manager.events
+                        if event.name != event_name:
+                            if registry.get(event_name) is event:
+                                del registry[event_name]
+                                for other in reversed(list(self.graph_manager.G)):
+                                    if (other is not event and isinstance(other, Event)
+                                            and other.name == event_name):
+                                        registry[event_name] = other
+                                        break
+                            registry[event.name] = event
+                        self.graph_manager.G.nodes[event].update(
+                            name=event.name, event_type=event.type, date=event.date,
+                            importance=event.importance, impact=event.impact,
+                            required_items=event.required_items, coordinates_location=event.coordinates_location,
+                        )
                 logging.info(f"Updated event: {event_name}")
                 return True
         return False
@@ -506,6 +502,7 @@ class EventHandler:
             if isinstance(event, Event):
                 if not event.check_preconditions(
                     current_time=now, participants=participants, location=venue,
+                    current_weather=self.weather_provider() if self.weather_provider else None,
                 ) or not self._check_event_requirements(context):
                     return None
             return _ReadyOccurrence(event, sequence, slot, cascade, context=context)
@@ -548,6 +545,7 @@ class EventHandler:
         successful_events = []
         settled_events = []
         self.last_dispatch_failures.clear()
+        self.last_successful_occurrences.clear()
         pending = []
         for due, event in self.cascading_event_queue:
             try:
@@ -571,9 +569,15 @@ class EventHandler:
             event = ready.event
             event_name = self._event_name(event)
             occurrence_id = f'{ready.sequence}:{(ready.slot or now).isoformat()}'
+            history = self.occurrence_history
+            if history is not None and occurrence_id in history:
+                self._consume(ready, invalid=ready.problem is not None)
+                continue
             try:
                 if verify_world is not None:
                     verify_world()
+                if history is not None:
+                    history[occurrence_id] = False
                 if ready.problem is not None:
                     self._consume(ready, invalid=True)
                     raise ValueError(ready.problem)
@@ -614,6 +618,9 @@ class EventHandler:
 
             results["processed_events"].append(event_name)
             successful_events.append(event)
+            self.last_successful_occurrences[id(event)] = occurrence_id
+            if history is not None:
+                history[occurrence_id] = True
             settled_events.append({'event_id': occurrence_id, 'name': event_name})
             if ready.cascade:
                 results["cascading_events"].append(event_name)

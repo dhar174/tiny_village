@@ -4,7 +4,7 @@
 
 `restore_actors(document, time_manager=clock)` stages actors, supported relationships, and settled economy state on the graph from `restore_world()`. Supply a separate `GameTimeManager` for the candidate. The result contains the restored world, actor lookup by saved ID, active actors in saved order, validated execution records, and detached copies of unsupported relationship kinds and the source economy payload. `GameplayController.from_actor_snapshot(document, time_manager=clock, config=config)` uses that stage to build a paused controller with its own strategy, map when visual, resolver, and animation service.
 
-The public `load_game_state()` still handles same-session checkpoints and refuses portable snapshots pending #756. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
+The controller’s `load_game_state()` handles same-session checkpoints. [The portable episode API](issue-755-snapshot-contract.md#portable-village-saves) restores `village-economy-v1` from a versioned file. Ordinary v1 codec fixtures decode normally. Actor staging reports the actor ID and invalid or missing field when given a partial actor record.
 
 ## Saved state
 
@@ -12,7 +12,7 @@ The public `load_game_state()` still handles same-session checkpoints and refuse
 - An actor's home and site resolve to canonical world objects. Each actor has a private named movement location. Crossing a site boundary updates semantic location and nearby action targeting. The active roster controls who gets a simulation update. Passive actors remain registered in the authoritative graph.
 - Owned stacks retain UUIDs, quantity, type, metadata, category order, and ownership history. Equivalent stacks stay separate. They remain owned inventory until a Drop action places them in the graph. Equipment resolves to the appropriate owned stack. Career restore uses `JobManager` for role and progression values, including a null role when the actor has no job.
 - Full goals preserve their order, priorities, status buckets, conditions, expected effects, criteria, and item requirements. Entity targets use typed saved IDs. Conditions use supported scalar fields or typed inventory predicates. The goal callback allowlist rebinds the live planner, graph and prompt services. Utility metadata goals use their native numeric target contract in plan requests.
-- Plan records preserve request identity, source, priority, queue order, revision, next-action cursor, and elapsed fraction of the configured action interval. The saved request counter also retains arrivals that have left the queue. Supported scheduled actions use the strategy's daily factories for `NoOp`, `Wander`, `Rest`, `Leisure Activity`, and `Exercise`. A ready, running, or complete execution can be installed directly. Contextual offers, event requests, and recovery epochs require the later economic or scheduler stages.
+- Plan records preserve request identity, source, priority, queue order, revision, next-action cursor, and elapsed fraction of the configured action interval. The saved request counter also retains arrivals that have left the queue. Supported scheduled actions use the strategy's daily factories for `NoOp`, `Wander`, `Rest`, `Leisure Activity`, and `Exercise`, event factories, and the approved village's bound travel, rest, work, purchase, and meal actions. Active and pending requests retain supported recovery state and event origins. A pending recovery retains its accounting marker across restore, while the original session's recovery journal remains local to that session.
 
 ## Historical comparison
 
@@ -44,5 +44,5 @@ July's hunger and wealth goals carry distinct requirements and outcomes. Today t
 
 ## Integration handoffs
 
-- #756 installs full calendar, RNG, event, memory and scheduler state, including in-flight economic actions, and owns portable activation. Each staged actor has a local basic memory service for new activity.
+- #756 adds the headless `VillageEconomyEpisode.load_snapshot()` portable boundary for supported clock, RNG, event, basic memory, scheduler, and in-flight economic state. `GameplayController.load_game_state()` continues to apply partial same-session checkpoints.
 - #757 verifies save, shutdown, restart, and continuation through the public boundary using the full assemblage. Structured personal history, explicit preferences and banking are tracked in #140–#142.

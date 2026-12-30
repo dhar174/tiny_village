@@ -91,32 +91,62 @@ def _real(value, path):
     return value
 
 
-def _unicode_scalar_string(value, path):
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError as error:
-        raise SnapshotFormatError(f'{path}: expected Unicode scalar values') from error
-
-
 def _json_data(value, path):
     """Reject Python-only values instead of coercing them through json.dumps."""
-    if value is None or type(value) in (int, bool):
-        return
-    if type(value) is str:
-        _unicode_scalar_string(value, path)
-    elif type(value) is float:
-        _real(value, path)
-    elif type(value) is list:
-        for index, item in enumerate(value):
-            _json_data(item, f'{path}[{index}]')
-    elif type(value) is dict:
-        for key, item in value.items():
-            if type(key) is not str:
-                _fail(path, 'object keys must be strings')
-            _unicode_scalar_string(key, f'{path} object key')
-            _json_data(item, f'{path}.{key}')
-    else:
-        _fail(path, 'expected plain JSON data')
+    # Keep path components linked until an error occurs. This avoids building
+    # every growing path for a deeply nested document with long object keys.
+    def location(node):
+        components = []
+        while node is not None:
+            node, component = node
+            components.append(component)
+        return path + ''.join(reversed(components))
+
+    frames = []
+    ancestors = set()
+    current, node = value, None
+    while True:
+        if current is None or type(current) in (int, bool):
+            pass
+        elif type(current) is str:
+            try:
+                current.encode('utf-8')
+            except UnicodeEncodeError:
+                _fail(location(node), 'expected Unicode scalar values')
+        elif type(current) is float:
+            if not isfinite(current):
+                _fail(location(node), 'expected a finite number')
+        elif type(current) not in (list, dict):
+            _fail(location(node), 'expected plain JSON data')
+        else:
+            if id(current) in ancestors:
+                _fail(location(node), 'expected acyclic JSON data')
+            ancestors.add(id(current))
+            entries = enumerate(current) if type(current) is list else iter(current.items())
+            frames.append((current, node, iter(entries)))
+
+        while frames:
+            container, parent, entries = frames[-1]
+            try:
+                key, current = next(entries)
+            except StopIteration:
+                ancestors.remove(id(container))
+                frames.pop()
+                continue
+            if type(container) is list:
+                component = f'[{key}]'
+            else:
+                if type(key) is not str:
+                    _fail(location(parent), 'object keys must be strings')
+                try:
+                    key.encode('utf-8')
+                except UnicodeEncodeError:
+                    _fail(location(parent) + ' object key', 'expected Unicode scalar values')
+                component = '.' + key
+            node = (parent, component)
+            break
+        else:
+            return
 
 
 def _records(value, path, key='id'):
@@ -289,7 +319,10 @@ def decode_snapshot(source: str | bytes) -> dict:
 
 
 def _json_bytes(document) -> bytes:
-    return (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+    try:
+        return (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+    except RecursionError as error:
+        raise SnapshotFormatError('Snapshot data is too deeply nested to encode') from error
 
 
 def encode_snapshot(document: dict) -> bytes:
