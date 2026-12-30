@@ -239,13 +239,18 @@ def capture_events(controller, locations, ground_ids):
             location_id=None if event.location is None else _location_id(event.location, locations, path),
             state=data,
         )
+    registry = {}
+    for name, event in graph.events.items():
+        if not any(event is candidate for _, _, candidate in queue):
+            _fail('events.registry', 'registered event is absent from the saved queues')
+        registry[name] = event.snapshot_id
     history = handler.occurrence_history
     if history is None:
         _fail('events.occurrence_history', 'event occurrence tracking is unavailable')
     return dict(pending=list(rows.values()), next_sequence=handler._next_sequence,
                 attempted_occurrence_ids=list(history),
                 committed_occurrence_ids=[key for key in history if history[key]],
-                active=active, processed=processed)
+                active=active, processed=processed, registry=registry)
 
 
 def _participants(ids, actors, path):
@@ -386,6 +391,19 @@ def restore_events(payload, controller, actors, locations, ground):
                 _fail(f'{path}.graph_edges.state', 'relationship type disagrees with edge kind')
             seen.add((kind, identifier))
             controller.graph_manager.G.add_edge(source, event, key=kind, **state)
+    if 'registry' in payload:
+        registry = _object(payload['registry'], 'events.registry')
+        rebound = {}
+        for name, identifier in registry.items():
+            _text(name, 'events.registry')
+            identifier = _text(identifier, f'events.registry.{name}')
+            if identifier not in events or events[identifier] not in controller.graph_manager.G:
+                _fail(f'events.registry.{name}', 'expected a graph registered event')
+            if events[identifier].name != name:
+                _fail(f'events.registry.{name}', 'registry key disagrees with event name')
+            rebound[name] = events[identifier]
+        controller.graph_manager.events.clear()
+        controller.graph_manager.events.update(rebound)
     handler._enqueue_order = sequences
     handler._next_sequence = next_sequence
     handler.occurrence_history = history

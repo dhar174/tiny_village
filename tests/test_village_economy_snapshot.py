@@ -133,6 +133,22 @@ class TestVillageEconomySnapshot(TestCase):
             episode.save_snapshot(self.path)
         self.assertEqual(self.path.read_bytes(), original)
 
+    def test_archived_event_does_not_replace_newer_event_name_binding(self):
+        episode = self.episode()
+        handler = episode.controller.event_handler
+        old = Event('Shared', VILLAGE_START, 'general', 1, 0, action_system=episode.controller.action_system)
+        episode.controller.events.append(old)
+        episode.controller.update_game_state(0)
+        self.assertTrue(handler.remove_event('Shared'))
+        current = Event('Shared', VILLAGE_START + timedelta(minutes=5), 'general', 2, 0,
+                        action_system=episode.controller.action_system)
+        handler.add_event(current)
+        episode.save_snapshot(self.path)
+        restored = self.load()
+        found = restored.graph.events['Shared']
+        self.assertEqual(found.snapshot_id, current.snapshot_id)
+        self.assertEqual(restored.controller.event_handler.get_event('Shared').snapshot_id, current.snapshot_id)
+
     def test_memory_rank_recall_and_rng_round_trip(self):
         episode = self.episode()
         bob = episode.actors['villager_bob']
