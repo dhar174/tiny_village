@@ -1,7 +1,7 @@
 ## Tasks Index
 
 ## In Progress
-- [TASK045](TASK045-antigravity-customizations.md) Antigravity customizations, specialist subagents, and curated skills — canonical coordination policy mirrored, `.agents/rules/team-coordination.md` (`always_on`), 11 `.agents/agents/tiny-village-*.md` subagents (Option 1A + 2A), and 26 imported skills (41 total); static audit and independent review complete (fixes verified); fresh-session runtime discovery/invocation verification pending (Updated: 2026-12-29).
+- [TASK045](TASK045-antigravity-customizations.md) Antigravity customizations, specialist subagents, and curated skills — PR #859 merged (`32ce5e5`); fresh Remote Agents session verified rules, 41/41 skills, and 11/11 subagent discovery, while invocation failed `0/11` on `read_file` tool converter; `read_file` → `view_file` fix applied on `fix/antigravity-subagent-view-file`, fresh-session invocation re-verification pending (Updated: 2026-12-30).
 - [TASK044](TASK044-economy-restore-105.md) P7-05 settled economy restoration (#105) — restore native economy receipts and production into the paused snapshot candidate. Public activation belongs to #756 (Updated: 2026-12-19 America/New_York).
 - [TASK043](TASK043-actor-restore-102.md) P7-03 actor restoration (#102) — v1 actor capture and paused controller staging with ordered plan progress (Updated: 2026-12-14 America/New_York).
 - [TASK041](TASK041-versioned-snapshots-755.md) P7-01 snapshot contract and atomic saves (#755) — #846 includes validation against lossy Unicode and RNG states; portable runtime restore remains separate (Updated: 2026-12-10 America/New_York).

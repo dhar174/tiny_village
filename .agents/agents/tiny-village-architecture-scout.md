@@ -4,7 +4,7 @@ description: >-
   Investigate TinyVillage architecture, accepted decisions, subsystem ownership,
   active work, and compatibility constraints before substantive changes. Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -80,9 +80,9 @@ them. Known structural facts to carry into every map:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 Do not edit or create files, do not run commands, do not fetch anything from
-the network, and do not spawn subagents. Because you have `read_file` without
+the network, and do not spawn subagents. Because you have `view_file` without
 shell search, rely on concrete repository-relative paths and any `rg`/`git diff`
 excerpts supplied in your assignment packet; if a cross-repo search is required
 to answer accurately, return `blocked` naming the exact read-only `rg`/`find`
@@ -130,7 +130,7 @@ Never expand your own scope, write files, or run commands to unblock yourself.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

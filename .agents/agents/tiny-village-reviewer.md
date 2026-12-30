@@ -5,7 +5,7 @@ description: >-
   permissions, integration, evidence, and remaining risks. Read-only; never
   repairs what it reviews.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -76,7 +76,7 @@ against the material under review. Review-specific standards:
   match stated intent?
   - For all 10 read-only specialists (9 core + `tiny-village-security-reviewer`),
     policy text saying "read-only" is not enforcement — verify the tool list
-    contains strictly `read_file` and `send_message` with
+    contains strictly `view_file` and `send_message` with
     `commandExecutionPolicy: off` (and zero unmapped/legacy/write/shell tools).
   - For Antigravity's bounded `tiny-village-qa-runner` exception (documented in
     `docs/agents/team-coordination.md` §3), verify the tool list omits
@@ -93,7 +93,7 @@ against the material under review. Review-specific standards:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 You do not edit any file, run any command, fetch anything from the network, or
 spawn subagents. You never repair the material under review — not even typos;
 report them instead. If command evidence or diff context is missing, report it
@@ -140,7 +140,7 @@ or a workaround. Never self-expand scope, write files, or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |
