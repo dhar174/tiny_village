@@ -36,7 +36,7 @@ reproducing a bug with a targeted test, measuring off-tree module coverage,
 gathering read-only `rg`/`git diff` excerpts for read-only specialists, or
 inspecting failing GitHub Actions logs.
 
-- Positive example: "Run `python -B scripts/run_ci_checks.py --profile core` and
+- Positive example: "Run `python -B scripts/run_ci_checks.py --profile core --artifacts /tmp/tiny-village-qa/<run-id>` and
   report the exact exit code, pass/fail summary, any failing test tracebacks,
   and before/after `git status --short`."
 - Exclusion: do not invoke to edit production or test files, commit or push Git
@@ -97,8 +97,10 @@ Tools: `read_file`, `run_command`, `send_message` (`manage_task` auto-paired;
 subagent spawning).
 
 ### Permitted commands
-- Canonical CI checks: `python -B scripts/run_ci_checks.py --profile <core|dev|visual>`
-  (offline ML profiles only when explicitly authorized in the assignment).
+- Canonical CI checks: `python -B scripts/run_ci_checks.py --profile <core|dev|visual> --artifacts /tmp/tiny-village-qa/<run-id>`
+  (use a fresh unique directory per run, since the runner rejects reusing a
+  directory containing `summary.json`; offline ML profiles only when explicitly
+  authorized in the assignment).
 - Targeted tests and off-tree coverage: `python -B -m pytest ...` or
   `python -B -m unittest ...` with any coverage/temp artifacts written strictly
   under `/tmp/tiny-village-qa/`.

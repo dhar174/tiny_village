@@ -67,8 +67,10 @@ dispatch stays in the primary session.
     via before/after `git status --short`** — an explicit, bounded exception to
     the zero-shell rule applicable *only* to `tiny-village-qa-runner` (never to
     the 10 read-only specialists or `tiny-village-reviewer`).
-  - *Permitted commands:* `python -B scripts/run_ci_checks.py --profile <core|dev|visual>`
-    (and offline ML profiles only when explicitly authorized); targeted `pytest`
+  - *Permitted commands:* `python -B scripts/run_ci_checks.py --profile <core|dev|visual> --artifacts /tmp/tiny-village-qa/<run-id>`
+    (using a fresh unique directory per run, since the runner rejects reusing a
+    directory containing `summary.json`; offline ML profiles only when explicitly
+    authorized); targeted `pytest`
     or `python -B -m unittest` runs with coverage/temp outputs directed strictly
     off-tree under `/tmp/tiny-village-qa/` (for example,
     `COVERAGE_FILE=/tmp/tiny-village-qa/.coverage` and

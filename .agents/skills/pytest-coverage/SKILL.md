@@ -13,10 +13,10 @@ Measure real line coverage on targeted Tiny Village modules and add meaningful r
 
 ## Tiny Village Commands (Off-Tree Artifacts)
 
-Run canonical profile checks first when validating behavior:
+Run canonical profile checks first when validating behavior (use a fresh unique `<run-id>` per run):
 
 ```bash
-python -B scripts/run_ci_checks.py --profile core
+python -B scripts/run_ci_checks.py --profile core --artifacts /tmp/tiny-village-qa/<run-id>
 ```
 
 When measuring module-level coverage with `pytest-cov` (if installed in the active environment), direct all coverage files strictly outside the repository working tree:
@@ -34,7 +34,7 @@ COVERAGE_FILE=/tmp/tiny-village-qa/.coverage python -B -m pytest tests/test_your
 1. Inspect uncovered lines in `--cov-report=term-missing` or `/tmp/tiny-village-qa/cov_annotate/` (lines prefixed with `!` were not executed).
 2. Prioritize uncovered branches that represent real runtime contracts, error handling, or regression risks rather than chasing 100% mechanically.
 3. Preserve Tiny Village's testing invariants: never pad coverage with permissive mocks, fake classes that hide mismatches, or weakened assertions.
-4. Re-run targeted tests and the appropriate `python -B scripts/run_ci_checks.py --profile <core|dev|visual>` gate after changes.
+4. Re-run targeted tests and the appropriate `python -B scripts/run_ci_checks.py --profile <core|dev|visual> --artifacts /tmp/tiny-village-qa/<run-id>` gate after changes.
 
 ## Team Coordination Boundaries
 

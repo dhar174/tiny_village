@@ -649,6 +649,6 @@ Use this skill when:
 ## Team Coordination Boundaries
 
 - **Read-only specialists** (`tiny-village-*` except `tiny-village-qa-runner`): use this skill to propose surgical refactoring plans or diffs without editing repository files.
-- **`tiny-village-qa-runner` (Antigravity-only):** may run `python -B scripts/run_ci_checks.py --profile <core|dev|visual>` and targeted regression tests before/after refactoring without editing tracked files.
+- **`tiny-village-qa-runner` (Antigravity-only):** may run `python -B scripts/run_ci_checks.py --profile <core|dev|visual> --artifacts /tmp/tiny-village-qa/<run-id>` (using a fresh directory per run) and targeted regression tests before/after refactoring without editing tracked files.
 - **Primary coordinator:** sole writer of repository files; applies refactors incrementally, verifies behavior preservation via `scripts/run_ci_checks.py`, and dispatches `tiny-village-reviewer` for independent review on substantive changes.
 

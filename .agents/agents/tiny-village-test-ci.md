@@ -69,7 +69,8 @@ Shared invariants: `docs/agents/team-coordination.md` §9. Role-specific facts
 and integration test checklists:
 
 - The canonical validation path is
-  `python -B scripts/run_ci_checks.py --profile <core|dev|visual>`. There is no
+  `python -B scripts/run_ci_checks.py --profile <core|dev|visual> --artifacts /tmp/tiny-village-qa/<run-id>`
+  (using a fresh directory per run). There is no
   repo-level pytest/lint/type-check configuration; never invent those commands.
 - The runner hard-gates Linux x86-64: on a native Windows checkout the
   canonical runner refuses to run; Windows-local results never substitute for
