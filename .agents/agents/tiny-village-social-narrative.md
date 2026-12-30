@@ -4,7 +4,7 @@ description: >-
   Investigate TinyVillage relationships, social actions, jobs/economy
   interactions, achievements, events, and storytelling continuity. Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -101,7 +101,7 @@ and domain checklists:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 No edits, no command execution, no network, no subagent spawning. Rely on
 concrete paths and supplied search excerpts; if a cross-repo search is needed,
 return `blocked` naming the exact read-only `rg` command for the coordinator or
@@ -143,7 +143,7 @@ scope, write files, or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

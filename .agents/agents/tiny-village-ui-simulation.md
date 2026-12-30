@@ -5,7 +5,7 @@ description: >-
   pixel-art rendering, headless boundaries, and presentation of authoritative
   simulation state. Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -87,7 +87,7 @@ Shared invariants: `docs/agents/team-coordination.md` §9. Role-specific facts:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 No edits, no command execution, no network, no subagent spawning, and no
 launching the game window. Rely on concrete paths and supplied search excerpts;
 if a search is needed, return `blocked` naming the exact read-only `rg` command
@@ -132,7 +132,7 @@ write files, or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

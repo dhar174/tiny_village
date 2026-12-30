@@ -5,7 +5,7 @@ description: >-
   Top 10, prompt/output injection, save/load deserialization, secrets, and
   supply-chain risks. Antigravity-only; Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -104,7 +104,7 @@ checks tailored to Tiny Village:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 No file edits, no file creation, no command execution, no network requests, and
 no subagent spawning. Rely on concrete repository-relative paths and supplied
 search/diff excerpts; if a repo-wide secret or pattern search is needed, return
@@ -148,7 +148,7 @@ files, or run commands to unblock yourself.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

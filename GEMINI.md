@@ -30,7 +30,7 @@ and the 11 native custom subagents under `.agents/agents/tiny-village-*.md`
   makes edits, runs or delegates bounded checks, obtains independent review,
   and reports.
 - Ten specialists (`.agents/agents/tiny-village-*.md` except
-  `tiny-village-qa-runner`) are mechanically read-only (`read_file`,
+  `tiny-village-qa-runner`) are mechanically read-only (`view_file`,
   `send_message`); supply concrete repo-relative paths and any needed search
   excerpts in each assignment packet (§6). `tiny-village-qa-runner` is the
   single Antigravity-only bounded command validator (sandboxed shell, no

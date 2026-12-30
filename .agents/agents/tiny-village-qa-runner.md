@@ -5,7 +5,7 @@ description: >-
   bug reproductions, and read-only repo/CI inspections in Antigravity without
   editing tracked files. Antigravity-only.
 tools:
-  - read_file
+  - view_file
   - run_command
   - send_message
 mainAgent: false
@@ -92,7 +92,7 @@ Shared invariants: `docs/agents/team-coordination.md` §9. QA-runner rules:
 
 ## 6. Allowed operations and limits
 
-Tools: `read_file`, `run_command`, `send_message` (`manage_task` auto-paired;
+Tools: `view_file`, `run_command`, `send_message` (`manage_task` auto-paired;
 `commandExecutionPolicy: sandbox`; no `edit_file`, no `write_file`, no
 subagent spawning).
 
@@ -164,7 +164,7 @@ packages to unblock yourself.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

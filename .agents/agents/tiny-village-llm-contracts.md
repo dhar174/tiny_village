@@ -5,7 +5,7 @@ description: >-
   action normalization, failure handling, and decision-loop integration.
   Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -102,7 +102,7 @@ and domain checklists:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 No edits, no command execution, no network calls, no subagent spawning, and no
 live model I/O — reasoning about prompts and parsing happens from source. Rely
 on concrete paths and supplied search excerpts; if a cross-repo search is
@@ -148,7 +148,7 @@ write files, or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

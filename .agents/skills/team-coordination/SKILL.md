@@ -15,7 +15,7 @@ If an external memory MCP server (such as `mem0ry4ai`) is connected in the curre
 
 For a multi-subsystem change, shared contract change, or unclear ownership, route current-source mapping to `tiny-village-architecture-scout`. For a known single-subsystem question, route directly to the owning specialist.
 
-The primary Antigravity session is the coordinator and **sole repository file writer**. Ten `tiny-village-*` specialists are mechanically read-only (`read_file`, `send_message`, `commandExecutionPolicy: off`): no edits, no shell, no agent spawning. `tiny-village-qa-runner` is the single Antigravity-only command-running validator (`read_file`, `run_command`, `send_message`, with `manage_task` auto-paired; `commandExecutionPolicy: sandbox`, no edit/write tools); its non-mutation boundary is prompt-enforced and verified via before/after `git status --short`.
+The primary Antigravity session is the coordinator and **sole repository file writer**. Ten `tiny-village-*` specialists are mechanically read-only (`view_file`, `send_message`, `commandExecutionPolicy: off`): no edits, no shell, no agent spawning. `tiny-village-qa-runner` is the single Antigravity-only command-running validator (`view_file`, `run_command`, `send_message`, with `manage_task` auto-paired; `commandExecutionPolicy: sandbox`, no edit/write tools); its non-mutation boundary is prompt-enforced and verified via before/after `git status --short`.
 
 If acting as a delegated specialist, keep the parent's assignment and tool boundaries. Never reinterpret these rules as permission to edit files or spawn subagents. Report missing paths, evidence gaps, or contract conflicts to the coordinator.
 
@@ -41,7 +41,7 @@ Parallelize distinct read-only questions against the same snapshot. Keep depende
 
 ## Assignment, path-packet, and review contracts
 
-Because the 10 read-only Antigravity specialists only hold `read_file` and `send_message` (no shell search), every packet to them **must include concrete repository-relative file paths** and any needed `rg`/`git diff` excerpts (gathered by the coordinator or `tiny-village-qa-runner`).
+Because the 10 read-only Antigravity specialists only hold `view_file` and `send_message` (no shell search), every packet to them **must include concrete repository-relative file paths** and any needed `rg`/`git diff` excerpts (gathered by the coordinator or `tiny-village-qa-runner`).
 
 ```text
 Task ID and objective: [TV identifier; one bounded question or deliverable]
@@ -50,7 +50,7 @@ Paths and evidence packet: [concrete repo-relative files/symbols + rg/diff/comma
 Instructions: [root AGENTS.md; docs/agents/team-coordination.md sections; applicable .github/instructions/*]
 Accepted decisions: [relevant D0xx entries and evidence limits]
 Scope/exclusions: [ownership; neighboring contracts and deferred work excluded]
-Allowed operations: [read_file + send_message only (no edits, no shell) OR bounded validation commands for tiny-village-qa-runner]
+Allowed operations: [view_file + send_message only (no edits, no shell) OR bounded validation commands for tiny-village-qa-runner]
 Dependencies: [earlier findings or command receipts]
 Acceptance and effort bound: [what makes the answer usable]
 Escalate if: [missing paths, conflicting contract, or network/sandbox block]

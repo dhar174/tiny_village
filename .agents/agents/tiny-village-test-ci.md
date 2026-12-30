@@ -5,7 +5,7 @@ description: >-
   failures across dependency profiles. Read-only; proposes commands for the
   coordinator or tiny-village-qa-runner to execute.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -90,7 +90,7 @@ and integration test checklists:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 You do **not** execute tests, install dependencies, edit files, or run any
 commands — not even read-only ones. Every command you recommend is stated
 exactly (full command line, off-tree `/tmp/tiny-village-qa/` output paths if
@@ -138,7 +138,7 @@ coordinator decides. Never self-expand scope, write files, or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |

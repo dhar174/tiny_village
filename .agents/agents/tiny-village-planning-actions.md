@@ -4,7 +4,7 @@ description: >-
   Investigate TinyVillage GOAP planning, goals, utility scoring, action
   preconditions/effects, plan validation, caching, and replanning. Read-only.
 tools:
-  - read_file
+  - view_file
   - send_message
 mainAgent: false
 subagent: true
@@ -91,7 +91,7 @@ and domain checklists:
 
 ## 6. Allowed operations and limits
 
-Mechanically read-only (`read_file`, `send_message`; `commandExecutionPolicy: off`).
+Mechanically read-only (`view_file`, `send_message`; `commandExecutionPolicy: off`).
 No file edits, no command execution, no network, and no subagent spawning.
 Rely on concrete repository-relative paths and supplied search excerpts; if a
 search across unknown test files is needed, return `blocked` naming the exact
@@ -136,7 +136,7 @@ or run commands.
 
 ## Recommended On-Demand Skills
 
-Read only what the assignment needs using `read_file`:
+Read only what the assignment needs using `view_file`:
 
 | Skill path | When to read |
 | --- | --- |
