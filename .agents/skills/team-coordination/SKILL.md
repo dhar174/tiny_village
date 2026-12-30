@@ -15,7 +15,7 @@ If an external memory MCP server (such as `mem0ry4ai`) is connected in the curre
 
 For a multi-subsystem change, shared contract change, or unclear ownership, route current-source mapping to `tiny-village-architecture-scout`. For a known single-subsystem question, route directly to the owning specialist.
 
-The primary Antigravity session is the coordinator and **sole repository file writer**. Ten `tiny-village-*` specialists are mechanically read-only (`read_file`, `send_message`, `commandExecutionPolicy: off`): no edits, no shell, no agent spawning. `tiny-village-qa-runner` is the single Antigravity-only command-running validator (`read_file`, `run_command`, `manage_task`, `send_message`, `commandExecutionPolicy: sandbox`, no edit/write tools); its non-mutation boundary is prompt-enforced and verified via before/after `git status --short`.
+The primary Antigravity session is the coordinator and **sole repository file writer**. Ten `tiny-village-*` specialists are mechanically read-only (`read_file`, `send_message`, `commandExecutionPolicy: off`): no edits, no shell, no agent spawning. `tiny-village-qa-runner` is the single Antigravity-only command-running validator (`read_file`, `run_command`, `send_message`, with `manage_task` auto-paired; `commandExecutionPolicy: sandbox`, no edit/write tools); its non-mutation boundary is prompt-enforced and verified via before/after `git status --short`.
 
 If acting as a delegated specialist, keep the parent's assignment and tool boundaries. Never reinterpret these rules as permission to edit files or spawn subagents. Report missing paths, evidence gaps, or contract conflicts to the coordinator.
 

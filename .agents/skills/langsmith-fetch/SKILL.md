@@ -30,10 +30,10 @@ export LANGSMITH_API_KEY="your_langsmith_api_key"
 export LANGSMITH_PROJECT="your_project_name"
 ```
 
-**Verify setup:**
+**Verify setup (without printing secret values):**
 ```bash
-echo $LANGSMITH_API_KEY
-echo $LANGSMITH_PROJECT
+test -n "${LANGSMITH_API_KEY:-}" && echo "LANGSMITH_API_KEY is set" || echo "LANGSMITH_API_KEY is unset"
+echo "${LANGSMITH_PROJECT:-<unset>}"
 ```
 
 ## Core Workflows
@@ -360,9 +360,9 @@ langsmith-fetch traces ./output --limit 100 --concurrent 10
 # 1. Try longer timeframe
 langsmith-fetch traces --last-n-minutes 1440 --limit 50
 
-# 2. Check environment
-echo $LANGSMITH_API_KEY
-echo $LANGSMITH_PROJECT
+# 2. Check environment (without printing secret values)
+test -n "${LANGSMITH_API_KEY:-}" && echo "LANGSMITH_API_KEY is set" || echo "LANGSMITH_API_KEY is unset"
+echo "${LANGSMITH_PROJECT:-<unset>}"
 
 # 3. Try fetching threads instead
 langsmith-fetch threads --limit 10

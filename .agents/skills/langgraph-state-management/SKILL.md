@@ -285,6 +285,8 @@ For Pydantic validation, advanced type patterns, and migration from untyped stat
 
 ## Validation and Debugging
 
+All bundled `scripts/*.py` helpers live in `.agents/skills/langgraph-state-management/scripts/`. When running from the repository root, prefix with `.agents/skills/langgraph-state-management/scripts/...` (and substitute `python3` for `uv run` if `uv` is unavailable).
+
 ### Validate State Schema
 
 Run the validation script to check schema structure:

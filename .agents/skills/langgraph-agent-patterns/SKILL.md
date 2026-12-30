@@ -465,6 +465,8 @@ Router → PDF Orchestrator → Workers → Aggregator
 
 ## Scripts Reference
 
+All bundled `scripts/*.py` helpers live in `.agents/skills/langgraph-agent-patterns/scripts/`. When running from the repository root, prefix with `.agents/skills/langgraph-agent-patterns/scripts/...` (and substitute `python3` for `uv run` if `uv` is unavailable).
+
 ### generate_supervisor_graph.py
 
 Generate supervisor-subagent boilerplate:

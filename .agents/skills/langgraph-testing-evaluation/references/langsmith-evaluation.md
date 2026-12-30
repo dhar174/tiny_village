@@ -364,7 +364,7 @@ jobs:
           LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
           LANGSMITH_PROJECT: ci-evaluation
         run: |
-          uv run skills/langgraph-testing-evaluation/scripts/evaluate_with_langsmith.py \
+          uv run .agents/skills/langgraph-testing-evaluation/scripts/evaluate_with_langsmith.py \
             my_agent:run_agent \
             ci_test_dataset \
             --evaluators accuracy,latency \

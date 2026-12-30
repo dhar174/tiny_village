@@ -32,65 +32,65 @@ Recommended order:
 
 ## Quick Commands
 
-Run from repo root.
+Run from repo root (substitute `python3` for `uv run` if `uv` is unavailable).
 
 ### Generate test scaffolding
 
 ```bash
 # Python (preferred)
-uv run scripts/generate_test_cases.py my_agent:graph --output tests/ --framework pytest
+uv run .agents/skills/langgraph-testing-evaluation/scripts/generate_test_cases.py my_agent:graph --output tests/ --framework pytest
 
 # JavaScript/TypeScript
-node scripts/generate_test_cases.js ./my-agent.ts:graph --output tests/ --framework vitest
+node .agents/skills/langgraph-testing-evaluation/scripts/generate_test_cases.js ./my-agent.ts:graph --output tests/ --framework vitest
 ```
 
 ### Run trajectory evaluation
 
 ```bash
 # Python: LLM-as-judge
-uv run scripts/run_trajectory_eval.py my_agent:run_agent my_dataset --method llm-judge --model openai:o3-mini
+uv run .agents/skills/langgraph-testing-evaluation/scripts/run_trajectory_eval.py my_agent:run_agent my_dataset --method llm-judge --model openai:o3-mini
 
 # Python: trajectory match
-uv run scripts/run_trajectory_eval.py my_agent:run_agent dataset.json --method match --trajectory-match-mode strict --reference-trajectory reference.json
+uv run .agents/skills/langgraph-testing-evaluation/scripts/run_trajectory_eval.py my_agent:run_agent dataset.json --method match --trajectory-match-mode strict --reference-trajectory reference.json
 
 # JavaScript/TypeScript
-node scripts/run_trajectory_eval.js ./agent.ts:runAgent my_dataset --method llm-judge --model openai:o3-mini --max-concurrency 4
+node .agents/skills/langgraph-testing-evaluation/scripts/run_trajectory_eval.js ./agent.ts:runAgent my_dataset --method llm-judge --model openai:o3-mini --max-concurrency 4
 ```
 
 ### Run LangSmith dataset evaluation
 
 ```bash
 # Python
-uv run scripts/evaluate_with_langsmith.py my_agent:run_agent my_dataset --evaluators accuracy,latency --max-concurrency 4
+uv run .agents/skills/langgraph-testing-evaluation/scripts/evaluate_with_langsmith.py my_agent:run_agent my_dataset --evaluators accuracy,latency --max-concurrency 4
 
 # Python (do not upload experiment results)
-uv run scripts/evaluate_with_langsmith.py my_agent:run_agent my_dataset --evaluators accuracy --no-upload
+uv run .agents/skills/langgraph-testing-evaluation/scripts/evaluate_with_langsmith.py my_agent:run_agent my_dataset --evaluators accuracy --no-upload
 
 # JavaScript/TypeScript
-node scripts/evaluate_with_langsmith.js ./agent.ts:runAgent my_dataset --evaluators accuracy,latency --max-concurrency 4
+node .agents/skills/langgraph-testing-evaluation/scripts/evaluate_with_langsmith.js ./agent.ts:runAgent my_dataset --evaluators accuracy,latency --max-concurrency 4
 ```
 
 ### Compare two agent versions
 
 ```bash
 # Python
-uv run scripts/compare_agents.py my_agent:v1 my_agent:v2 dataset.json --output comparison_report.json
+uv run .agents/skills/langgraph-testing-evaluation/scripts/compare_agents.py my_agent:v1 my_agent:v2 dataset.json --output comparison_report.json
 
 # JavaScript/TypeScript
-node scripts/compare_agents.js ./v1.ts:run ./v2.ts:run dataset.json --output comparison_report.json
+node .agents/skills/langgraph-testing-evaluation/scripts/compare_agents.js ./v1.ts:run ./v2.ts:run dataset.json --output comparison_report.json
 
 # JavaScript/TypeScript (force local dataset file only)
-node scripts/compare_agents.js ./v1.ts:run ./v2.ts:run dataset.json --no-langsmith
+node .agents/skills/langgraph-testing-evaluation/scripts/compare_agents.js ./v1.ts:run ./v2.ts:run dataset.json --no-langsmith
 ```
 
 ### Create mock response configs
 
 ```bash
 # Python
-uv run scripts/mock_llm_responses.py create --type sequence --output mock_config.json
+uv run .agents/skills/langgraph-testing-evaluation/scripts/mock_llm_responses.py create --type sequence --output mock_config.json
 
 # JavaScript/TypeScript
-node scripts/mock_llm_responses.js create --type sequence --output mock_config.json
+node .agents/skills/langgraph-testing-evaluation/scripts/mock_llm_responses.js create --type sequence --output mock_config.json
 ```
 
 ## Core Workflow

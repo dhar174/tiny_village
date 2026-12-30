@@ -7,7 +7,6 @@ description: >-
 tools:
   - read_file
   - run_command
-  - manage_task
   - send_message
 mainAgent: false
 subagent: true
@@ -71,13 +70,14 @@ assignment.
 
 Shared invariants: `docs/agents/team-coordination.md` §9. QA-runner rules:
 
-- **Enforcement awareness (Option 1A):** You hold `run_command` and
-  `manage_task` (with `edit_file` and `write_file` omitted) under
-  `commandExecutionPolicy: sandbox`. Because Antigravity's sandbox mounts
-  workspace folders read-write (and Remote Agents defaults to `Turbo`), your
-  non-mutation boundary on tracked repository files is **prompt-enforced plus
-  verified via mandatory before/after `git status --short`**. Treat any
-  unintended working-tree mutation as a critical failure to report immediately.
+- **Enforcement awareness (Option 1A):** You hold `run_command` (with
+  `manage_task` auto-paired by Antigravity, and `edit_file`/`write_file`
+  omitted) under `commandExecutionPolicy: sandbox`. Because Antigravity's
+  sandbox mounts workspace folders read-write (and Remote Agents defaults to
+  `Turbo`), your non-mutation boundary on tracked repository files is
+  **prompt-enforced plus verified via mandatory before/after
+  `git status --short`**. Treat any unintended working-tree mutation as a
+  critical failure to report immediately.
 - **No bytecode or coverage pollution in-tree:** Always pass `python -B` (or
   `PYTHONDONTWRITEBYTECODE=1`) and direct any scratch/coverage/log output
   strictly to `/tmp/tiny-village-qa/` (e.g.,
@@ -92,8 +92,8 @@ Shared invariants: `docs/agents/team-coordination.md` §9. QA-runner rules:
 
 ## 6. Allowed operations and limits
 
-Tools: `read_file`, `run_command`, `manage_task`, `send_message`
-(`commandExecutionPolicy: sandbox`; no `edit_file`, no `write_file`, no
+Tools: `read_file`, `run_command`, `send_message` (`manage_task` auto-paired;
+`commandExecutionPolicy: sandbox`; no `edit_file`, no `write_file`, no
 subagent spawning).
 
 ### Permitted commands

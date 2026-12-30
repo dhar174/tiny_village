@@ -3,7 +3,9 @@ name: langsmith-evaluator
 description: >-
   Use when building LangSmith evaluation pipelines (LLM-as-judge or custom code evaluators, run functions, and evaluate() runs). Requires LangSmith credentials/CLI; don't use for offline or framework-agnostic evaluation (use agent-evaluation or advanced-evaluation).
 ---
-## Oneliner
+# LangSmith Evaluators
+
+## Overview
 Three core components: **(1) Creating Evaluators** - LLM-as-Judge, custom code; **(2) Defining Run Functions** - capture agent outputs/trajectories for evaluation; **(3) Running Evaluations** - locally with `evaluate()` or auto-run via uploaded evaluators. Python and TypeScript examples included.
 
 ## Setup
@@ -33,7 +35,6 @@ JavaScript Dependencies
 npm install langsmith openai
 ```
 
-## Crucial Requirement
 ## Golden Rule: Inspect Before You Implement
 
 **CRITICAL:** Before writing ANY evaluator or extraction logic, you MUST:
@@ -43,7 +44,6 @@ npm install langsmith openai
 
 Output structures vary significantly by framework, agent type, and configuration. Never assume the shape - always verify first. Query LangSmith traces when outputs don't contain needed data to understand how to extract from execution.
 
-## Evaluator Format
 ## Offline vs Online Evaluators
 
 **Offline Evaluators** (attached to datasets):
@@ -74,12 +74,11 @@ Output structures vary significantly by framework, agent type, and configuration
 - **LLM as Judge** - Uses an LLM to grade outputs. Best for subjective quality (accuracy, helpfulness, relevance).
 - **Custom Code** - Deterministic logic. Best for objective checks (exact match, trajectory validation, format compliance).
 
-### LLM Judge
-## LLM as Judge Evaluators
+### LLM as Judge Evaluators
 
 **NOTE:** LLM-as-Judge upload is currently not supported by the CLI — only code evaluators are supported. For evaluations against a dataset, STRONGLY PREFER defining local evaluators to use with `evaluate(evaluators=[...])`.
 
-### Python
+#### Python
 ```python
 from typing import TypedDict, Annotated
 from langchain_openai import ChatOpenAI
@@ -97,7 +96,7 @@ async def accuracy_evaluator(run, example):
     return {"score": 1 if grade["is_accurate"] else 0, "comment": grade["reasoning"]}
 ```
 
-### Typescript
+#### Typescript
 ```javascript
 import OpenAI from "openai";
 
@@ -122,15 +121,14 @@ async function accuracyEvaluator(run, example) {
 }
 ```
 
-### Code Evaluators
-## Custom Code Evaluators
+### Custom Code Evaluators
 
 **Before writing an evaluator:**
 1. Inspect your dataset to understand expected field names (see Golden Rule above)
 2. Test your run function and verify its output structure matches the dataset schema
 3. Query LangSmith traces to debug any mismatches
 
-### Python
+#### Python
 ```python
 def trajectory_evaluator(run, example):
     run_outputs = run.outputs if hasattr(run, "outputs") else run.get("outputs", {}) or {}
@@ -144,7 +142,7 @@ def trajectory_evaluator(run, example):
     return {"score": 1 if actual == expected else 0, "comment": f"Expected {expected}, got {actual}"}
 ```
 
-### Typescript
+#### Typescript
 ```javascript
 function trajectoryEvaluator(run, example) {
     const runOutputs = run.outputs ?? {};
@@ -159,7 +157,6 @@ function trajectoryEvaluator(run, example) {
 }
 ```
 
-## Run Functions
 ## Defining Run Functions
 
 Run functions execute your agent and return outputs for evaluation.
@@ -234,7 +231,6 @@ def run_agent_with_trajectory(agent, inputs: dict) -> dict:
 
 The key is to capture the tool name at execution time, not at definition time.
 
-### Upload
 ## Uploading Evaluators to LangSmith
 
 **IMPORTANT - Auto-Run Behavior:**
@@ -287,7 +283,6 @@ langsmith evaluator delete "Trajectory Match"
    - JavaScript: Use for TypeScript/Node.js agents
 
 ## Running Evaluations
-## Running Evaluations
 
 **Uploaded evaluators** auto-run when you run experiments - no code needed. **Local evaluators** are passed directly for development/testing.
 
@@ -321,7 +316,6 @@ const results = await evaluate(runAgent, {
 ```
 
 ## Troubleshooting
-## Common Issues
 
 **Output doesn't match what you expect:** Query the LangSmith trace. It shows exact inputs/outputs at each step - compare what you find to what you're trying to extract.
 

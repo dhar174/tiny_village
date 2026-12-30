@@ -142,11 +142,15 @@ For broader tool-recovery design, load [references/llm-recovery.md](references/l
 - `scripts/classify_error.py`: classify exception category and recommended handling
 - `scripts/wrap_with_retry.py`: generate boilerplate node wrappers with retry/recovery/escalation options
 
-Run from repo root:
+Run from repo root (substitute `python3` for `uv run` if `uv` is unavailable):
 
 ```bash
-uv run scripts/classify_error.py TimeoutError --verbose
-uv run scripts/wrap_with_retry.py call_llm --with-llm-recovery
+uv run .agents/skills/langgraph-error-handling/scripts/classify_error.py TimeoutError --verbose
+uv run .agents/skills/langgraph-error-handling/scripts/wrap_with_retry.py call_llm --with-llm-recovery
+
+# Fallback if uv is unavailable
+python3 .agents/skills/langgraph-error-handling/scripts/classify_error.py TimeoutError --verbose
+python3 .agents/skills/langgraph-error-handling/scripts/wrap_with_retry.py call_llm --with-llm-recovery
 ```
 
 ### Examples

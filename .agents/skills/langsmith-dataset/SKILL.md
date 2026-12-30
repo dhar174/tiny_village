@@ -3,7 +3,9 @@ name: langsmith-dataset
 description: >-
   Use when creating, uploading, or managing LangSmith evaluation datasets (final_response, single_step, trajectory, RAG) via CLI or SDK. Requires LangSmith credentials/CLI; don't use for offline or framework-agnostic evaluation (use agent-evaluation or advanced-evaluation).
 ---
-## Oneliner
+# LangSmith Datasets
+
+## Overview
 Create, manage, and upload evaluation datasets to LangSmith for testing and validation.
 
 ## Setup
@@ -74,7 +76,6 @@ Common evaluation dataset types:
 - **rag** - Question/chunks/answer/citations. Tests retrieval quality.
 
 ## Creating Datasets
-## Creating Datasets
 
 Datasets are JSON files with an array of examples. Each example has `inputs` and `outputs`.
 
@@ -87,7 +88,7 @@ Export traces first, then process them into dataset format using code:
 langsmith trace export ./traces --project my-project --limit 20 --full
 ```
 
-### Python
+#### Python
 ```python
 import json
 from pathlib import Path
@@ -112,7 +113,7 @@ with open("/tmp/dataset.json", "w") as f:
     json.dump(examples, f, indent=2)
 ```
 
-### Typescript
+#### Typescript
 ```typescript
 import { Client } from "langsmith";
 import { readFileSync, writeFileSync, readdirSync } from "fs";
@@ -146,7 +147,7 @@ langsmith dataset upload /tmp/dataset.json --name "My Evaluation Dataset"
 
 ### Using the SDK Directly
 
-### Python
+#### Python
 ```python
 from langsmith import Client
 
@@ -162,7 +163,7 @@ client.create_examples(
 )
 ```
 
-### Typescript
+#### Typescript
 ```typescript
 import { Client } from "langsmith";
 
@@ -180,7 +181,6 @@ await client.createExamples({
 });
 ```
 
-## Dataset Structures
 ## Dataset Structures by Type
 
 ### Final Response
@@ -203,7 +203,6 @@ await client.createExamples({
 {"trace_id": "...", "inputs": {"question": "How do I..."}, "outputs": {"answer": "...", "retrieved_chunks": ["..."], "cited_chunks": ["..."]}}
 ```
 
-## Script Usage
 ## CLI Usage
 
 ```bash

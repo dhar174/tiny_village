@@ -3,7 +3,9 @@ name: langsmith-trace
 description: >-
   Use when instrumenting applications with LangSmith tracing or querying/exporting LangSmith trace data via the langsmith CLI. Requires LangSmith credentials/CLI; don't use for offline or framework-agnostic evaluation (use agent-evaluation or advanced-evaluation).
 ---
-## Oneliner
+# LangSmith Tracing
+
+## Overview
 Two main topics: **adding tracing** to your application, and **querying traces** for debugging and analysis. Python and Javascript implementations are both supported.
 
 ## Setup
@@ -40,7 +42,7 @@ For non-LangChain apps, if the framework has native OpenTelemetry support, use L
 
 If the app is NOT using a framework, or using one without automatic OTel support, use the traceable decorator/wrapper and wrap your LLM client.
 
-### Python
+#### Python
 Use @traceable decorator and wrap_openai() for automatic tracing.
 ```python
 from langsmith import traceable
@@ -72,7 +74,7 @@ def generate_answer(question: str, docs: list[str]) -> str:
     return client.chat.completions.create(...)
 ```
 
-### Typescript
+#### Typescript
 Use traceable() wrapper and wrapOpenAI() for automatic tracing.
 ```typescript
 import { traceable } from "langsmith/traceable";
@@ -114,7 +116,7 @@ Best Practices:
 - **Name your traces** for easier filtering
 - **Add metadata** for searchability
 
-### Traces Vs Runs
+## Traces vs Runs
 Use the `langsmith` CLI to query trace data.
 
 **Understanding the difference is critical:**
