@@ -53,7 +53,7 @@ Use `PascalCase` classes, `snake_case` functions/variables, and `UPPER_SNAKE_CAS
 
 For LangChain/LangGraph/agent/RAG/tool/vector/tracing changes, read `.github/instructions/langchain-python.instructions.md`. Relevant framework and LangSmith skills live in `.github/skills/`; read the ones needed by the task rather than assuming Zcode discovers that directory automatically. Prefer the connected LangChain documentation search capability when advertised; otherwise use current primary documentation. Do not invent a missing tool name.
 
-Zcode source profiles live in `.zcode/agents/tiny-village-*.md`; user-level copies may be at `~/.zcode/agents/`. See `.zcode/README.md`. Inspect the current session's advertised roster and effective permissions instead of assuming workspace discovery/reload from file presence. GitHub Copilot definitions use `.github/agents/*.agent.md`; Antigravity uses `GEMINI.md` and `.agents/rules/team-coordination.mdc`. Keep these systems distinct; do not overwrite or synchronize profiles as a side effect of an ordinary task.
+Zcode source profiles live in `.zcode/agents/tiny-village-*.md`; user-level copies may be at `~/.zcode/agents/`. See `.zcode/README.md`. Inspect the current session's advertised roster and effective permissions instead of assuming workspace discovery/reload from file presence. GitHub Copilot definitions use `.github/agents/*.agent.md`; Antigravity uses `GEMINI.md`, `.agents/rules/team-coordination.md`, and `.agents/agents/tiny-village-*.md`. Keep these systems distinct; do not overwrite or synchronize profiles as a side effect of an ordinary task.
 
 ## Verification and working agreements
 

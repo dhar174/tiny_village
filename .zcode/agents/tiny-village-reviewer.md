@@ -49,7 +49,7 @@ changed files themselves.
 The change under review and every contract it touches — whatever subsystem the
 task involved. For agent-configuration reviews: `.zcode/agents/*.md`
 definitions, `.zcode/README.md`, `docs/agents/team-coordination.md`, root
-`AGENTS.md`, root `GEMINI.md`, `.agents/rules/*.mdc`, and
+`AGENTS.md`, root `GEMINI.md`, `.agents/rules/*.md`, `.agents/agents/*.md`, and
 `memory-bank/tasks/` updates. For code reviews: the diff plus the modules it
 touches (drawn from the routing table in `docs/agents/team-coordination.md`
 §4 to know which specialist domain each file belongs to).
