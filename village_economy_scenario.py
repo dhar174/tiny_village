@@ -102,6 +102,7 @@ class VillageEconomyEpisode:
         self.controller.gametime_manager = self.controller._runtime_time_manager = clock
         self.controller.event_handler.time_manager = clock
         self.controller.event_handler.occurrence_history = {}
+        self.controller.event_handler.weather_provider = lambda: self.controller.weather_system['current_weather']
         try:
             self._setup(market_meals, employer_credits, bob_credits)
         except BaseException:

@@ -35,6 +35,10 @@ class VillageClock(GameTimeManager):
         except OverflowError:
             _fail('clock.elapsed_seconds', 'logical time is outside the village calendar')
 
+    def to_dict(self):
+        return {'calendar': {'game_time': self.logical_now().isoformat()},
+                'scheduled_behaviors': [behavior.to_dict() for behavior in self.scheduled_behaviors]}
+
     def get_game_time(self):
         return self.logical_now()
 
@@ -176,7 +180,8 @@ def save_episode(episode, path):
         _fail('scenario.state', 'economy is outside a settled turn boundary')
     world, locations = _world(episode)
     version, internal, cached = episode.rng.getstate()
-    state = dict(initial=episode.initial, trace=episode.trace, progress=episode.progress,
+    state = dict(current_weather=_text(controller.weather_system.get('current_weather'), 'scenario.state.current_weather'),
+                 initial=episode.initial, trace=episode.trace, progress=episode.progress,
                  blocked=episode.blocked, turn_actors=episode.turn_actors, rng_initial=episode.rng_initial,
                  startup_event=episode.event.snapshot_id, home_id=str(episode.house.uuid),
                  sites={label: str(episode.locations[point].uuid) for label, point in _SITES.items()},
@@ -325,6 +330,11 @@ def _bind(episode, document, ids, state):
             _text(data.get('reason'), f'{path}.reason')
             if (data.get('attribute'), data.get('operator')) not in _OBJECTIVE_KINDS:
                 _fail(path, 'unsupported village objective')
+            if data['attribute'] == 'coordinates_location':
+                from tiny_actor_goals import _tile
+                data['target'] = _tile(data.get('target'), f'{path}.target')
+            else:
+                _runtime_real(data.get('target'), f'{path}.target')
         episode.objectives[key] = None if data is None else Objective(**data)
     for key, actor in episode.actors.items():
         record = controller._plan_records.get(actor.uuid)
@@ -356,7 +366,9 @@ def _bind(episode, document, ids, state):
     controller.plan_request_receipts.extend(_array(state.get('plan_request_receipts'), 'scenario.state.plan_request_receipts'))
     controller.game_statistics = _object(state.get('game_statistics'), 'scenario.state.game_statistics')
     controller.game_state = _object(state.get('game_state'), 'scenario.state.game_state')
-    controller.weather_system['current_weather'] = 'clear'
+    controller.weather_system['current_weather'] = _text(state.get('current_weather', 'clear'),
+                                                        'scenario.state.current_weather')
+    controller.event_handler.weather_provider = lambda: controller.weather_system['current_weather']
     controller._village_action_observer = episode._observe
 
 

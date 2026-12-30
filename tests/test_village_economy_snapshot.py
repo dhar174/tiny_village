@@ -10,6 +10,9 @@ from unittest.mock import patch
 from tiny_economic_simulation import VILLAGE_START
 from tiny_event_handler import Event
 from tiny_items import ItemObject
+from tiny_actor_goals import _capture_scheduler_key
+from village_economy_snapshot import VillageClock
+from tiny_event_snapshot import capture_events
 from tiny_memories import Memory
 from tiny_snapshot import SnapshotFormatError
 from village_economy_scenario import HOME, VillageEconomyEpisode
@@ -96,6 +99,9 @@ class TestVillageEconomySnapshot(TestCase):
             controller.events.append(Event(label, VILLAGE_START + timedelta(minutes=15),
                                            'general', '1', 0, action_system=actions, coordinates_location=(.5, 0),
                                            participants=[episode.actors['villager_bob']] * 2))
+        parent_edge = dict(episode.graph.G[episode.actors['villager_bob']][parent]['character_event'])
+        site_edge = dict(episode.graph.G[episode.locations[HOME]][parent]['location_event'])
+        parent.participants = [episode.actors['villager_casey']]
         episode.save_snapshot(self.path)
         restored = self.load()
         restored_handler = restored.controller.event_handler
@@ -105,7 +111,11 @@ class TestVillageEconomySnapshot(TestCase):
         restored_token, = restored_parent.required_items
         self.assertIs(restored.graph.resolve_node(token.uuid, 'object'), restored_token)
         self.assertIsNot(restored_token, token)
-        self.assertIs(restored_parent.participants[0], restored.actors['villager_bob'])
+        self.assertIs(restored_parent.participants[0], restored.actors['villager_casey'])
+        self.assertEqual(restored.graph.G[restored.actors['villager_bob']][restored_parent]['character_event'], parent_edge)
+        self.assertEqual(restored.graph.G[restored.locations[HOME]][restored_parent]['location_event'], site_edge)
+        self.assertFalse(restored.graph.G.has_edge(restored.actors['villager_casey'], restored_parent))
+        self.assertEqual(restored_parent.cascading_events, parent.cascading_events)
         self.assertTrue(restored.resume())
         for _ in range(3):
             self.assertTrue(restored.step())
@@ -263,3 +273,71 @@ class TestVillageEconomySnapshot(TestCase):
                 self.path.write_text(json.dumps(document), encoding='utf-8')
                 with self.assertRaisesRegex(SnapshotFormatError, expected):
                     episode.load_snapshot(self.path)
+
+    def test_review_regressions_for_clock_weather_and_scheduler_keys(self):
+        episode = self.episode()
+        episode.controller.weather_system['current_weather'] = 'rainy'
+        for weather in ('clear', 'rainy'):
+            event = Event(weather, VILLAGE_START, 'general', 1, 0,
+                          action_system=episode.controller.action_system,
+                          preconditions=[{'type': 'weather_check', 'weather': weather}])
+            episode.controller.events.append(event)
+        episode.save_snapshot(self.path)
+        restored = self.load()
+        self.assertEqual(restored.controller.weather_system['current_weather'], 'rainy')
+        restored.controller.paused = False
+        restored.controller.update_game_state(0)
+        self.assertEqual(restored.controller.event_handler.get_event('clear').trigger_count, 0)
+        self.assertEqual(restored.controller.event_handler.get_event('rainy').trigger_count, 1)
+        self.assertTrue(restored.step())
+        self.assertTrue(episode.step())
+        self.assertEqual(restored.snapshot(), episode.snapshot())
+        clock = restored.controller.gametime_manager
+        self.assertEqual(clock.to_dict()['calendar']['game_time'], (VILLAGE_START + timedelta(minutes=5)).isoformat())
+        self.assertEqual(clock.to_dict()['scheduled_behaviors'], [])
+        for value in ({'bad': 1}, ['bad']):
+            with self.assertRaisesRegex(SnapshotFormatError, 'scheduler key'):
+                _capture_scheduler_key(value, 'key')
+        episode.controller.event_handler.occurrence_history = None
+        with self.assertRaisesRegex(SnapshotFormatError, 'occurrence_history'):
+            capture_events(episode.controller, {}, set())
+
+    def test_cascade_validation_is_symmetric_and_preserves_omitted_fields(self):
+        episode = self.episode()
+        event = Event('Future', VILLAGE_START + timedelta(minutes=10), 'general', 2, 0,
+                      action_system=episode.controller.action_system,
+                      cascading_events=[{'delay': .25}])
+        episode.controller.events.append(event)
+        episode.save_snapshot(self.path)
+        original = self.path.read_bytes()
+        restored = self.load()
+        saved_event = next(e for e in restored.controller.events if e.name == 'Future')
+        self.assertEqual(saved_event.cascading_events, [{'delay': .25}])
+        bad_cases = ({'unexpected': 1}, {'cascading_events': []}, {'name': ''}, {'type': 2},
+                     {'importance': True}, {'impact': 'bad'}, {'delay': -1}, {'delay': 100_000_000},
+                     {'coordinates_location': [1]}, {'max_participants': -1})
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                event.cascading_events = [bad]
+                with self.assertRaises(SnapshotFormatError):
+                    episode.save_snapshot(self.path)
+                self.assertEqual(self.path.read_bytes(), original)
+                document = json.loads(original)
+                row = next(row for row in document['events']['pending'] if row['state']['name'] == 'Future')
+                row['state']['cascades'] = [bad]
+                self.path.write_text(json.dumps(document), encoding='utf-8')
+                with self.assertRaises(SnapshotFormatError):
+                    episode.load_snapshot(self.path)
+                self.path.write_bytes(original)
+
+    def test_inactive_objective_target_is_validated(self):
+        episode = self.episode()
+        for _ in range(5):
+            self.assertTrue(episode.step())
+        episode.save_snapshot(self.path)
+        document = json.loads(self.path.read_bytes())
+        document['scenario']['state']['objectives']['villager_casey'] = {
+            'name': 'Rest', 'reason': 'Recovery', 'attribute': 'energy', 'operator': 'ge', 'target': 'bad'}
+        self.path.write_text(json.dumps(document), encoding='utf-8')
+        with self.assertRaisesRegex(SnapshotFormatError, 'target'):
+            episode.load_snapshot(self.path)

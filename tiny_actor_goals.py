@@ -338,6 +338,8 @@ def _capture_scheduler_key(value, path):
         return {'tuple': [_capture_scheduler_key(item, path) for item in value]}
     if type(value) in (set, frozenset):
         return {'set': [_capture_scheduler_key(item, path) for item in sorted(value, key=repr)]}
+    if type(value) in (dict, list):
+        _fail(path, 'expected a typed scheduler key')
     _json_data(value, path)
     return value
 
@@ -547,8 +549,6 @@ def _restore_execution(data, actor, catalog, strategy, entities, state, path):
     if 'request' not in data:
         _fail(f'{path}.request', 'required field')
     priority = _priority(data.get('priority'), f'{path}.priority')
-    source = data.get('source')
-    _validate_source(source, path)
     reason = data.get('reason')
     if type(reason) is not str:
         _fail(f'{path}.reason', 'expected a string')
@@ -559,7 +559,6 @@ def _restore_execution(data, actor, catalog, strategy, entities, state, path):
         if phase == 'COMPLETE' and cursor != len(actions):
             _fail(f'{path}.cursor', 'a completed action sequence must have consumed its actions')
     else:
-        spec = _object(data['request'], f'{path}.request')
         if spec.get('source') != source:
             _fail(f'{path}.request.source', 'inconsistent request source')
         if phase == 'READY' and actions:

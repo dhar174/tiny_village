@@ -1,11 +1,11 @@
 """Declarative event schedules and occurrence receipts for portable village saves."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import ceil
 
 from tiny_actor_goals import pack_data, unpack_data
 from tiny_economic_simulation import VILLAGE_START
 from tiny_event_handler import Event, EventHandler, _event_datetime, _scalar
-from tiny_snapshot import _array, _fail, _integer, _object, _text
+from tiny_snapshot import _array, _fail, _integer, _json_data, _object, _text
 from tiny_world_restore import _boolean, _runtime_real
 
 
@@ -53,6 +53,8 @@ def _preconditions(rows, path, convert):
             for key in ('start_time', 'end_time'):
                 if key in condition:
                     condition[key] = convert(condition[key], f'{path}.{key}')
+        if condition['type'] == 'weather_check':
+            _text(condition.get('weather'), f'{path}.weather')
         if condition['type'] == 'attribute_check':
             attribute = _text(condition.get('attribute'), f'{path}.attribute')
             if attribute.startswith('_') or '.' in attribute:
@@ -70,6 +72,39 @@ def _event_point(value, path):
     return tuple(_runtime_real(axis, path) for axis in value)
 
 
+_CASCADE_FIELDS = {'name', 'type', 'delay', 'location', 'coordinates_location', 'importance',
+                   'impact', 'participants', 'required_items', 'effects', 'preconditions', 'max_participants'}
+
+
+def _cascade_fields(raw, path):
+    child = dict(_object(raw, path))
+    if child.keys() - _CASCADE_FIELDS:
+        _fail(path, 'unsupported cascade definition field')
+    for field in ('name', 'type'):
+        if field in child:
+            _text(child[field], f'{path}.{field}')
+    for field in ('importance', 'impact', 'delay'):
+        if field in child:
+            try:
+                child[field] = _scalar(child[field], 5 if field == 'importance' else 0)
+            except (ValueError, TypeError, OverflowError) as error:
+                _fail(f'{path}.{field}', str(error))
+    if 'delay' in child:
+        try:
+            if child['delay'] < 0:
+                _fail(f'{path}.delay', 'negative cascade delay')
+            VILLAGE_START + timedelta(hours=child['delay'])
+        except OverflowError:
+            _fail(f'{path}.delay', 'cascade delay is out of range')
+    if 'coordinates_location' in child:
+        child['coordinates_location'] = _event_point(child['coordinates_location'], f'{path}.coordinates_location')
+    if child.get('max_participants') is not None:
+        _integer(child['max_participants'], f'{path}.max_participants')
+    if 'effects' in child:
+        child['effects'] = _effects(child, f'{path}.effects')
+    return child
+
+
 def _event_data(event, graph, locations, ground, path):
     recurrence = event.recurrence_pattern
     if recurrence is not None:
@@ -80,26 +115,15 @@ def _event_data(event, graph, locations, ground, path):
         recurrence = {**recurrence, 'end_date': _date(recurrence.get('end_date'), path)}
     cascades = []
     for definition in event.cascading_events:
-        child = dict(_object(definition, path))
-        allowed = {'name', 'type', 'delay', 'location', 'coordinates_location', 'importance',
-                   'impact', 'participants', 'required_items', 'effects', 'preconditions',
-                   'max_participants'}
-        if child.keys() - allowed:
-            _fail(path, 'unsupported cascade definition field')
+        child = _cascade_fields(definition, f'{path}.cascades')
         if child.get('location') is not None:
             child['location'] = _location_id(child['location'], locations, path)
         if 'participants' in child:
             child['participants'] = _actor_ids(child['participants'], graph, path)
         if 'preconditions' in child:
             child['preconditions'] = _preconditions(child['preconditions'], path, _date)
-        if 'effects' in child:
-            child['effects'] = _effects(child, f'{path}.cascades.effects')
         if 'required_items' in child:
             child['required_items'] = _required_items(child['required_items'], ground, path)
-        if 'delay' in child:
-            child['delay'] = _scalar(child['delay'], 0)
-            if child['delay'] < 0:
-                _fail(path, 'negative cascade delay')
         cascades.append(child)
     maximum = event.max_participants
     if maximum is not None:
@@ -191,7 +215,22 @@ def capture_events(controller, locations, ground_ids):
             _fail(path, 'event appears in multiple queues')
         if route == 'controller':
             _check_unforwarded(event, active, processed, path)
+        edges = []
+        if event in graph.G:
+            for subject, _, key, attrs in graph.G.in_edges(event, keys=True, data=True):
+                if key not in ('character_event', 'location_event'):
+                    _fail(path, 'unsupported event relationship')
+                source_id = str(getattr(subject, 'uuid', ''))
+                if key == 'character_event':
+                    if graph.resolve_node(source_id, 'character') is not subject:
+                        _fail(path, 'event participant is not registered')
+                elif locations.get(source_id) is not subject:
+                    _fail(path, 'event location is not registered')
+                values = dict(attrs)
+                _json_data(values, f'{path}.graph_edges')
+                edges.append(dict(kind=key, source_id=source_id, state=values))
         data = _event_data(event, graph, locations, ground, path)
+        data.update(graph_registered=event in graph.G, graph_edges=edges)
         data.update(queue=route, sequence=handler._enqueue_order.get(id(event)),
                     cascade_due=_date(due, path))
         rows[identifier] = dict(
@@ -201,6 +240,8 @@ def capture_events(controller, locations, ground_ids):
             state=data,
         )
     history = handler.occurrence_history
+    if history is None:
+        _fail('events.occurrence_history', 'event occurrence tracking is unavailable')
     return dict(pending=list(rows.values()), next_sequence=handler._next_sequence,
                 attempted_occurrence_ids=list(history),
                 committed_occurrence_ids=[key for key in history if history[key]],
@@ -224,7 +265,7 @@ def _restore_event(row, controller, actors, locations, ground, path):
         recurrence['end_date'] = _optional_date(recurrence.get('end_date'), path)
     cascades = []
     for raw in _array(state.get('cascades'), f'{path}.cascades'):
-        child = dict(_object(raw, path))
+        child = _cascade_fields(raw, f'{path}.cascades')
         if child.get('location') is not None:
             location = locations.get(_text(child['location'], path))
             if location is None:
@@ -234,13 +275,8 @@ def _restore_event(row, controller, actors, locations, ground, path):
             child['participants'] = _participants(child['participants'], actors, path)
         if 'preconditions' in child:
             child['preconditions'] = _preconditions(child['preconditions'], path, _optional_date)
-        if 'delay' in child and _runtime_real(child['delay'], f'{path}.delay') < 0:
-            _fail(path, 'negative cascade delay')
-        if child.get('cascading_events'):
-            _fail(path, 'nested cascade definitions are unsupported')
         if 'required_items' in child:
             child['required_items'] = _restore_required_items(child['required_items'], ground, path)
-        child['effects'] = _effects(child, path)
         cascades.append(child)
     maximum = state.get('max_participants')
     if maximum is not None:
@@ -273,6 +309,10 @@ def _restore_event(row, controller, actors, locations, ground, path):
     return event
 
 
+def route_default(row):
+    return row['state'].get('queue') == 'root'
+
+
 def restore_events(payload, controller, actors, locations, ground):
     handler = controller.event_handler
     handler.time_manager = controller.gametime_manager
@@ -289,12 +329,22 @@ def restore_events(payload, controller, actors, locations, ground):
             _fail('events.attempted_occurrence_ids', 'expected a canonical occurrence timestamp')
         history[identity] = identity in committed
     events, sequences = {}, {}
+    graph_edges = []
     for row in payload['pending']:
         path = f"events[{row['id']!r}]"
         event = _restore_event(row, controller, actors, locations, ground, path)
         events[row['id']] = event
         state = row['state']
+        registered = _boolean(state.get('graph_registered', route_default(row)), f'{path}.graph_registered')
+        edges = _array(state.get('graph_edges', []), f'{path}.graph_edges')
+        if edges and not registered:
+            _fail(path, 'event edges require a registered event')
+        graph_edges.append((event, edges, path))
         route = state.get('queue')
+        if registered and route != 'root':
+            controller.graph_manager.add_event_node(event)
+        if route == 'root' and not registered:
+            _fail(path, 'queued root must be graph registered')
         due = _optional_date(state.get('cascade_due'), f'{path}.cascade_due')
         if (route == 'cascade') != (due is not None) or row['due_tick'] != _tick(due or event.date):
             _fail(path, 'event due tick disagrees with its schedule')
@@ -322,6 +372,20 @@ def restore_events(payload, controller, actors, locations, ground):
         elif route == 'controller':
             _check_unforwarded(event, payload['active'], payload['processed'], path)
             controller.events.append(event)
+    for event, edges, path in graph_edges:
+        seen = set()
+        for row in edges:
+            row = _object(row, f'{path}.graph_edges')
+            kind = _text(row.get('kind'), f'{path}.graph_edges.kind')
+            identifier = _text(row.get('source_id'), f'{path}.graph_edges.source_id')
+            source = actors.get(identifier) if kind == 'character_event' else locations.get(identifier)
+            if kind not in ('character_event', 'location_event') or source is None or (kind, identifier) in seen:
+                _fail(f'{path}.graph_edges', 'invalid or repeated event relationship')
+            state = _object(row.get('state'), f'{path}.graph_edges.state')
+            if state.get('type') != kind:
+                _fail(f'{path}.graph_edges.state', 'relationship type disagrees with edge kind')
+            seen.add((kind, identifier))
+            controller.graph_manager.G.add_edge(source, event, key=kind, **state)
     handler._enqueue_order = sequences
     handler._next_sequence = next_sequence
     handler.occurrence_history = history

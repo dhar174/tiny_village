@@ -4053,7 +4053,8 @@ class GameplayController:
 
             # Apply weather effects
             weather = getattr(self, "weather_system", None)
-            if weather:
+            village = getattr(getattr(self, '_runtime_economy', None), 'village_terms', None) is not None
+            if weather and not village:
                 current_weather = weather.get('current_weather')
                 energy_decrease = WEATHER_ENERGY_EFFECTS.get(current_weather, 0) * dt
                 if energy_decrease and hasattr(character, 'energy'):

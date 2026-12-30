@@ -253,7 +253,7 @@ class Event:
             current_time=current_time,
         )
 
-    def check_preconditions(self, *, current_time=None, participants=None, location=None) -> bool:
+    def check_preconditions(self, *, current_time=None, participants=None, location=None, current_weather=None) -> bool:
         """Check if all preconditions for the event are met."""
         for condition in self.preconditions:
             condition_type = condition.get("type")
@@ -283,10 +283,9 @@ class Event:
                     return False
 
             elif condition_type == "weather_check":
-                # Placeholder for weather condition checking
                 required_weather = condition.get("weather")
-                # This would integrate with a weather system
-                pass
+                if current_weather is not None and current_weather != required_weather:
+                    return False
 
             elif condition_type == "location_check":
                 required_location = condition.get("location")
@@ -431,6 +430,7 @@ class EventHandler:
         self.last_dispatch_failures = []
         self.last_successful_occurrences = {}
         self.occurrence_history = None
+        self.weather_provider = None
 
     def add_event(self, event):
         """Add an event or event-like payload to the handler and register it in the graph."""
@@ -510,6 +510,7 @@ class EventHandler:
             if isinstance(event, Event):
                 if not event.check_preconditions(
                     current_time=now, participants=participants, location=venue,
+                    current_weather=self.weather_provider() if self.weather_provider else None,
                 ) or not self._check_event_requirements(context):
                     return None
             return _ReadyOccurrence(event, sequence, slot, cascade, context=context)
