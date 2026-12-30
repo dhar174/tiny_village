@@ -1092,19 +1092,21 @@ finally:
 
     def test_pending_event_plan_keeps_the_occurrence_and_request(self):
         self.run_world(FIXTURE + '''
-from datetime import datetime
 from tiny_event_handler import Event
 
 template = stage_input(actor)
 apply_attribute_change(actor, graph, 'safety', lambda _: 75)
 apply_attribute_change(actor, graph, 'energy', lambda _: 60)
-event = Event('Cold front', datetime.now(), 'weather', 5, -5, participants=[actor],
+event = Event('Cold front', controller.event_handler._now(), 'weather', 5, -5, participants=[actor],
               action_system=controller.action_system)
 controller.events.append(event)
 controller.update_game_state(.25)
 queued, = controller._plan_records[actor.uuid]['pending']
 origin = queued['event_origin']
 assert origin.occurrence_id == controller.event_handler.last_successful_occurrences[id(event)]
+detached = controller.capture_actor_snapshot(template)
+detached['plans'][0]['state']['pending'][0]['event_origin']['name'] = 'Edited copy'
+assert origin.name == 'Cold front'
 document = persisted(template)
 candidate = GameplayController.from_actor_snapshot(document, time_manager=restored_clock(), config=config)
 try:

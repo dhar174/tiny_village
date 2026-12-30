@@ -2316,6 +2316,16 @@ class BuyFoodAction(TradeAction):
 
     @classmethod
     def for_village_binding(cls, item_id, buyer_id, seller_id, unit_price, purchase_slot, graph_manager):
+        if type(unit_price) not in (int, float) or not 0 < unit_price <= float('inf'):
+            raise ValueError('Village meal price must be a positive finite number')
+        try:
+            unit_price = float(unit_price)
+        except OverflowError as error:
+            raise ValueError('Village meal price must be a positive finite number') from error
+        if not math.isfinite(unit_price):
+            raise ValueError('Village meal price must be a positive finite number')
+        if purchase_slot is not None and (type(purchase_slot) is not int or purchase_slot < 0):
+            raise ValueError('Village purchase slot must be a nonnegative integer or None')
         action = cls(item_id, buyer_id, seller_id=seller_id,
                      unit_price=unit_price, graph_manager=graph_manager)
         action.require_list_price = True
@@ -2361,6 +2371,8 @@ class WorkAction(Action):
 
     @classmethod
     def for_actor(cls, character, graph_manager, *, occurrence=None):
+        if occurrence is not None and (type(occurrence) is not int or occurrence < 0):
+            raise ValueError('Work occurrence must be a nonnegative integer or None')
         economy = getattr(graph_manager, 'economic_simulation', None)
         if economy is None:
             return None

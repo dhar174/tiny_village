@@ -34,6 +34,10 @@ def _tick(date):
 
 def _actor_ids(participants, graph, path):
     ids = {}
+    if participants is None:
+        return []
+    if not isinstance(participants, (tuple, list, set, frozenset)):
+        _fail(path, 'expected an event participant collection')
     for subject in participants:
         try:
             actor = graph.resolve_node(subject, 'character')
@@ -45,6 +49,8 @@ def _actor_ids(participants, graph, path):
 
 def _preconditions(rows, path, convert):
     result = []
+    if not isinstance(rows, (tuple, list)):
+        _fail(path, 'expected an array of event preconditions')
     for raw in rows:
         condition = dict(_object(raw, path))
         if condition.get('type') not in {'attribute_check', 'time_check', 'weather_check', 'location_check'}:
@@ -55,6 +61,8 @@ def _preconditions(rows, path, convert):
                     condition[key] = convert(condition[key], f'{path}.{key}')
         if condition['type'] == 'weather_check':
             _text(condition.get('weather'), f'{path}.weather')
+        if condition['type'] == 'location_check':
+            _text(condition.get('location'), f'{path}.location')
         if condition['type'] == 'attribute_check':
             attribute = _text(condition.get('attribute'), f'{path}.attribute')
             if attribute.startswith('_') or '.' in attribute:
@@ -62,6 +70,13 @@ def _preconditions(rows, path, convert):
             if (condition.get('target') != 'participants'
                     or condition.get('operator', '>=') not in {'>=', '>', '<=', '<', '==', '!='}):
                 _fail(path, 'expected a supported participant comparison')
+            threshold = condition.get('threshold', 0)
+            if type(threshold) in (int, float):
+                _runtime_real(threshold, f'{path}.threshold')
+            elif not (type(threshold) is str or
+                      condition.get('operator', '>=') in {'==', '!='} and
+                      (threshold is None or type(threshold) is bool)):
+                _fail(f'{path}.threshold', 'expected a scalar comparison value')
         result.append(condition)
     return result
 
@@ -114,6 +129,8 @@ def _event_data(event, graph, locations, ground, path):
             _fail(f'{path}.recurrence', str(error))
         recurrence = {**recurrence, 'end_date': _date(recurrence.get('end_date'), path)}
     cascades = []
+    if not isinstance(event.cascading_events, (tuple, list)):
+        _fail(f'{path}.cascades', 'expected an array of cascade definitions')
     for definition in event.cascading_events:
         child = _cascade_fields(definition, f'{path}.cascades')
         if child.get('location') is not None:
@@ -128,8 +145,15 @@ def _event_data(event, graph, locations, ground, path):
     maximum = event.max_participants
     if maximum is not None:
         _integer(maximum, f'{path}.max_participants')
+    _boolean(event.is_active, f'{path}.is_active')
+    _integer(event.trigger_count, f'{path}.trigger_count')
+    try:
+        importance = _scalar(event.importance, 5)
+        impact = _scalar(event.impact, 0)
+    except (ValueError, TypeError, OverflowError) as error:
+        _fail(path, str(error))
     return pack_data(dict(name=_text(event.name, f'{path}.name'), date=_date(event.date, path),
-                          importance=_scalar(event.importance, 5), impact=_scalar(event.impact, 0),
+                          importance=importance, impact=impact,
                           coordinates_location=_event_point(event.coordinates_location, f'{path}.coordinates_location'),
                           required_items=_required_items(event.required_items, ground, path), recurrence=recurrence,
                           effects=_effects(event, path), preconditions=_preconditions(event.preconditions, path, _date),
@@ -142,8 +166,22 @@ def _event_data(event, graph, locations, ground, path):
 
 def _effects(event, path):
     try:
-        return [effect.to_dict() for effect in EventHandler._prepare_effects(event)]
-    except (ValueError, TypeError, OverflowError) as error:
+        effects = EventHandler._prepare_effects(event)
+        for effect in effects:
+            names = [effect.attribute, *effect.chain, *(condition.attribute for condition in effect.conditions)]
+            if any(name.startswith('_') or '.' in name for name in names):
+                _fail(f'{path}.effects', 'expected public effect attributes')
+            if effect.operator.value in {'add', 'subtract', 'multiply'} and type(effect.change_value) is bool:
+                _fail(f'{path}.effects', 'numeric effects require a non-boolean change value')
+            for condition in effect.conditions:
+                threshold = condition.threshold
+                if type(threshold) in (int, float):
+                    _runtime_real(threshold, f'{path}.effects.threshold')
+                elif not (type(threshold) is str or condition.operator in {'==', '!='}
+                          and (threshold is None or type(threshold) is bool)):
+                    _fail(f'{path}.effects.threshold', 'expected a scalar comparison value')
+        return [effect.to_dict() for effect in effects]
+    except (ValueError, TypeError, KeyError, OverflowError) as error:
         _fail(f'{path}.effects', str(error))
 
 
@@ -196,6 +234,8 @@ def capture_events(controller, locations, ground_ids):
     if handler.event_triggers:
         _fail('events', 'custom event callbacks cannot be saved')
     rows = {}
+    if any(type(event) is not Event for event in (*handler.active_events, *handler.processed_events)):
+        _fail('events', 'expected a native declarative Event')
     active = [event.snapshot_id for event in handler.active_events]
     processed = [event.snapshot_id for event in handler.processed_events]
     queue = [('root', None, event) for event in handler.events]
@@ -204,6 +244,10 @@ def capture_events(controller, locations, ground_ids):
     queued_objects = {id(event) for _, _, event in queue}
     for event in (*handler.processed_events, *handler.active_events):
         if id(event) not in queued_objects:
+            queue.append(('archive', None, event))
+            queued_objects.add(id(event))
+    for event, state in graph.G.nodes(data=True):
+        if state.get('type') == 'event' and id(event) not in queued_objects:
             queue.append(('archive', None, event))
             queued_objects.add(id(event))
     for route, due, event in queue:
@@ -217,6 +261,8 @@ def capture_events(controller, locations, ground_ids):
             _check_unforwarded(event, active, processed, path)
         edges = []
         if event in graph.G:
+            if graph.G.out_degree(event):
+                _fail(path, 'outgoing event relationships are not supported by portable saves')
             for subject, _, key, attrs in graph.G.in_edges(event, keys=True, data=True):
                 if key not in ('character_event', 'location_event'):
                     _fail(path, 'unsupported event relationship')
@@ -228,6 +274,8 @@ def capture_events(controller, locations, ground_ids):
                     _fail(path, 'event location is not registered')
                 values = dict(attrs)
                 _json_data(values, f'{path}.graph_edges')
+                if values.get('type') != key:
+                    _fail(path, 'event relationship type disagrees with its edge key')
                 edges.append(dict(kind=key, source_id=source_id, state=values))
         data = _event_data(event, graph, locations, ground, path)
         data.update(graph_registered=event in graph.G, graph_edges=edges)
@@ -243,10 +291,17 @@ def capture_events(controller, locations, ground_ids):
     for name, event in graph.events.items():
         if not any(event is candidate for _, _, candidate in queue):
             _fail('events.registry', 'registered event is absent from the saved queues')
+        if name != event.name or event not in graph.G:
+            _fail('events.registry', 'event name registry disagrees with the graph')
         registry[name] = event.snapshot_id
+    registered_names = {event.name for _, _, event in queue if event in graph.G}
+    if set(registry) != registered_names:
+        _fail('events.registry', 'event name registry is incomplete')
     history = handler.occurrence_history
     if history is None:
         _fail('events.occurrence_history', 'event occurrence tracking is unavailable')
+    if type(history) is not dict or any(type(value) is not bool for value in history.values()):
+        _fail('events.occurrence_history', 'expected occurrence IDs and boolean receipts')
     return dict(pending=list(rows.values()), next_sequence=handler._next_sequence,
                 attempted_occurrence_ids=list(history),
                 committed_occurrence_ids=[key for key in history if history[key]],
@@ -308,9 +363,9 @@ def _restore_event(row, controller, actors, locations, ground, path):
     try:
         if recurrence is not None:
             event._recurrence()
-        EventHandler._prepare_effects(event)
     except (TypeError, ValueError, OverflowError) as error:
         _fail(path, str(error))
+    _effects(event, path)
     return event
 
 
@@ -390,7 +445,8 @@ def restore_events(payload, controller, actors, locations, ground):
             if state.get('type') != kind:
                 _fail(f'{path}.graph_edges.state', 'relationship type disagrees with edge kind')
             seen.add((kind, identifier))
-            controller.graph_manager.G.add_edge(source, event, key=kind, **state)
+            controller.graph_manager.G.add_edge(source, event, key=kind)
+            controller.graph_manager.G[source][event][kind].update(state)
     if 'registry' in payload:
         registry = _object(payload['registry'], 'events.registry')
         rebound = {}
@@ -402,6 +458,9 @@ def restore_events(payload, controller, actors, locations, ground):
             if events[identifier].name != name:
                 _fail(f'events.registry.{name}', 'registry key disagrees with event name')
             rebound[name] = events[identifier]
+        registered_names = {event.name for event in events.values() if event in controller.graph_manager.G}
+        if set(rebound) != registered_names:
+            _fail('events.registry', 'event name registry is incomplete')
         controller.graph_manager.events.clear()
         controller.graph_manager.events.update(rebound)
     handler._enqueue_order = sequences

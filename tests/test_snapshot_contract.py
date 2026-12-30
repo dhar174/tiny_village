@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,22 @@ FIXTURE = Path(__file__).with_name('fixtures') / 'snapshot-v1.json'
 
 
 class TestSnapshotCodec(unittest.TestCase):
+    def test_json_validation_handles_wide_values_and_shared_children(self):
+        shared = [1]
+        tiny_snapshot._json_data({'left': shared, 'right': shared}, 'root')
+        wide = [0] * 100_000
+        tracemalloc.start()
+        try:
+            tiny_snapshot._json_data(wide, 'root')
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 2_000_000)
+        cyclic = []
+        cyclic.append(cyclic)
+        with self.assertRaisesRegex(tiny_snapshot.SnapshotFormatError, 'acyclic'):
+            tiny_snapshot._json_data(cyclic, 'root')
+
     def test_v1_roundtrip_as_detached_data(self):
         original = json.loads(FIXTURE.read_text(encoding='utf-8'))
         decoded = tiny_snapshot.decode_snapshot(tiny_snapshot.encode_snapshot(original))

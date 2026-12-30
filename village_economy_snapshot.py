@@ -1,11 +1,13 @@
 """Portable file boundary for the bounded village economy episode."""
 from collections import defaultdict
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
+import os
 from pathlib import Path
 from random import Random
+import stat
 
-from tiny_actor_goals import pack_data, unpack_data
+from tiny_actor_goals import _tile, pack_data, unpack_data
 from tiny_actor_restore import _capture_stack
 from tiny_building_manager import ResourcePool
 from tiny_buildings import House
@@ -15,11 +17,18 @@ from tiny_gameplay_controller import GameplayController
 from tiny_memories import Memory
 from tiny_snapshot import (
     SNAPSHOT_FORMAT, SNAPSHOT_VERSION, SnapshotFormatError, _array, _fail, _integer,
-    _object, _text, decode_snapshot, write_snapshot,
+    _object, _text, decode_snapshot, encode_snapshot, write_snapshot,
 )
 from tiny_time_manager import GameTimeManager
 from tiny_world_restore import _runtime_real
 from village_economy_scenario import HOME, MARKET, SCENARIO, SEED, TICKS, VILLAGERS, WORKSHOP, Objective, _stable_id
+
+MAX_PORTABLE_SNAPSHOT_BYTES = 64 * 1024 * 1024
+# These limits bound eager Action construction during the village-only restore.
+# The fixture's 4-by-4 route catalog has at most 24 edges per request.
+MAX_PORTABLE_PENDING_REQUESTS = 64
+MAX_PORTABLE_ACTIONS_PER_ENTRY = 64
+MAX_PORTABLE_ACTIONS = 2048
 
 
 class VillageClock(GameTimeManager):
@@ -97,11 +106,15 @@ def _world(episode):
 
 def _memory_rows(episode):
     result = []
+    identities = {}
     for actor in episode.accounts.values():
         manager = actor.memory_manager
         if manager.mode != 'basic':
             _fail('memory', 'portable village saves require basic memory')
         flat = manager.flat_access
+        for field in ('common_memories', 'repetitive_memories', 'urgent_query_memories', 'specific_memories'):
+            if getattr(flat, field):
+                _fail(f'memory.{field}', 'this basic-memory store is not supported by portable saves')
         records = {}
         entries = [(memory, 'recent_index', index) for index, memory in enumerate(flat.recent_memories)]
         entries += [(memory, 'importance_index', index)
@@ -109,11 +122,14 @@ def _memory_rows(episode):
         for memory, field, index in entries:
             if type(memory) is not Memory:
                 _fail('memory', 'expected a plain Memory record')
-            identifier = str(memory.snapshot_id)
+            identifier = _text(getattr(memory, 'snapshot_id', None), 'memory.id')
+            prior = identities.setdefault(identifier, memory)
+            if prior is not memory:
+                _fail(f'memory[{identifier!r}]', 'distinct memories share an ID')
             if identifier not in records:
                 created = memory.creation_time
                 accessed = memory.last_access_time
-                if not all(hasattr(value, 'isoformat') and value.utcoffset() is None
+                if not all(isinstance(value, datetime) and value.tzinfo is None
                            for value in (created, accessed)):
                     _fail(f'memory[{identifier!r}]', 'memory timestamps must be local datetimes')
                 tick = getattr(memory, 'snapshot_tick', max(0, (created - VILLAGE_START) // timedelta(minutes=5)))
@@ -121,9 +137,10 @@ def _memory_rows(episode):
                 if tick > episode.tick:
                     _fail(f'memory[{identifier!r}].tick', 'record is later than the episode tick')
                 metadata = dict(creation_time=created.isoformat(), last_access_time=accessed.isoformat(),
-                                importance=memory.importance_score)
+                                importance=_runtime_real(memory.importance_score, f'memory[{identifier!r}].importance'))
                 if hasattr(memory, 'emotional_impact'):
-                    metadata['emotional_impact'] = memory.emotional_impact
+                    metadata['emotional_impact'] = _runtime_real(memory.emotional_impact,
+                                                                  f'memory[{identifier!r}].emotional_impact')
                 records[identifier] = dict(id=identifier, actor_id=str(actor.uuid), tick=tick,
                                            text=memory.description, state=metadata)
             metadata = records[identifier]['state']
@@ -131,7 +148,8 @@ def _memory_rows(episode):
                 _fail(f'memory[{identifier!r}]', 'memory occurs twice in one queue')
             metadata[field] = index
             if field == 'importance_index':
-                metadata['rank_weight'] = flat.most_importance_memories[index][0]
+                metadata['rank_weight'] = _runtime_real(flat.most_importance_memories[index][0],
+                                                        f'memory[{identifier!r}].rank_weight')
         result.extend(records.values())
     return result
 
@@ -167,10 +185,14 @@ def _restore_memory(rows, actors, tick):
                                        (ranked[actor_id], flat.most_importance_memories, 10)):
             if len(entries) > limit or set(entries) != set(range(len(entries))):
                 _fail(f'memory[{actor_id!r}]', 'invalid recall order or capacity')
+            if entries is ranked[actor_id]:
+                weights = [entries[index][0] for index in range(len(entries))]
+                if any(left > right for left, right in zip(weights, weights[1:])):
+                    _fail(f'memory[{actor_id!r}]', 'importance ranking is not ordered')
             target.extend(entries[index] for index in range(len(entries)))
 
 
-def save_episode(episode, path):
+def _save_episode(episode, path):
     controller = episode.controller
     if episode._stepping or episode._closed or controller._runtime_halted():
         _fail('scenario', 'save requires an open episode between completed updates')
@@ -181,6 +203,8 @@ def save_episode(episode, path):
     world, locations = _world(episode)
     version, internal, cached = episode.rng.getstate()
     state = dict(current_weather=_text(controller.weather_system.get('current_weather'), 'scenario.state.current_weather'),
+                 weather_temperature=_runtime_real(controller.weather_system.get('temperature'),
+                                                   'scenario.state.weather_temperature'),
                  initial=episode.initial, trace=episode.trace, progress=episode.progress,
                  blocked=episode.blocked, turn_actors=episode.turn_actors, rng_initial=episode.rng_initial,
                  startup_event=episode.event.snapshot_id, home_id=str(episode.house.uuid),
@@ -189,6 +213,11 @@ def save_episode(episode, path):
                              for key, goal in episode.objectives.items()},
                  plan_request_receipts=list(controller.plan_request_receipts),
                  game_statistics=controller.game_statistics, game_state=getattr(controller, 'game_state', {}))
+    for key, actor in episode.actors.items():
+        record = controller._plan_records.get(actor.uuid)
+        active = record['active'] if record else None
+        if active is not None and active['phase'] in {'READY', 'RUNNING', 'RECOVERING', 'BLOCKED'}:
+            state['objectives'][key] = asdict(Objective.from_goal(active['request'].goal))
     planning = dict(action_interval_seconds=controller._action_interval,
                     retry_cooldown_seconds=controller._retry_cooldown,
                     max_recovery_attempts=controller._max_recovery_attempts,
@@ -204,7 +233,21 @@ def save_episode(episode, path):
                     memory=_memory_rows(episode))
     document = controller.capture_actor_snapshot(document)
     _scenario(document)
+    # Exercise the same adapter checks as load before replacing a usable file.
+    # The candidate has isolated services and is never published to the caller.
+    encoded = encode_snapshot(document)
+    if len(encoded) > MAX_PORTABLE_SNAPSHOT_BYTES:
+        _fail('snapshot', 'portable save exceeds the supported file size')
+    candidate = _load_document(type(episode), decode_snapshot(encoded))
+    candidate.close()
     write_snapshot(path, document)
+
+
+def save_episode(episode, path):
+    try:
+        _save_episode(episode, path)
+    except RecursionError as error:
+        raise SnapshotFormatError('Snapshot data is too deeply nested to save') from error
 
 
 _OBJECTIVE_KINDS = {('coordinates_location', 'eq'), ('energy', 'ge'), ('hunger_level', 'le'),
@@ -214,6 +257,18 @@ _ACTIVE = tuple(key for key, *_ in VILLAGERS)
 _ROLES = ('employer', 'market', *_ACTIVE)
 _INPUTS = {'market_meals', 'employer_credits', 'bob_credits'}
 _PLANNING = {'action_interval_seconds', 'retry_cooldown_seconds', 'max_recovery_attempts', 'max_pending_requests'}
+
+
+def _objective_target(attribute, value, path):
+    if attribute == 'coordinates_location':
+        x, y = _tile(value, path)
+        if not HOME[0] <= x <= MARKET[0] or not HOME[1] <= y <= WORKSHOP[1]:
+            _fail(path, 'target is outside the village')
+        return x, y
+    target = _runtime_real(value, path)
+    if target < 0 or (attribute in ('energy', 'hunger_level') and target > 100):
+        _fail(path, 'target is outside the supported range')
+    return target
 
 
 def _scenario(document):
@@ -240,10 +295,24 @@ def _scenario(document):
     if ({row['id'] for row in document['actors']} != set(ids.values())
             or document['active_actor_ids'] != [ids[key] for key in _ACTIVE]):
         _fail('active_actor_ids', 'actor IDs or roster disagree with village roles')
+    map_data = _object(document['world'].get('map'), 'world.map')
+    width, height = map_data.get('width'), map_data.get('height')
+    _integer(width, 'world.map.width')
+    _integer(height, 'world.map.height')
+    for row in document['actors']:
+        path = f"actors[{row['id']!r}].position"
+        x, y = _tile(row['position'], path)
+        if (x >= width or y >= height or not HOME[0] <= x <= MARKET[0]
+                or not HOME[1] <= y <= WORKSHOP[1]):
+            _fail(path, 'actor position is outside the saved map')
+    action_count = 0
     for row in document['plans']:
         path = f"plans[{row['actor_id']!r}]"
         data = row['state']
-        for entry in [data.get('active'), *_array(data.get('pending'), f'{path}.pending')]:
+        pending = _array(data.get('pending'), f'{path}.pending')
+        if len(pending) > MAX_PORTABLE_PENDING_REQUESTS:
+            _fail(f'{path}.pending', 'portable request queue exceeds its supported capacity')
+        for entry in [data.get('active'), *pending]:
             if entry is None:
                 continue
             entry = _object(entry, path)
@@ -253,6 +322,11 @@ def _scenario(document):
             actions = _array(entry.get('actions'), f'{path}.actions')
             extras = _array(request.get('extra_actions'), f'{path}.request.extra_actions')
             failed = entry.get('failed_action')
+            if max(len(actions), len(extras)) > MAX_PORTABLE_ACTIONS_PER_ENTRY:
+                _fail(path, 'portable action list exceeds its supported capacity')
+            action_count += len(actions) + len(extras) + (failed is not None)
+            if action_count > MAX_PORTABLE_ACTIONS:
+                _fail('plans', 'portable action records exceed their supported capacity')
             if (any(type(action) is not dict for action in (*actions, *extras))
                     or failed is not None and type(failed) is not dict):
                 _fail(path, 'expected a typed village action')
@@ -326,15 +400,14 @@ def _bind(episode, document, ids, state):
         if data is not None:
             path = f'scenario.state.objectives.{key}'
             data = _object(data, path)
+            if set(data) != {'name', 'reason', 'attribute', 'target', 'operator'}:
+                _fail(path, 'expected the supported objective fields')
+            data = dict(data)
             _text(data.get('name'), f'{path}.name')
             _text(data.get('reason'), f'{path}.reason')
             if (data.get('attribute'), data.get('operator')) not in _OBJECTIVE_KINDS:
                 _fail(path, 'unsupported village objective')
-            if data['attribute'] == 'coordinates_location':
-                from tiny_actor_goals import _tile
-                data['target'] = _tile(data.get('target'), f'{path}.target')
-            else:
-                _runtime_real(data.get('target'), f'{path}.target')
+            data['target'] = _objective_target(data['attribute'], data.get('target'), f'{path}.target')
         episode.objectives[key] = None if data is None else Objective(**data)
     for key, actor in episode.actors.items():
         record = controller._plan_records.get(actor.uuid)
@@ -352,6 +425,7 @@ def _bind(episode, document, ids, state):
             if (len(conditions) != 1 or conditions[0].target is not actor or goal.target is not actor
                     or (conditions[0].attribute, conditions[0].operator) not in _OBJECTIVE_KINDS):
                 _fail(path, 'expected one supported village completion condition for this actor')
+            _objective_target(conditions[0].attribute, conditions[0].satisfy_value, f'{path}.target')
         if (active is not None and active['phase'] in {'READY', 'RUNNING', 'RECOVERING', 'BLOCKED'}
                 and episode.objectives.get(key) != Objective.from_goal(active['request'].goal)):
             _fail(f'scenario.state.objectives.{key}', 'active village plan requires its matching objective')
@@ -363,17 +437,30 @@ def _bind(episode, document, ids, state):
     episode.totals = episode._totals(episode.initial)
     if episode.totals != episode._totals(episode.turn_state):
         _fail('scenario.state.initial', 'village economy totals disagree with the restored world')
-    controller.plan_request_receipts.extend(_array(state.get('plan_request_receipts'), 'scenario.state.plan_request_receipts'))
-    controller.game_statistics = _object(state.get('game_statistics'), 'scenario.state.game_statistics')
+    receipts = _array(state.get('plan_request_receipts'), 'scenario.state.plan_request_receipts')
+    if len(receipts) > controller.plan_request_receipts.maxlen:
+        _fail('scenario.state.plan_request_receipts', 'receipt history exceeds its supported capacity')
+    for entry in receipts:
+        _object(entry, 'scenario.state.plan_request_receipts')
+    controller.plan_request_receipts.extend(receipts)
+    statistics = _object(state.get('game_statistics'), 'scenario.state.game_statistics')
+    counters = ('actions_executed', 'actions_failed', 'characters_created', 'errors_recovered')
+    for name in counters:
+        _integer(statistics.get(name), f'scenario.state.game_statistics.{name}')
+    for name, value in statistics.items():
+        if name.startswith('events_'):
+            _integer(value, f'scenario.state.game_statistics.{name}')
+    controller.game_statistics = statistics
     controller.game_state = _object(state.get('game_state'), 'scenario.state.game_state')
     controller.weather_system['current_weather'] = _text(state.get('current_weather', 'clear'),
                                                         'scenario.state.current_weather')
+    controller.weather_system['temperature'] = _runtime_real(state.get('weather_temperature', 20),
+                                                              'scenario.state.weather_temperature')
     controller.event_handler.weather_provider = lambda: controller.weather_system['current_weather']
     controller._village_action_observer = episode._observe
 
 
-def load_episode(episode_type, path):
-    document = decode_snapshot(Path(path).read_bytes())
+def _load_document(episode_type, document):
     tick, inputs, planning, ids, state = _scenario(document)
     episode = episode_type.__new__(episode_type)
     episode.tick, episode.inputs = tick, inputs
@@ -393,9 +480,37 @@ def load_episode(episode_type, path):
     try:
         _bind(episode, document, ids, state)
         controller._assert_live_world(actors=True)
-    except Exception as error:
-        episode.close()
-        if isinstance(error, SnapshotFormatError):
+    except BaseException as error:
+        try:
+            episode.close()
+        except BaseException as cleanup_error:
+            error.add_note(f'Could not close the staged episode: {cleanup_error}')
+        if isinstance(error, SnapshotFormatError) or not isinstance(error, Exception):
             raise
         raise SnapshotFormatError(f'scenario.state: failed to bind portable episode: {error}') from error
     return episode
+
+
+def load_episode(episode_type, path):
+    try:
+        # Open non-blocking so a named pipe cannot stall the loader before the
+        # file-type check. Symlinks to ordinary files retain their normal use.
+        fd = os.open(Path(path), os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                _fail('snapshot', 'expected a regular file')
+            if info.st_size > MAX_PORTABLE_SNAPSHOT_BYTES:
+                _fail('snapshot', 'portable save exceeds the supported file size')
+            with os.fdopen(fd, 'rb') as stream:
+                fd = None
+                data = stream.read(MAX_PORTABLE_SNAPSHOT_BYTES + 1)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if len(data) > MAX_PORTABLE_SNAPSHOT_BYTES:
+            _fail('snapshot', 'portable save exceeds the supported file size')
+        document = decode_snapshot(data)
+        return _load_document(episode_type, document)
+    except RecursionError as error:
+        raise SnapshotFormatError('Snapshot data is too deeply nested to restore') from error

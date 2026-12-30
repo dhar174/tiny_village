@@ -2632,7 +2632,7 @@ class MemoryManager:
 
     def add_memory(self, memory):
         logical_tick = getattr(self.gametime_manager, 'logical_tick', None)
-        if logical_tick is not None and isinstance(memory, Memory) and not hasattr(memory, 'snapshot_tick'):
+        if callable(logical_tick) and isinstance(memory, Memory) and not hasattr(memory, 'snapshot_tick'):
             memory.snapshot_tick = logical_tick()
         self.flat_access.add_memory(memory)
 

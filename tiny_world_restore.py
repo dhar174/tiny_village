@@ -158,7 +158,7 @@ def _building(record, path, actions, lot, manager):
         building = House(name, lot.x, lot.y, height, lot.width, lot.height, address, stories=stories,
                          bedrooms=bedrooms, bathrooms=bathrooms, initial_beauty_value=beauty,
                          price_value=price, location=lot, action_system=actions, building_id=identifier)
-        lot.activities_available = activities
+        lot.activities_available[:] = activities
         building.price, building.shelter_value, building.condition = price, shelter, condition
     else:
         building = Building(name, lot.x, lot.y, height=height, width=lot.width, length=lot.height,
@@ -199,14 +199,13 @@ def _restore_stack(record, path, actions, *, location=None):
     if category not in _ITEM_TYPES or record['kind'].strip().casefold() == 'door':
         _fail(path, 'unsupported item kind')
     constructor, fields = _ITEM_TYPES[category]
-    if location is None:
-        if 'usability' not in state:
-            _fail(f'{path}.usability', 'required field for an owned stack')
-        if ('stack_type' in state or 'item_type' in state) and state.get('stack_type') != 'generic':
-            _fail(f'{path}.stack_type', 'expected the generic discriminator for this owned stack')
+    if location is None and 'usability' not in state:
+        _fail(f'{path}.usability', 'required field for an owned stack')
+    if ('stack_type' in state or 'item_type' in state) and state.get('stack_type') != 'generic':
+        _fail(f'{path}.stack_type', 'expected the generic discriminator for this stack')
     if state.get('stack_type') == 'generic':
         item_type = _text(state.get('item_type'), f'{path}.item_type')
-        if ItemInventory._category(item_type) != category:
+        if item_type.strip().casefold() == 'door' or ItemInventory._category(item_type) != category:
             _fail(f'{path}.item_type', 'item type disagrees with its category')
         constructor, metadata = ItemObject, {'item_type': item_type}
     else:

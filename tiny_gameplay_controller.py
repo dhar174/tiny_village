@@ -220,7 +220,8 @@ class WeatherPanel(UIPanel):
             current_weather = None
             if isinstance(controller.weather_system, dict):
                 current_weather = controller.weather_system.get('current_weather')
-            if current_weather in WEATHER_UI_MESSAGES:
+            village = getattr(getattr(controller, '_runtime_economy', None), 'village_terms', None) is not None
+            if not village and current_weather in WEATHER_UI_MESSAGES:
                 message, color = WEATHER_UI_MESSAGES[current_weather]
                 weather_effect_text = tiny_font.render(message, True, color)
                 screen.blit(weather_effect_text, (x, current_y))
@@ -1701,7 +1702,17 @@ class GameplayController:
         from tiny_actor_restore import restore_actors
 
         restored = restore_actors(document, time_manager=time_manager, memory_mode=memory_mode)
-        return cls(graph_manager=restored.world.graph, config=config, _restored=restored)
+        candidate = cls.__new__(cls)
+        try:
+            candidate.__init__(graph_manager=restored.world.graph, config=config, _restored=restored)
+        except BaseException as error:
+            if hasattr(candidate, '_temporary_checkpoint_directory'):
+                try:
+                    candidate.close()
+                except BaseException as cleanup_error:
+                    error.add_note(f'Could not close the staged controller: {cleanup_error}')
+            raise
+        return candidate
 
     def capture_actor_snapshot(self, document):
         """Fill the live actor, relationship and plan sections of a detached v1 document."""
@@ -4450,12 +4461,14 @@ class GameplayController:
                 return False
             active['cursor'] += 1
             incident_id = active.pop('recovery_incident', None)
+            recovery_pending = active.pop('recovery_pending', False)
             if incident_id is not None:
                 self._record_runtime_fault(
                     'planning', 'actor', 'Replacement action made verified progress',
                     actor_id=str(character.uuid), attempt_id=self._last_action_attempt_id,
                     incident_id=incident_id, retry=active['recoveries'], disposition='recovered',
                 )
+            if incident_id is not None or recovery_pending:
                 self.game_statistics['errors_recovered'] += 1
             active['recoveries'] = 0
             if request is not None:
@@ -4708,7 +4721,7 @@ class GameplayController:
             create_memory = getattr(character, "create_memory", None)
             if callable(create_memory):
                 now = getattr(self.gametime_manager, 'logical_now', None)
-                return create_memory(description, now() if now else None, 0) is not False
+                return create_memory(description, now() if callable(now) else None, 0) is not False
             elif hasattr(character, "add_memory"):
                 return character.add_memory(description) is not False
         except Exception as error:
@@ -5155,6 +5168,10 @@ class GameplayController:
         for event in events:
             try:
                 result = normalize_event(event)
+                if isinstance(result, dict):
+                    result.pop('_occurrence_id', None)
+                else:
+                    result._occurrence_id = None
                 if occurrences and id(event) in occurrences:
                     if isinstance(result, dict):
                         result['_occurrence_id'] = occurrences[id(event)]
@@ -5921,7 +5938,9 @@ class GameplayController:
             game_state = decode_save_document(Path(filepath).read_bytes())
             if has_snapshot_marker(game_state):
                 validate_snapshot(game_state)
-                raise SnapshotFormatError('Open a village-economy-v1 portable save with VillageEconomyEpisode.load_snapshot')
+                if game_state['scenario']['id'] == 'village-economy-v1':
+                    raise SnapshotFormatError('Open a village-economy-v1 portable save with VillageEconomyEpisode.load_snapshot')
+                raise SnapshotFormatError('The checkpoint loader does not open portable snapshots')
 
             self._validate_partial_checkpoint_sections(game_state)
             quests = None

@@ -16,9 +16,9 @@ venvs, corpora and model assets are not cached.
 
 | Profile | Installation | Checks |
 | --- | --- | --- |
-| `core` | Root requirements | 21 action/GOAP/event cases, 19 memory/headless/minimal cases and three actual CLI probes |
+| `core` | Root requirements | Component, world execution, village economy, snapshot, strategy, active-plan, event-processing and runtime batches, plus three CLI probes |
 | `dev` | Development lock; no visual/AI packages | CI-runner failure/cleanup regressions and two public CLI smoke cases |
-| `visual` | Development and visual locks | Four real SDL-dummy lifecycle, 24 graph, 27 cache and 13 subprocess-capture cases |
+| `visual` | Development and visual locks | SDL-dummy lifecycle, graph, cache and subprocess-capture batches |
 | `nlp` | NLP lock, own environment | Two actual spaCy/basic-runtime and controlled missing-model cases |
 | `llm-cpu` | CPU-LLM lock, own environment | Real FAISS index and installed-AI/basic-runtime import guards |
 

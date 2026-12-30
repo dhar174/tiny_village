@@ -373,34 +373,10 @@ class Event:
     def __repr__(self):
         return self.__str__()
 
-    def __eq__(self, other):
-        return (
-            self.name == other.name
-            and self.date == other.date
-            and self.type == other.type
-            and self.importance == other.importance
-            and self.impact == other.impact
-            and self.required_items == other.required_items
-            and self.coordinates_location == other.coordinates_location
-            and self.location == other.location
-            and self.recurrence_pattern == other.recurrence_pattern
-        )
-
-    def __hash__(self):
-        return hash(
-            tuple(
-                [
-                    self.name,
-                    self.date,
-                    self.type,
-                    self.importance,
-                    self.impact,
-                    self.coordinates_location,
-                    self.location,
-                    str(self.recurrence_pattern),
-                ]
-            )
-        )
+    # Events are graph nodes. Their mutable descriptive fields must not change
+    # their hash or make two independently scheduled occurrences coalesce.
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
 
 
 class EventHandler:
@@ -465,6 +441,22 @@ class EventHandler:
                     for key, value in kwargs.items():
                         if hasattr(event, key):
                             setattr(event, key, value)
+                    if isinstance(event, Event) and self.graph_manager and event in self.graph_manager.G:
+                        registry = self.graph_manager.events
+                        if event.name != event_name:
+                            if registry.get(event_name) is event:
+                                del registry[event_name]
+                                for other in reversed(list(self.graph_manager.G)):
+                                    if (other is not event and isinstance(other, Event)
+                                            and other.name == event_name):
+                                        registry[event_name] = other
+                                        break
+                            registry[event.name] = event
+                        self.graph_manager.G.nodes[event].update(
+                            name=event.name, event_type=event.type, date=event.date,
+                            importance=event.importance, impact=event.impact,
+                            required_items=event.required_items, coordinates_location=event.coordinates_location,
+                        )
                 logging.info(f"Updated event: {event_name}")
                 return True
         return False

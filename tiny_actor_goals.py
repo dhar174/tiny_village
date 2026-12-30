@@ -1,5 +1,6 @@
 """Portable records for supported native goals and scheduled actor actions."""
 import ast
+import json
 from copy import deepcopy
 from uuid import UUID
 
@@ -52,27 +53,39 @@ class EntityReferences:
 
 def pack_data(value, path):
     """Detach JSON-compatible gameplay data, retaining tuples used by goal criteria."""
-    if type(value) is tuple:
-        return {'tuple': [pack_data(item, path) for item in value]}
-    if type(value) is list:
-        return [pack_data(item, path) for item in value]
-    if type(value) is dict:
-        if set(value) == {'tuple'}:
-            _fail(path, 'reserved tuple marker')
-        _json_data(dict.fromkeys(value), path)
-        return {key: pack_data(item, path) for key, item in value.items()}
-    _json_data(value, path)
-    return value
+    def pack(item):
+        if type(item) is tuple:
+            return {'tuple': [pack(entry) for entry in item]}
+        if type(item) is list:
+            return [pack(entry) for entry in item]
+        if type(item) is dict:
+            if set(item) == {'tuple'}:
+                _fail(path, 'reserved tuple marker')
+            _json_data(dict.fromkeys(item), path)
+            return {key: pack(entry) for key, entry in item.items()}
+        _json_data(item, path)
+        return item
+
+    try:
+        return pack(value)
+    except RecursionError:
+        _fail(path, 'data is too deeply nested')
 
 
 def unpack_data(value, path):
-    if type(value) is dict:
-        if set(value) == {'tuple'}:
-            return tuple(unpack_data(item, path) for item in _array(value['tuple'], path))
-        return {key: unpack_data(item, path) for key, item in value.items()}
-    if type(value) is list:
-        return [unpack_data(item, path) for item in value]
-    return value
+    def unpack(item):
+        if type(item) is dict:
+            if set(item) == {'tuple'}:
+                return tuple(unpack(entry) for entry in _array(item['tuple'], path))
+            return {key: unpack(entry) for key, entry in item.items()}
+        if type(item) is list:
+            return [unpack(entry) for entry in item]
+        return item
+
+    try:
+        return unpack(value)
+    except RecursionError:
+        _fail(path, 'data is too deeply nested')
 
 
 _SCALAR_CONDITIONS = frozenset(_ATTRIBUTE_ALIASES) | {
@@ -156,6 +169,8 @@ def _condition_value(attribute, value, operator, path):
 
 def _capture_condition(condition, entities, path):
     attribute = _condition_attribute(condition.attribute, f'{path}.attribute')
+    if condition.attribute == 'coordinates_location' and type(condition.satisfy_value) is not tuple:
+        _fail(f'{path}.value', 'live coordinate conditions require a tuple')
     value = _condition_value(condition.attribute, condition.satisfy_value, condition.operator, f'{path}.value')
     return {
         'name': _text(condition.name, f'{path}.name'),
@@ -332,30 +347,52 @@ def _tile(value, path):
 
 
 def _capture_scheduler_key(value, path):
-    if isinstance(value, UUID):
-        return {'uuid': str(value)}
-    if type(value) is tuple:
-        return {'tuple': [_capture_scheduler_key(item, path) for item in value]}
-    if type(value) in (set, frozenset):
-        return {'set': [_capture_scheduler_key(item, path) for item in sorted(value, key=repr)]}
-    if type(value) in (dict, list):
-        _fail(path, 'expected a typed scheduler key')
-    _json_data(value, path)
-    return value
+    def capture(item):
+        if isinstance(item, UUID):
+            return {'uuid': str(item)}
+        if type(item) is tuple:
+            return {'tuple': [capture(entry) for entry in item]}
+        if type(item) in (set, frozenset):
+            values = [capture(entry) for entry in item]
+            return {'set': sorted(values, key=lambda entry: json.dumps(entry, sort_keys=True,
+                                                                      separators=(',', ':')))}
+        if type(item) in (dict, list):
+            _fail(path, 'expected a typed scheduler key')
+        _json_data(item, path)
+        return item
+
+    try:
+        return capture(value)
+    except RecursionError:
+        _fail(path, 'scheduler key is too deeply nested')
 
 
 def _restore_scheduler_key(value, path):
-    if type(value) is dict:
-        if set(value) == {'uuid'}:
-            return _uuid(value['uuid'], path)
-        if set(value) == {'tuple'}:
-            return tuple(_restore_scheduler_key(item, path) for item in _array(value['tuple'], path))
-        if set(value) == {'set'}:
-            return frozenset(_restore_scheduler_key(item, path) for item in _array(value['set'], path))
-        _fail(path, 'invalid scheduler key')
-    if type(value) is list:
-        _fail(path, 'expected a typed scheduler key')
-    return value
+    def restore(item):
+        if type(item) is dict:
+            if set(item) == {'uuid'}:
+                return _uuid(item['uuid'], path)
+            if set(item) == {'tuple'}:
+                return tuple(restore(entry) for entry in _array(item['tuple'], path))
+            if set(item) == {'set'}:
+                items = [restore(entry) for entry in _array(item['set'], path)]
+                try:
+                    result = frozenset(items)
+                except TypeError:
+                    _fail(path, 'scheduler set contains an unhashable item')
+                if len(result) != len(items):
+                    _fail(path, 'scheduler set contains duplicate items')
+                return result
+            _fail(path, 'invalid scheduler key')
+        if type(item) is list:
+            _fail(path, 'expected a typed scheduler key')
+        _json_data(item, path)
+        return item
+
+    try:
+        return restore(value)
+    except RecursionError:
+        _fail(path, 'scheduler key is too deeply nested')
 
 
 def _uuid(value, path):
@@ -369,8 +406,8 @@ def _village_action(data, actor, path):
     from village_economy_scenario import HOME, MARKET, WORKSHOP, home_rest_action, move_action
 
     graph = actor.graph_manager
-    economy = graph.economic_simulation
-    terms = economy.village_terms
+    economy = getattr(graph, 'economic_simulation', None)
+    terms = getattr(economy, 'village_terms', None)
     if terms is None:
         _fail(path, 'village action requires village terms')
     kind = data.get('kind')
@@ -386,6 +423,10 @@ def _village_action(data, actor, path):
         return home_rest_action(graph)
     slot = data.get('slot')
     _integer(slot, f'{path}.slot')
+    if kind in {'work', 'buy_food', 'eat'}:
+        current_slot = economy.work_slot if kind == 'work' else economy.meal_slot
+        if slot > current_slot:
+            _fail(f'{path}.slot', 'action slot is later than the saved economy clock')
     if kind == 'work':
         action = WorkAction.for_actor(actor, graph, occurrence=slot)
         if action is None or action.job_type != data.get('role'):
@@ -410,10 +451,13 @@ def _village_action(data, actor, path):
     _fail(path, 'unknown village action')
 
 
-def _village_action_data(action):
+def _village_action_data(action, path):
     if type(action) is Action and action.name == 'Move':
-        return {'kind': 'move', 'from': list(action.preconditions[0].satisfy_value),
-                'to': list(action.effects[0]['change_value'])}
+        try:
+            return {'kind': 'move', 'from': list(action.preconditions[0].satisfy_value),
+                    'to': list(action.effects[0]['change_value'])}
+        except (AttributeError, IndexError, KeyError, TypeError):
+            _fail(path, 'unsupported malformed village move')
     if type(action) is Action and action.name == 'Rest at home':
         return {'kind': 'home_rest'}
     if type(action) is WorkAction and action.planning_shift:
@@ -451,7 +495,7 @@ def _capture_execution(execution, actor, strategy, entities, path):
             if _same_action(action, candidate, strategy, actor):
                 return key
         if source == VILLAGE_PLAN_SOURCE:
-            data = _village_action_data(action)
+            data = _village_action_data(action, path)
             if data is not None and _same_action(action, _village_action(data, actor, path), strategy, actor):
                 return data
         _fail(path, f'unsupported scheduled action {action.name!r}')
@@ -468,11 +512,14 @@ def _capture_execution(execution, actor, strategy, entities, path):
                 cursor=execution['cursor'], phase=execution['phase'], reason=execution['reason'],
                 arrival=execution['arrival'], revision=execution['revision'],
                 priority=list(execution['priority']), source=source,
-                event_origin=vars(execution['event_origin']) if execution['event_origin'] else None,
+                event_origin=dict(vars(execution['event_origin'])) if execution['event_origin'] is not None else None,
                 blocked_at=execution['blocked_at'], recoveries=execution['recoveries'],
+                recovery_pending=(execution.get('recovery_incident') is not None
+                                  or execution.get('recovery_pending', False)),
                 excluded=_capture_scheduler_key(execution['excluded'], path),
                 fingerprint=_capture_scheduler_key(execution['fingerprint'], path),
-                failed_action=capture_action(execution['failed_action']) if execution['failed_action'] else None)
+                failed_action=(capture_action(execution['failed_action'])
+                               if execution['failed_action'] is not None else None))
 
 
 def capture_plans(controller, actor_ids, entities):
@@ -578,18 +625,27 @@ def _restore_execution(data, actor, catalog, strategy, entities, state, path):
         if request is None or source != f'event:{origin.event_type}':
             _fail(f'{path}.event_origin', 'origin disagrees with the request source')
     excluded = _restore_scheduler_key(data.get('excluded', {'set': []}), f'{path}.excluded')
-    if not isinstance(excluded, frozenset):
+    if (not isinstance(excluded, frozenset)
+            or any(not isinstance(key, tuple) or len(key) != 7 for key in excluded)):
         _fail(f'{path}.excluded', 'expected a set of action keys')
     fingerprint = _restore_scheduler_key(data.get('fingerprint'), f'{path}.fingerprint')
     blocked = _runtime_real(data.get('blocked_at', 0), f'{path}.blocked_at')
-    if blocked < 0 or (phase == 'BLOCKED' and not isinstance(fingerprint, tuple)):
+    if (blocked < 0 or (fingerprint is not None and
+                        (not isinstance(fingerprint, tuple) or len(fingerprint) != 6
+                         or any(not isinstance(part, tuple) for part in fingerprint[:3])
+                         or not isinstance(fingerprint[3], frozenset)
+                         or any(type(part) is not int for part in fingerprint[4:])))
+            or (phase == 'BLOCKED' and fingerprint is None)):
         _fail(path, 'invalid blocked execution')
     recoveries = data.get('recoveries', 0)
     _integer(recoveries, f'{path}.recoveries')
+    recovery_pending = _boolean(data.get('recovery_pending', False), f'{path}.recovery_pending')
+    if recovery_pending and request is None:
+        _fail(f'{path}.recovery_pending', 'recovery requires a goal request')
     failed = data.get('failed_action')
     return dict(request=request, actions=actions, cursor=cursor, phase=phase, reason=reason,
                 arrival=arrival, revision=revision, priority=priority, source=source, event_origin=origin,
-                excluded=set(excluded), recoveries=recoveries,
+                excluded=set(excluded), recoveries=recoveries, recovery_pending=recovery_pending,
                 failed_action=None if failed is None else restore_action(failed, f'{path}.failed_action'),
                 blocked_at=blocked, fingerprint=fingerprint)
 
