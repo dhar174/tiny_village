@@ -346,6 +346,9 @@ class TestVillageEconomyRestart(FreshPythonTestCase):
         receipt_path, = artifact.glob('child-*/run.json')
         receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
         self.assertEqual((receipt['outcome'], receipt['returncode']), ('EXITED_ZERO', 0), receipt_path)
+        lifecycle_path = receipt_path.with_name('events.jsonl')
+        phases = [json.loads(line)['phase'] for line in lifecycle_path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(phases, ['child_ready', 'source_complete', 'atexit_marker'], lifecycle_path)
         records = [line.removeprefix(RESULT) for line in result.stdout.splitlines() if line.startswith(RESULT)]
         self.assertEqual(len(records), 1,
                          f'Expected one result in {receipt_path.parent / "stdout.log"}\n{result.stdout[-3000:]}')
@@ -475,6 +478,7 @@ class TestVillageEconomyRestart(FreshPythonTestCase):
         self.assertGreater(bob['blocked_at'], 0)
         self.assertEqual(reader['split']['retry_cooldown'], BLOCKED_COOLDOWN)
         self.assert_equivalent(reader['next'], baseline['next'])
+        self.assert_equivalent(reader['final'], baseline['final'])
         self.assertEqual(reader['summary'], baseline['summary'])
         self.assertEqual(finished['summary'], baseline['summary'])
         self.assertEqual(finished['state'], reader['final'])

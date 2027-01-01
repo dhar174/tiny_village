@@ -4,7 +4,7 @@ The `village-economy-v1` fixture resumes through the public portable API after t
 
 ## Restart walkthrough
 
-The nominal test runs three interpreters in order. One runs the control scenario, one saves and exits at tick 5, and a cold reader receives the save path. The bounded harness retains stdout, stderr, the exit code, and the PID of each child. It checks that the writer and reader are distinct processes and report the same resolved save path. The reader starts with a paused episode and verifies that both `step()` and a controller update leave the saved state intact. [Restart suite](../../tests/test_village_economy_restart.py)
+The nominal test runs three interpreters in order. One runs the control scenario, one saves and exits at tick 5, and a cold reader receives the save path. The bounded harness retains stdout, stderr, the exit code, and the PID of each child. The test requires exit zero and the ordered lifecycle markers for startup, source completion, and interpreter shutdown. It checks that the writer and reader are distinct processes and report the same resolved save path. The reader starts with a paused episode and verifies that both `step()` and a controller update leave the saved state intact. [Restart suite](../../tests/test_village_economy_restart.py)
 
 | Observation | At save and paused load | After the first resumed tick |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ The reader checks object identity across the graph and actor registries, the sha
 
 The resumed and uninterrupted nominal runs both completed at tick 120 with 23 identical ordered trace rows and digest `b614be308a2a567d850055d8ce2988fa405d2ff73e5bebeeda29420ae13b30f1`. Each committed the startup event and Home notice once, three meals, two purchases, and one 10-credit wage. The test checks the stored event and action counters against those observed outcomes. The market ended with 10 credits and four meals, the employer with 90 credits, and the episode conserved 105 credits and seven meals including consumed meals.
 
-The empty-market fixture saves at tick 9 with Bob blocked. The reader preserves his request, fingerprint, blocked time, and a 7.5-second retry cooldown. The uninterrupted and restored runs reach the same blocked outcome at tick 120, without a purchase or market credit. A further interpreter loads the Finished save, verifies that time and state stay fixed after `step()`, and reads the same 17-row result with digest `00222fef4c890f5e6b0b3a62e2ede36cdcc6cde24ab43e1e176757574db2f1dd`.
+The empty-market fixture saves at tick 9 with Bob blocked. The reader preserves his request, fingerprint, blocked time, and a 7.5-second retry cooldown. The uninterrupted and restored runs reach the same final state and blocked outcome at tick 120, without a purchase or market credit. A further interpreter loads the Finished save, verifies that time and state stay fixed after `step()`, and reads the same 17-row result with digest `00222fef4c890f5e6b0b3a62e2ede36cdcc6cde24ab43e1e176757574db2f1dd`.
 
 ## Rejected save walkthrough
 
@@ -43,8 +43,8 @@ python -B scripts/run_ci_checks.py --profile core --artifacts "$TV_757_EVIDENCE/
 python -B scripts/run_ci_checks.py --profile visual --artifacts "$TV_757_EVIDENCE/visual"
 ```
 
-The core runner includes these tests in `village-economy`. Use `batches/village-economy/run.json` for its status and duration, and the `children/restart-*/child-*` receipts for exit statuses and `VILLAGE_RESTART_RESULT` observations in `stdout.log`.
+The core runner includes these tests in `village-economy`. Use `batches/village-economy/run.json` for its status and duration. In the `children/restart-*/child-*` receipts, `run.json` records the exit status, `events.jsonl` records interpreter lifecycle, and `stdout.log` holds the `VILLAGE_RESTART_RESULT` observations. The nominal receipts record equivalent continuation, canonical identity, and settlement counts. The blocked and Finished receipts cover stopping boundaries. The rejected-save receipt records error diagnostics, live state preservation, and successful continuation with the original episode.
 
-The combined local run passed 67 tests. A final targeted run after adding the process-wide singleton assertion passed all three restart tests in 13.8 seconds, with eight successful child exits. The draft PR records the full profile and hosted check results separately.
+The combined local run passed 67 tests, including three restart tests with eight successful child exits. The PR records the full profile and hosted check results separately. [#862](https://github.com/dhar174/tiny_village/pull/862)
 
 For the [#758 walkthrough](https://github.com/dhar174/tiny_village/issues/758), review the paused and resumed trace, canonical bindings, occurrence and reward counts, and the five error reports above. A load error leaves the current session available. Retry with an existing compatible village save. This evidence covers the headless v1 episode and its basic memory. The release command and Pygame presentation are tracked by [#658](https://github.com/dhar174/tiny_village/issues/658), full model and index persistence by [#614](https://github.com/dhar174/tiny_village/issues/614), and the Phase 7 decision by [#759](https://github.com/dhar174/tiny_village/issues/759).
