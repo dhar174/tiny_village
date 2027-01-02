@@ -1,14 +1,15 @@
 # Issue #758 save and load walkthrough
 
-**Human decision pending.** This packet covers portable schema v1 for the headless `village-economy-v1` episode with basic memory and the separate same-session checkpoint boundary. Reviewed runtime `4eeef9d03321ae9e6aa2f60869b5d989e58e8147`, merged from #862 head `21d5a841137ef8c6c0ae5c410a0f8ec80bc6bba2`. #757 is closed as completed, and H6 has a recorded maintainer approval. [#758](https://github.com/dhar174/tiny_village/issues/758) · [#757](https://github.com/dhar174/tiny_village/issues/757) · [#862](https://github.com/dhar174/tiny_village/pull/862) · [H6 decision](https://github.com/dhar174/tiny_village/issues/753#issuecomment-7562575479)
+**Human decision: Approved.** This packet covers portable schema v1 for the headless `village-economy-v1` episode with basic memory and the separate same-session checkpoint boundary. Reviewed runtime `4eeef9d03321ae9e6aa2f60869b5d989e58e8147`, merged from #862 head `21d5a841137ef8c6c0ae5c410a0f8ec80bc6bba2`. #757 is closed as completed, and H6 has a recorded maintainer approval. [Maintainer decision](../decisions.md#d044--approve-the-save-and-load-walkthrough) · [#758](https://github.com/dhar174/tiny_village/issues/758) · [#757](https://github.com/dhar174/tiny_village/issues/757) · [#862](https://github.com/dhar174/tiny_village/pull/862) · [H6 decision](https://github.com/dhar174/tiny_village/issues/753#issuecomment-7562575479)
 
 ## Open a portable village save
 
 Use the locked core environment from the repository root. The run used CPython 3.12.14 on Linux x86-64 and passed `python -m pip check`. Make a fresh directory for each walkthrough so the original save and receipts remain available. [Core profile setup](supported-profile-ci.md#profiles-and-local-reproduction)
 
 ```sh
-export TV_758_EVIDENCE="$(mktemp -d)"
-python -B - <<'PYTHON'
+if TV_758_EVIDENCE="$(mktemp -d)"; then
+    export TV_758_EVIDENCE
+    python -B - <<'PYTHON'
 from contextlib import closing
 import json
 import os
@@ -32,6 +33,11 @@ with closing(VillageEconomyEpisode()) as episode:
     print(envelope, 'writer PID', os.getpid())
     print(split)
 PYTHON
+else
+    unset TV_758_EVIDENCE
+    printf '%s\n' 'Could not create the walkthrough evidence directory.' >&2
+    false
+fi
 ```
 
 After the writer exits successfully, run the reader from the same shell. It compares actual state with the writer and verifies the pause boundary before resuming.

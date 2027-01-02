@@ -1117,3 +1117,13 @@ Project Decision synchronization remains outstanding as described above.
   [#768](https://github.com/dhar174/tiny_village/issues/768). Preserves
   D013–D015 (D015 governs in-game AI capabilities in the final product, not
   unrelated third-party CI bots) and frozen Phase 3 handoff snapshots.
+
+### D044 — Approve the save and load walkthrough
+
+- **Date:** 2027-01-01 America/New_York (2027-01-02 UTC).
+- **Reviewer:** Charles Niswander (`dhar174`).
+- **Decision:** Approved for [#758](https://github.com/dhar174/tiny_village/issues/758).
+- **Confirmation:** “I approve #758. Fix the mktemp caveat, merge PR #863 once CI passes, then record the approval and close #758.”
+- **Basis:** The walkthrough exercised portable schema v1 for the headless village. It matched the paused and resumed state across a process restart, verified canonical identities and settlement, and confirmed that rejected loads preserve the live session. The partial checkpoint path reported its scope. Seven focused tests and the three replay examples passed. [Walkthrough](testing/issue-758-save-load-walkthrough.md) · [PR #863](https://github.com/dhar174/tiny_village/pull/863)
+- **Reviewed revisions:** Runtime `4eeef9d03321ae9e6aa2f60869b5d989e58e8147`, walkthrough head `b16f8e632269c9bbd3e555a9a8d48f0c5d54f484`. The maintainer requested a temporary-directory guard before merge. [Runtime Python CI](https://github.com/dhar174/tiny_village/actions/runs/53197616052) · [Runtime CodeQL](https://github.com/dhar174/tiny_village/actions/runs/53197614953)
+- **Scope:** The separate Phase 7 gate is [#759](https://github.com/dhar174/tiny_village/issues/759). Cloud Run deployment and live generation remain on hold.
