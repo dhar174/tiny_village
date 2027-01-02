@@ -100,6 +100,56 @@ If a portable load raises an exception, keep the current session and the origina
 
 The controller’s checkpoint API returned `False` for the generated portable save. The live observation was unchanged and the log said `Open a village-economy-v1 portable save with VillageEconomyEpisode.load_snapshot`. A separate unversioned checkpoint loaded on the same controller, preserved the actors, inventory and tick, cleared plan execution records, and logged `Partial same-session checkpoint loaded`. That path applies selected in-session fields. Use the episode loader for a fresh-process continuation with plans, the world, and economic state. [Same-session checkpoint contract](issue-755-snapshot-contract.md#compatibility-and-file-commit)
 
+<details>
+<summary>Replay the controller messages and state checks</summary>
+
+Run this from the repository root after creating `example-v1.json` above. It writes a separate checkpoint to the evidence directory.
+
+```sh
+python -B - <<'PYTHON'
+from contextlib import closing
+from copy import deepcopy
+import json
+import logging
+import os
+from pathlib import Path
+from unittest import TestCase
+
+from tests.test_village_economy_restart import observe
+from village_economy_scenario import VillageEconomyEpisode
+
+root = Path(os.environ['TV_758_EVIDENCE'])
+with closing(VillageEconomyEpisode()) as live:
+    for _ in range(5):
+        assert live.step()
+    before = observe(live)
+    with TestCase().assertLogs(level=logging.ERROR) as rejected:
+        assert live.controller.load_game_state(root / 'example-v1.json') is False
+    assert observe(live) == before
+    assert any('Open a village-economy-v1 portable save with VillageEconomyEpisode.load_snapshot' in line
+               for line in rejected.output)
+    print(*rejected.output, sep='\n')
+
+    path = root / 'partial-checkpoint.json'
+    assert not path.exists()
+    assert live.controller.save_game_state(path)
+    checkpoint = json.loads(path.read_bytes())
+    assert 'format' not in checkpoint and 'schema_version' not in checkpoint
+    accounts, state = dict(live.accounts), deepcopy(live.snapshot())
+    assert live.controller._plan_records
+    with TestCase().assertLogs(level=logging.INFO) as loaded:
+        assert live.controller.load_game_state(path)
+    assert any('Partial same-session checkpoint loaded' in line for line in loaded.output)
+    assert all(live.accounts[key] is actor for key, actor in accounts.items())
+    assert live.snapshot() == state and live.tick == 5
+    assert not live.controller._plan_records
+    print(*loaded.output, sep='\n')
+    print('Portable save rejected with live state intact. Partial checkpoint loaded and cleared plan records.')
+PYTHON
+```
+
+</details>
+
 ## Review and record the decision
 
 1. **Snapshot versions, restored values, identity, and corruption.** Inspect the saved envelope, paused and resumed observations, canonical identity assertions, and rejection table. Compare the recorded traces and settlement counts with the child receipts.
